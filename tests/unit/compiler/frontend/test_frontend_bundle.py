@@ -31,6 +31,39 @@ def test_changed_file_is_refused(bundle_copy):
         open_bundle(root)
 
 
+@pytest.mark.parametrize("filename", ["model.mlir", "weights.safetensors", "inputs.npz", "outputs.npz"])
+def test_bound_files_require_a_recorded_hash(bundle_copy, filename):
+    root, _ = bundle_copy("fp32")
+    path = root / "bundle.json"
+    manifest = json.loads(path.read_text())
+    del manifest["programs"][0]["files"][filename]
+    path.write_text(json.dumps(manifest))
+    with pytest.raises(BundleError, match="has no recorded sha256"):
+        open_bundle(root)
+
+
+def test_recorded_paths_must_be_program_local_filenames(bundle_copy):
+    root, _ = bundle_copy("fp32")
+    path = root / "bundle.json"
+    manifest = json.loads(path.read_text())
+    program = manifest["programs"][0]
+    program["files"]["../outside.npz"] = program["files"].pop("outputs.npz")
+    program["results"][0]["golden"] = "../outside.npz"
+    path.write_text(json.dumps(manifest))
+    with pytest.raises(BundleError, match="is not a program-local filename"):
+        open_bundle(root)
+
+
+def test_declared_results_follow_function_order(bundle_copy):
+    root, _ = bundle_copy("fp32")
+    path = root / "bundle.json"
+    manifest = json.loads(path.read_text())
+    manifest["programs"][0]["results"][0]["index"] = 1
+    path.write_text(json.dumps(manifest))
+    with pytest.raises(BundleError, match="results are not in function order"):
+        open_bundle(root)
+
+
 def test_declared_argument_must_match_stored_tensor(bundle_copy):
     root, _ = bundle_copy("fp32")
     manifest = json.loads((root / "bundle.json").read_text())
