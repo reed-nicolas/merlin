@@ -49,6 +49,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from merlin.common.digest import canonical_sha256
 from merlin.oot.repository.manifest import IFACE, Manifest
 
 PLAN = "global-opt/plan.json"
@@ -362,9 +363,16 @@ def recipe_of(bundle: Path) -> dict[str, Any] | None:
     payload = path.read_bytes()
     digest = hashlib.sha256(payload).hexdigest()
     recipe = json.loads(payload)
-    # Historical quant_recipe bundles store a canonical policy hash distinct from
-    # the serialization. Tile bundles explicitly bind the stored recipe bytes.
-    if recipe.get("schema") == "merlin.oot.tile_recipe.v1" and reference.get("sha256") != digest:
+    schema = recipe.get("schema")
+    if reference.get("schema") != schema:
+        raise HookRefusal(["quantization recipe differs from its recorded schema"])
+    # PT2E binds the canonical policy. Typed tiles bind the serialized bytes.
+    expected = digest
+    if schema == "quant_recipe":
+        expected = canonical_sha256({k: v for k, v in recipe.items() if k not in {"why", "recipe_sha256"}})
+        if recipe.get("recipe_sha256", expected) != expected:
+            raise HookRefusal(["quantization recipe differs from its embedded policy hash"])
+    if reference.get("sha256") != expected:
         raise HookRefusal(["quantization recipe differs from its recorded hash"])
     return {"path": str(path), "sha256": digest, "recipe": recipe}
 

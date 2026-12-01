@@ -271,6 +271,19 @@ def test_recipes_are_admitted_only_within_the_declared_schemes():
         "weight.granularity = 'channel'; this compiler consumes ['tensor']"]
 
 
+def test_capture_policy_changes_are_refused_before_oot_admission(tmp_path):
+    recipe = tmp_path / "recipe.json"
+    fixture = FIXTURES / "int8"
+    (tmp_path / "bundle.json").write_bytes((fixture / "bundle.json").read_bytes())
+    recipe.write_bytes((fixture / "recipe.json").read_bytes())
+    admitted = hooks.recipe_of(tmp_path)["recipe"]
+    _edit(recipe, lambda r: r.update(why="A formatting and documentation edit."))
+    assert hooks.recipe_of(tmp_path)["recipe"]["activation"] == admitted["activation"]
+    _edit(recipe, lambda r: r["framework_capture_policy"].update(calibration_count=1))
+    with pytest.raises(hooks.HookRefusal, match="recorded hash"):
+        hooks.recipe_of(tmp_path)
+
+
 # ---- lowering a model for a repository --------------------------------------------------------------
 
 

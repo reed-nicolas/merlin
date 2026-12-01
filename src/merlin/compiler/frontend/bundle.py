@@ -145,7 +145,16 @@ def _program(bundle_dir: Path, record: dict[str, Any], problems: list[str]) -> P
     if bundle_dir.resolve() not in directory.parents:
         problems.append(f"{name}: directory {record['dir']!r} leaves the bundle")
         return None
-    for file, expected in record["files"].items():
+    files = record["files"]
+    required = {"model.mlir"} | {row["source"] for row in record["arguments"]} | {
+        row["golden"] for row in record["results"]
+    }
+    for file in sorted(required - files.keys()):
+        problems.append(f"{name}: {file} has no recorded sha256")
+    for file, expected in files.items():
+        if not file or Path(file).name != file or file in {".", ".."}:
+            problems.append(f"{name}: {file!r} is not a program-local filename")
+            continue
         path = directory / file
         if not path.is_file():
             problems.append(f"{name}: missing {file}")
@@ -166,6 +175,8 @@ def _program(bundle_dir: Path, record: dict[str, Any], problems: list[str]) -> P
         arguments.append(Argument(index, row["name"], row["kind"], ref))
     results = []
     for index, row in enumerate(record["results"]):
+        if row["index"] != index:
+            problems.append(f"{name}: results are not in function order at {index}")
         ref = TensorRef(row["dtype"], tuple(row["shape"]), row["golden"], row["key"])
         stored = _stored_tensors(directory, ref.file, cache).get(ref.key)
         if stored != (ref.dtype, ref.shape):
