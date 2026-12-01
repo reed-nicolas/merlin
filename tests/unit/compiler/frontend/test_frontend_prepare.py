@@ -87,6 +87,39 @@ def test_rule_violations_are_refused(bundle_copy, rule, mutate):
     assert (rule, "received") in _errors(error.value)
 
 
+def test_authored_source_dialect_is_explicit(bundle_copy):
+    from dataclasses import replace
+
+    from xdsl.ir import Dialect
+    from xdsl.irdl import IRDLOperation, irdl_op_definition
+
+    from merlin.compiler.frontend.prepare import prepare_program
+
+    @irdl_op_definition
+    class SourceOp(IRDLOperation):
+        name = "provider.source"
+
+    def extend(text):
+        module = ir.parse(text)
+        block = ir.entry_function(module).body.block
+        block.insert_op_before(SourceOp.create(), block.first_op)
+        _insert_bf16_tensor(module)
+        return ir.print_generic(module)
+
+    root, rewrite = bundle_copy("fp32")
+    rewrite("model.mlir", extend)
+    program = open_bundle(root).program("forward")
+    program = replace(program, record={**program.record, "census": {"integer_contractions": 0}})
+    with pytest.raises(FrontendRefusal) as error:
+        prepare_program(program, "as_authored")
+    assert {("C03", "received"), ("C06", "received")} <= _errors(error.value)
+    dialects = (Dialect("provider", [SourceOp], []),)
+    prepared = prepare_program(program, "as_authored", dialects=dialects, elements=frozenset({"bf16"}))
+    assert any(isinstance(op, SourceOp) for op in prepared.module.walk())
+    with pytest.raises(ValueError, match="extensions require an as-authored program"):
+        prepare_program(program, "fp32", dialects=dialects)
+
+
 def test_quantize_outside_admitted_bounds_is_refused(bundle_copy):
     root, rewrite = bundle_copy("int8")
     rewrite("model.mlir", lambda t: t.replace("quant_min = -128 : i64", "quant_min = -129 : i64", 1))

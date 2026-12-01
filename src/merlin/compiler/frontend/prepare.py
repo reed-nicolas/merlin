@@ -36,14 +36,14 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from xdsl.dialects.builtin import ModuleOp, TensorType
-from xdsl.ir import Block
+from xdsl.ir import Block, Dialect
 
 from merlin.compiler.frontend import ir, quant
 from merlin.compiler.frontend.bundle import Bundle, Program
 from merlin.infra.artifacts import text_sha256
 
 ALLOWED_DIALECTS = {"builtin", "func", "linalg", "tensor", "arith", "math", "scf", "cf"}
-ALLOWED_ELEMENTS = {"f32", "f64", "i1", "i8", "i32", "i64", "index"}
+ALLOWED_ELEMENTS = {"f32", "f64", "i1", "i8", "ui8", "i32", "i64", "index"}
 _LAYOUT_OPS = {"linalg.transpose", "tensor.expand_shape", "tensor.collapse_shape", "tensor.extract_slice",
                "tensor.insert_slice"}
 
@@ -107,7 +107,8 @@ def _tensor_types(module: ModuleOp):
                 yield op, value.type
 
 
-def _structure_rules(module: ModuleOp, program: Program, checker: _Checker, *, received: bool) -> None:
+def _structure_rules(module: ModuleOp, program: Program, checker: _Checker, *, received: bool,
+                     dialects: tuple[Dialect, ...], elements: frozenset[str]) -> None:
     functions = [op for op in module.walk() if op.name == "func.func"]
     entry = [f for f in functions if f.sym_name.data == program.entry and f.body.blocks]
     checker.check("C01", "E", [f for f in functions if f not in entry] if len(entry) == 1 else functions or ["<none>"],
@@ -116,13 +117,16 @@ def _structure_rules(module: ModuleOp, program: Program, checker: _Checker, *, r
     from merlin.compiler.interface.tiles import SOURCE
 
     tiles = [op for op in module.walk() if ir.op_name(op) == SOURCE]
-    allowed_elements = ALLOWED_ELEMENTS | ({"bf16", "f8E4M3FN"} if tiles else set())
+    allowed_elements = ALLOWED_ELEMENTS | elements | ({"bf16", "f8E4M3FN"} if tiles else set())
+    allowed_dialects = ALLOWED_DIALECTS | {dialect.name for dialect in dialects}
+    if received:
+        allowed_dialects.add("quant_ext")
     unregistered = [op for op in module.walk() if op.name == "builtin.unregistered" and ir.op_name(op) != SOURCE]
     if received:
         unregistered = [op for op in unregistered if ir.op_name(op) != quant.QUANTIZE]
     checker.check("C03", "E", unregistered, "unregistered ops")
     checker.check("C04", "E", [op for op in module.walk()
-                               if ir.op_name(op) != SOURCE and ir.op_name(op).split(".")[0] not in ALLOWED_DIALECTS | ({"quant_ext"} if received else set())
+                               if ir.op_name(op) != SOURCE and ir.op_name(op).split(".")[0] not in allowed_dialects
                                or (op.name.startswith("cf.") and op.name != "cf.assert")],
                   f"ops outside {sorted(ALLOWED_DIALECTS)}")
     dynamic, elements = [], []
@@ -168,6 +172,11 @@ def _structure_rules(module: ModuleOp, program: Program, checker: _Checker, *, r
         checker.check("C19", "W", unread, "function arguments nothing reads")
 
 
+def _matches_tensor(value_type, tensor):
+    dtype, shape = str(value_type.element_type), tuple(value_type.get_shape())
+    return shape == tensor.shape and (dtype == tensor.dtype or (dtype == "i8" and tensor.dtype == "ui8"))
+
+
 def _signature_rule(module: ModuleOp, program: Program, checker: _Checker) -> None:
     function = ir.entry_function(module)
     inputs, outputs = function.function_type.inputs.data, function.function_type.outputs.data
@@ -176,14 +185,14 @@ def _signature_rule(module: ModuleOp, program: Program, checker: _Checker) -> No
         mismatches.append(f"{len(inputs)} function arguments, {len(program.arguments)} bound")
     for argument, value_type in zip(program.arguments, inputs):
         actual = (str(value_type.element_type), tuple(value_type.get_shape()))
-        if actual != (argument.tensor.dtype, argument.tensor.shape):
+        if not _matches_tensor(value_type, argument.tensor):
             mismatches.append(f"argument {argument.index} ({argument.name}) is {actual}, bound to "
                               f"{(argument.tensor.dtype, argument.tensor.shape)}")
     if len(outputs) != len(program.results):
         mismatches.append(f"{len(outputs)} results, {len(program.results)} goldens")
     for result, value_type in zip(program.results, outputs):
         actual = (str(value_type.element_type), tuple(value_type.get_shape()))
-        if actual != (result.tensor.dtype, result.tensor.shape):
+        if not _matches_tensor(value_type, result.tensor):
             mismatches.append(f"result {result.index} is {actual}, golden {(result.tensor.dtype, result.tensor.shape)}")
     checker.check("C08", "E", mismatches, "signature differs from the bundle's bound tensors")
 
@@ -217,19 +226,23 @@ def _contraction_rules(module: ModuleOp, program: Program, numerics: str, checke
     checker.check("C11", "W", untraced, "integer contraction operands not traced to a quantize or i8 weight")
 
 
-def _round_trip(module: ModuleOp, checker: _Checker) -> str:
+def _round_trip(module: ModuleOp, checker: _Checker, dialects: tuple[Dialect, ...]) -> str:
     try:
         module.verify()
     except Exception as error:  # noqa: BLE001 - reported as a finding
         checker.check("C07", "E", [str(error)[:600]], "module does not verify")
         return ""
     text = ir.print_generic(module)
-    if ir.print_generic(ir.parse(text)) != text:
+    if ir.print_generic(ir.parse(text, dialects=dialects)) != text:
         checker.check("C07", "E", ["generic print -> parse -> print differs"], "printing is not a fixed point")
     return text
 
 
-def prepare_program(program: Program, numerics: str) -> FrontendProgram:
+def prepare_program(program: Program, numerics: str, *, dialects: tuple[Dialect, ...] = (),
+                    elements: frozenset[str] = frozenset()) -> FrontendProgram:
+    """Admit a source phase, using caller-supplied typed extensions for authored IR."""
+    if (dialects or elements) and numerics != "as_authored":
+        raise ValueError("frontend extensions require an as-authored program")
     clock = time.perf_counter()
     received_bytes = program.mlir_path.read_bytes()
     received_text = received_bytes.decode()
@@ -237,10 +250,10 @@ def prepare_program(program: Program, numerics: str) -> FrontendProgram:
     received.check("C13", "E", ["parsed text differs from bundle.json"]
                    if text_sha256(received_text) != program.file_sha256("model.mlir") else [],
                    "model.mlir changed after capture")
-    module = ir.parse(received_text)
+    module = ir.parse(received_text, dialects=dialects)
     parsed = time.perf_counter()
     census = {"received": ir.census(module)}
-    _structure_rules(module, program, received, received=True)
+    _structure_rules(module, program, received, received=True, dialects=dialects, elements=elements)
     _signature_rule(module, program, received)
     quantizes = [op for op in module.walk() if ir.op_name(op) == quant.QUANTIZE]
     received.check("C12", "E", [f"{ir.op_name(op)}: {p}" for op in quantizes for p in quant.admission_problems(op)],
@@ -260,8 +273,8 @@ def prepare_program(program: Program, numerics: str) -> FrontendProgram:
     lowered = quant.lower_quantize(module)
     lowered_at = time.perf_counter()
     prepared = _Checker("prepared")
-    prepared_text = _round_trip(module, prepared)
-    _structure_rules(module, program, prepared, received=False)
+    prepared_text = _round_trip(module, prepared, dialects)
+    _structure_rules(module, program, prepared, received=False, dialects=dialects, elements=elements)
     _signature_rule(module, program, prepared)
     bodies = [op for op in module.walk() if quant.is_lowered_quantize(op)]
     prepared.check("C12", "E", [f"{len(bodies)} lowered quantizes for {len(quantizes)} received"]
