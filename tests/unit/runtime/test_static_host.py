@@ -21,12 +21,12 @@ def test_static_driver_checks_native_signature(native):
         static_driver(graph, inputs=["x"], returns=["y"], types=types, entries=[("phase", native)])
 
 
-@pytest.mark.parametrize(("size", "name"), [(0, "arg"), (1, "out")])
-def test_static_driver_compiles_native_prototypes_and_empty_slots(tmp_path, size, name):
+@pytest.mark.parametrize(("size", "name"), [(0, "arg"), (1, "out"), (9, "arg")])
+@pytest.mark.parametrize(("element", "element_bytes"), [("i1", 1), ("i32", 4)])
+def test_static_driver_compiles_native_prototypes_and_empty_slots(tmp_path, size, name, element, element_bytes):
     cc = shutil.which("cc")
-    if cc is None:
-        pytest.skip("C compiler is required")
-    tensor = f"tensor<{size}xi32>"
+    assert cc is not None, "C compiler is required"
+    tensor = f"tensor<{size}x{element}>"
     native = signature(f"""
     func.func @forward(%{name}: {tensor}) -> {tensor} {{
       func.return %{name} : {tensor}
@@ -35,6 +35,7 @@ def test_static_driver_compiles_native_prototypes_and_empty_slots(tmp_path, size
     types = dict(zip(("x", "y"), native, strict=True))
     driver = static_driver(graph, inputs=["x"], returns=["y"], types=types, entries=[("phase", native)])
     assert bool(driver.workspace_bytes) == bool(size)
+    assert all(param.nbytes == size * element_bytes for param in native)
     source = tmp_path / "driver.c"
     source.write_text(driver.source)
     subprocess.run([cc, "-std=c11", "-pedantic-errors", "-fsyntax-only", source], check=True)
@@ -42,8 +43,7 @@ def test_static_driver_compiles_native_prototypes_and_empty_slots(tmp_path, size
 
 def test_static_driver_executes_native_and_callback_regions(tmp_path):
     cc = shutil.which("cc")
-    if cc is None:
-        pytest.skip("C compiler is required")
+    assert cc is not None, "C compiler is required"
     regions = [
         dict(target="host", inputs=["input"], outputs=["a"]),
         dict(target="device", inputs=["a"], outputs=["b"]),
@@ -94,8 +94,7 @@ int main(void) {
 
 def test_static_driver_reuses_temporary_storage_between_host_regions(tmp_path):
     cc = shutil.which("cc")
-    if cc is None:
-        pytest.skip("C compiler is required")
+    assert cc is not None, "C compiler is required"
     regions = [dict(target="host", inputs=[src], outputs=[dest]) for src, dest in (("x", "y"), ("y", "z"))]
     graph = link_regions(regions, ["z"], lambda _: None, inputs=["x"])
     types = {slot: Param(slot, "i32", (1,)) for slot in ("x", "y", "z")}
