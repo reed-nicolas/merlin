@@ -115,6 +115,5 @@ if __name__ == '__main__':
     parser.add_argument('--policy', type=Path, default=api.POLICY_PATH)
     parser.add_argument('--target', choices=['both','rv64','x86'], default='both')
     args = parser.parse_args()
-    api.load_policy(args.policy, api.FUNCTIONS)
     for target in (['rv64','x86'] if args.target == 'both' else [args.target]):
         build(target,args.out,args.policy)

@@ -84,7 +84,7 @@ class HostMath:
         self.calls = {}
         self.bits = {}
         for name in self.policy['functions']:
-            fn = getattr(self.library, symbol(name, policy_path))
+            fn = getattr(self.library, self.policy['functions'][name]['symbol'])
             scalar = ctypes.c_double if name in FUNCTIONS64 else ctypes.c_float
             word = ctypes.c_uint64 if name in FUNCTIONS64 else ctypes.c_uint32
             fn.argtypes, fn.restype = [scalar] * arity(name), scalar
