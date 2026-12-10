@@ -99,3 +99,9 @@ Notebook 02 runs this export and replays the generated tests. Gemmini derives ge
 
 
 Gemmini's extended numerical and software views bind accumulator exits to ISA fields and workload regression policies. The runnable commands for machine dialect generation, PyTorch capture, ATen coverage, dispatch analysis and regression are in [Deriving compiler artifacts](design-derivation.md).
+
+## Target-declared source families
+
+The optional software `epilogue_families` table maps family IDs to source provenance (`source`), ordered `stages`, and typed `flow` and `sides` ports. A stage is the nested block node data from Merlin's operation shape. It captures scalar SSA, types, properties, and attributes other than `prov.*`. The flow declares allowed input indices and its input and output format keys. For each allowed input index, the side table declares the other slots' formats and permitted projections. The current matcher admits identity projections and feature broadcasts.
+
+A BF16 `readouts` path names its input and output formats and declares `multiply_pow2_rne`, optionally followed by `add_bias_trunc`. The physical mapping's binding declares a scale tile and a bias tile when its path supports bias. Its `epilogue` entry lists the family IDs and describes the registered producer operations by name, result position, required operand count, optional bias position, and feature axis. Verified source operands determine whether a particular site uses the bias tile.

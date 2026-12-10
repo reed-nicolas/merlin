@@ -61,6 +61,8 @@ NUMERICS = {
                                    'accumulator': 'accumulator', 'result': 'result',
                                    'mac': None, 'add': None, 'readout': None, 'policy': ANCHORED,
                                    'unsupported': 'Uses the anchored instruction oracle supplied by the backend.'}},
+    "readouts": {"bf16_scaled": {"input": "accumulator", "output": "result",
+                                "steps": ["multiply_pow2_rne", "add_bias_trunc"]}},
     "policy": POLICY,
     "unresolved": ["Vector numerics and application quality limits are not migrated."],
 }

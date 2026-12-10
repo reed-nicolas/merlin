@@ -85,7 +85,8 @@ def grouped_product_regions(ops, singles):
     position = {op: i for i, op in enumerate(ops)}
     by_mapping = defaultdict(list)
     for row in singles:
-        if len(row["ops"]) == 1 and not row["parameters"] and row["exit"] is not None:
+        if (len(row["ops"]) == 1 and not row["parameters"] and row["exit"] is not None
+                and integer_contraction(ops[row["ops"][0]])):
             by_mapping[row["mapping"], row["exit"]].append(row)
 
     def merged(rows, mode):

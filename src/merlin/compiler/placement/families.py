@@ -1,31 +1,11 @@
 """Describe legal alternatives by their scalar computation, boundary tensors and neighboring work."""
 
 from merlin.common.digest import canonical_sha256 as digest
+from merlin.compiler.frontend.ir import operation_shape
 
 
 def _shape(op, inputs):
-    def node(inst, env):
-        nested = []
-        for region in inst.regions:
-            for block in region.blocks:
-                local = env.copy()
-                local.update((v, ("arg", len(env), j)) for j, v in enumerate(block.args))
-                children = []
-                for i, child in enumerate(block.ops):
-                    children.append(node(child, local))
-                    local.update((v, ("res", len(env), i, j)) for j, v in enumerate(child.results))
-                nested.append(([str(v.type) for v in block.args], children))
-        attrs = {k: str(v) for k, v in inst.attributes.items() if not k.startswith("prov.")}
-        return (
-            inst.name,
-            {k: str(v) for k, v in inst.properties.items()},
-            attrs,
-            [(env.get(v), str(v.type)) for v in inst.operands],
-            [str(v.type) for v in inst.results],
-            nested,
-        )
-
-    return digest(node(op, {v: i for i, v in enumerate(dict.fromkeys(inputs))}))
+    return digest(operation_shape(op, inputs))
 
 
 def build_alternatives(ops, sites, menus, pairs, units):

@@ -28,11 +28,11 @@ The split follows one rule. **Anything that decides what the program computes, o
 
 - **Numerics** (quantization scope, scales, integer approximations) are decided by model2MLIR from a recipe. Merlin admits or refuses them.
 - **Normalization and cleanup** change no value, and no target would decline them, so they always run.
-- **Legality** of a region on a unit comes from the unit's design description, through shared discovery (`merlin.compiler.discovery.discover`): its mappings, numerics and readout bindings. An agent that could declare a region legal could make the program compute something else.
+- **Legality** of a region on a unit comes from the unit's design description, through shared discovery (`merlin.compiler.discovery.discover`): its mappings, numerics and readout bindings. For a target-declared family, the design may admit the named source operation in the unit's arithmetic on the declared formats, with documented differences from host arithmetic. Shared discovery verifies the matching source provenance, prepared body, and region boundaries.
 - **Boundaries** are mechanical once placement is fixed. Their correctness is the outlining rules below, not a choice.
 - **Selectable:** which exact transforms run, and their order and options; which legal alternative each site takes (host, a unit, which fused variant); the unit preference order; and whether two products that share an operand become one dispatch. These depend on a target's costs, which an agent experiment measures. The host is always legal.
 
-Fusion lives in two places. Fusion that never changes a value and that every target wants (pointwise chains, CSE through provenance) is normalization. A unit's fusion candidates (absorbing a bias preload, a rectifier and a scaled exit into the contraction's readout, or two products sharing a retained operand) are the alternatives legality offers at each site. The plan picks among them.
+Fusion lives in two places. Fusion that never changes a value and that every target wants (pointwise chains, CSE through provenance) is normalization. A unit's fusion candidates (absorbing a bias preload, a rectifier and a scaled exit into the contraction's readout, matching a target-declared chain, or two products sharing a retained operand) are the alternatives legality offers at each site. The plan picks among them.
 
 ## The plan (`merlin.plan`)
 
@@ -102,7 +102,7 @@ Outlining is refused, before anything changes, if an intermediate value of the r
 `DIR/<program>/`:
 
 - `interface.mlir`: `merlin_iface`.
-- `placement.json` (`merlin.placement`): for every contraction site, its kind, shape, full menu of legal alternatives (unit, variant, mapping, exit, absorbed operations, parameters), the choice and why. Float contractions are listed, with the reason they stay on the host.
+- `placement.json` (`merlin.placement`): for every contraction site, its kind, shape, full menu of legal alternatives (unit, variant, mapping, exit, absorbed operations, parameters), the choice and why. Floating linalg contractions and declared producers appear as float sites. Declared-producer placements are available in process. The interface lowering refuses a declared producer and names its site and operation.
 - `lowering.json` (`merlin.lowering`): the phases, the plan digest, unit design digests, normalization rewrites and weight layouts, transforms with rewrite counts, the interface census (dispatches and contractions per unit, host operations), the check, and the time per phase.
 - With `--stages`, inspect `normalized.mlir`, each `transform-NN-PASS.mlir` before cleanup, and
   `transformed.mlir` after cleanup when the plan requests transforms. Each transform record links

@@ -220,6 +220,7 @@ def _dispatch_benchmark(runner, bundle, prepared, normalized, text, kinds, refer
     def measure(candidate):
         nonlocal reference
         trial = ir.parse(text, dialects=prepared.dialects)
+        _refuse_declared(trial, candidate)
         outline(ir.entry_function(trial), candidate.regions, kinds)
         if evaluate_bound is not None:
             from merlin.compiler.interface.tiles import materialize_tiles
@@ -263,6 +264,16 @@ def _measure_tile_reuse(runner, bundle, prepared, normalized, source, module, pl
     # The cover and residency searches share one per-program experiment budget.
     budget = max(0, runner.budget - len(placement.search["comparisons"]))
     return compare_residency(options, measure, budget, runner.repeats)
+
+
+def _refuse_declared(module, placement):
+    from merlin.compiler.placement import PlacementError
+
+    ops = list(ir.entry_function(module).body.block.ops)
+    for _, region, sites in placement.regions:
+        if "epilogue" in region["parameters"]:
+            producer = ops[region["ops"][0]].name
+            raise PlacementError(f"{', '.join(sites)}: merlin lower cannot outline declared producer {producer}")
 
 
 def _refuse_forbidden(placement: Any, designs: list[Any]) -> None:
@@ -406,6 +417,7 @@ def _lower_programs(programs, bundle, designs, tile_designs, plan, *, intake_s, 
             source_sha = sha256_file(bundle.path / "bundle.json") if bundle else prepared.prepared_sha256
             identity = [source_sha, prepared.name, normalized.record()["weight_layouts"]]
         placement = place(text, designs, plan["placement"], benchmark=benchmark, identity=identity, dialects=dialects)
+        _refuse_declared(module, placement)
         _refuse_forbidden(placement, designs)
         lap("place")
         outline(function, placement.regions, kinds)

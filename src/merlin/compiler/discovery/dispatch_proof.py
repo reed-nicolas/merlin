@@ -22,6 +22,14 @@ def dispatch_evidence(design, module, report):
             mapping = region["mapping"]
             params = region["parameters"]
             members = region["ops"]
+            if "epilogue" in params:
+                evidence[section].append({
+                    "definition": f"{prefix}{i}", "mapping": mapping, "ops": list(members), "laws": [],
+                    "obligations": {"declared_producer": ops[members[0]].name, "exit": region["exit"],
+                                    "epilogue": params["epilogue"], "original_sites": region["original_sites"]},
+                    "assumptions": ["The backend implements the declared source families and boundaries."],
+                })
+                continue
             grouped = any(key in params for key in ("retain", "row_stack", "batch_products"))
             roots = members if grouped else members[:1]
             spec = design.software["mappings"][mapping]
@@ -128,6 +136,9 @@ def _region_terms(row):
 
 def dispatch_certificate(evidence):
     """Create one kernel-checkable conjunction per record, generated from its concrete widths and bounds."""
+    for region in evidence["regions"]:
+        if "declared_producer" in region["obligations"]:
+            raise ValueError(f"{region['definition']}: no signed dispatch certificate for a declared producer")
     law = Path(__file__).with_name("proofs").joinpath("Dispatch.lean").read_text()
     lines = [law, "namespace Merlin.Replay", "open Merlin.Dispatch", "set_option maxRecDepth 10000"]
     for row in (*evidence["regions"], *evidence["grouped_products"], *evidence["partitions"]):
@@ -161,6 +172,9 @@ def dispatch_egraph(design, module, report, *, entries=None):
     from xdsl.ir import Block, Region
     from merlin.compiler.interface.materialize import outline
 
+    for i, region in enumerate(report["regions"]):
+        if "epilogue" in region["parameters"]:
+            raise ValueError(f"region{i}: no dispatch e-graph for a declared producer")
     original = ir.entry_function(module)
     functions = [op.clone() for op in module.ops]
     reserved = {op.attributes["sym_name"].data for op in module.ops if "sym_name" in op.attributes}

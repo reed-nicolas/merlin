@@ -3,6 +3,7 @@
 import math
 import struct
 
+from .epilogue import FLOAT_STEPS, validate_families, validate_float_binding
 from .recipes import ACTIVATION_OBSERVERS, recipe  # Published import path.
 
 SCALED = ["convert_f32_rne", "multiply_f32_rne", "round_even", "saturate"]
@@ -40,7 +41,14 @@ def validate_readouts(design):
                 _tolerance(value)
     paths = design.numerics.get("readouts", {})
     formats = design.numerics["formats"]
+    families = design.software.get("epilogue_families", {})
+    validate_families(families, formats)
     for name, path in paths.items():
+        if path.get("steps") in FLOAT_STEPS:
+            if any(formats.get(path.get(key)) != {"kind": "floating", "name": "bf16.raw", "bits": 16}
+                   for key in ("input", "output")):
+                raise ValueError(f"{name}: invalid BF16 readout formats")
+            continue
         if (
             path.get("input") not in formats
             or path.get("output") not in formats
@@ -56,12 +64,14 @@ def validate_readouts(design):
     for mapping, bindings in design.software.get("readout_bindings", {}).items():
         if mapping not in design.software["mappings"]:
             raise ValueError("unknown readout mapping")
-        reduction = design.numerics["reductions"][
-            design.software["mappings"][mapping]["reduction"]
-        ]
+        mapping_spec = design.software["mappings"][mapping]
+        reduction = design.numerics["reductions"][mapping_spec["reduction"]]
         for name, binding in bindings.items():
             if name not in paths or paths[name]["input"] != reduction["accumulator"]:
                 raise ValueError(f"{name}: missing arithmetic for physical readout")
+            if paths[name]["steps"] in FLOAT_STEPS:
+                validate_float_binding(name, binding, paths[name], mapping_spec, reduction, formats, families)
+                continue
             required = {"control", "scale"} if paths[name]["steps"] else {"control"}
             allowed = required | (
                 {"scale_columns", "relu_after_narrow"}
@@ -114,6 +124,8 @@ def validate_readouts(design):
 
 def evaluate(design, name, value, *, scale=None, shift=None):
     path = design.numerics["readouts"][name]
+    if path["steps"] in FLOAT_STEPS:
+        raise ValueError(f"{name}: floating readout requires a target implementation")
     formats = design.numerics["formats"]
     limit = 1 << (formats[path["input"]]["bits"] - 1)
     if type(value) != int or not -limit <= value < limit:

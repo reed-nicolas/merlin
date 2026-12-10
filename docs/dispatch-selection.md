@@ -1,6 +1,6 @@
 # Automatic dispatch selection
 
-A placement starts from a prepared model2MLIR program and one or more accelerator designs. Merlin discovers the regions, groups repeated choices, and writes an experiment queue. The existing deterministic placement is the incumbent. A target runner can measure substitutions in the complete program and confirm a new incumbent. No additional operator, workload or fusion list is required in the four design files.
+A placement starts from a prepared model2MLIR program and one or more accelerator designs. Merlin discovers the regions, groups repeated choices, and writes an experiment queue. The existing deterministic placement is the incumbent. A target runner can measure substitutions in the complete program and confirm a new incumbent. No additional operator, workload or fusion list is required in the four design files. To offer target-declared producer epilogues, a design declares the source families and binds them to typed producer exits.
 
 ## Run it
 
@@ -42,6 +42,7 @@ For a source tile bound to an executable numerical contract, the report also lis
 ## What the compiler proves
 
 - The contraction matcher checks signed operand types, index maps, reduction, initial value, partial-sum bounds and the declared readout. It follows observable SSA uses to match column-bias preload, the rectifier and a uniform scaled, rounded, saturated exit. Rank-two and rank-three identity-indexed epilogues are supported. Failed readout matches identify the operation and failed guard.
+- For a declared producer, discovery checks the prepared family bodies, source provenance, and region boundaries. The design supplies the unit arithmetic and its declared differences.
 - A retained-operand dispatch requires the same SSA value on a retained side, sufficient target storage and a legal position for the dispatch. A previously computed tensor can qualify if it dominates the products.
 - A row-stacked dispatch groups rank-two raw products with identical RHS. Concatenating the left operands gives one larger matrix product, and slices restore every original output in order. Left operands can have different row counts. A second rule batches independent equal-shape products, including products with different weights. It packs both inputs into rank three, emits one batched contraction and splits the result. Packing and unpacking are visible in the interface and part of the timed forward. Both rules offer every contiguous subrun of two or more compatible products. Early consumers and intervening effects restrict the span.
 - A cost comparison groups alternatives by typed scalar operations, indexing, host producers and consumers, SSA aliasing, design, exit, storage and parameters. The group ID identifies a candidate for an experiment. Moving a decision to another site still requires a fresh timing of the combined program.

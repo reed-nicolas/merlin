@@ -14,8 +14,8 @@ The choice among legal alternatives is the plan's (``merlin.plan``, ``placement`
      "shared_operands": false,        # merge two bare products that retain one operand
      "sites": {"matmul_7": "host", "matmul_9": {"unit": "unit_a", "variant": 0}}}
 
-A plan can only choose from the menu; any other choice is refused. Float contractions are
-listed as sites too, so the record says why each one stays on the host.
+A plan can only choose from the menu; any other choice is refused. Floating linalg contractions and declared producers appear as float sites.
+Declared producers offer a bare region and legal source-family prefixes.
 """
 
 from __future__ import annotations
@@ -131,10 +131,8 @@ def place(text: str, designs: list[Any], plan: dict[str, Any] | None = None, *, 
     module = ir.parse(text, dialects=dialects)
     ops = list(ir.entry_function(module).body.block.ops)
     indices = [i for i, op in enumerate(ops) if ir.integer_contraction(op) or ir.float_contraction(op)]
-    site_name = _site_names(ops, indices)
-    sites = {i: Site(site_name[i], i, "integer" if ir.integer_contraction(ops[i]) else "float",
-                     [d for v in ops[i].inputs for d in v.type.get_shape()]) for i in indices}
     menus: dict[int, dict[str, list[dict[str, Any]]]] = {i: {} for i in indices}
+    declared = set()
     pairs: list[tuple[str, dict[str, Any]]] = []
     stacks = []
     refusals = []
@@ -147,7 +145,15 @@ def place(text: str, designs: list[Any], plan: dict[str, Any] | None = None, *, 
             stacks.extend((design.name, r) for r in found.get("grouped_products", ()))
         for region in base:
             root = region["ops"][0]
+            if "epilogue" in region["parameters"]:
+                declared.add(root)
+                menus.setdefault(root, {})
             menus[root].setdefault(design.name, []).append(region)
+    indices = sorted(menus)
+    site_name = _site_names(ops, indices)
+    sites = {i: Site(site_name[i], i, "integer" if ir.integer_contraction(ops[i]) else "float",
+                     list(ops[i].results[0].type.get_shape()) if i in declared else
+                     [d for v in ops[i].inputs for d in v.type.get_shape()]) for i in indices}
     for index, site in sites.items():
         site.alternatives = [{"unit": HOST, "variant": None}] + [
             _summary(region, k, unit) for unit in names for k, region in enumerate(menus[index].get(unit, []))]
