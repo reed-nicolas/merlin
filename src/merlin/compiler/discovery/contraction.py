@@ -7,6 +7,8 @@ from merlin.compiler.frontend import ir
 from merlin.contracts.numerics.arithmetic import signed_bounds, signed_dot_derivation
 from merlin.contracts.numerics.readout import SCALED
 
+from .epilogue import declared_regions
+
 
 def _const(value):
     owner = value.owner
@@ -219,8 +221,20 @@ def dispatch_candidates(design, ops, *, limit, regions_only):
     positions = {op: i for i, op in enumerate(ops)}
     choices, regions, refusals = [], [], []
     guards = {}
+    bindings = design.software.get("readout_bindings", {})
+    floating = [(mapping, name, binding) for mapping, exits in sorted(bindings.items())
+                for name, binding in sorted(exits.items()) if "epilogue" in binding]
+    declared = {}
+    for index, region in declared_regions(design, ops, positions, floating):
+        declared.setdefault(index, []).append(region)
+    signed = {mapping: integer for mapping, exits in bindings.items()
+              if (integer := {name: b for name, b in exits.items() if "epilogue" not in b})}
     for index, op in enumerate(ops):
         source_dot = ir.integer_contraction_derivation(op)
+        if index in declared:
+            choices.append([None, *range(len(regions), len(regions) + len(declared[index]))])
+            regions.extend(declared[index])
+            continue
         if source_dot is None:
             continue
         alternatives = [None]
@@ -234,9 +248,7 @@ def dispatch_candidates(design, ops, *, limit, regions_only):
             and shape[-1] == rhs[-2]
             and out == (*shape[:-1], rhs[-1])
         ) and all(d > 0 for v in op.inputs for d in v.type.get_shape()):
-            for mapping, bindings in design.software.get(
-                "readout_bindings", {}
-            ).items():
+            for mapping, bindings in signed.items():
                 guard = (mapping, shape[-1])
                 if guard not in guards:
                     guards[guard] = signed_dot_derivation(design, *guard)

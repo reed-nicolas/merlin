@@ -62,7 +62,7 @@ class Design:
             "app": {"matmuls", "workloads", "acceptance"},
         }
         optional = {
-            "sw": {"readout_bindings", "storage_resources"},
+            "sw": {"readout_bindings", "storage_resources", "epilogue_families"},
             "app": {"reference_kernels"},
             "isa": {"stream", "configuration_sha256"},
             "nums": {"readouts", "regression"},  # absent budgets select exact comparison

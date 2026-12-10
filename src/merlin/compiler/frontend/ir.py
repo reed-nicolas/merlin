@@ -36,6 +36,31 @@ def parse(text: str, *, dialects: tuple[Dialect, ...] = ()) -> ModuleOp:
     return Parser(context(dialects=dialects), text).parse_module()
 
 
+def operation_shape(op, inputs):
+    def node(inst, env):
+        nested = []
+        for region in inst.regions:
+            for block in region.blocks:
+                local = env.copy()
+                local.update((v, ("arg", len(env), j)) for j, v in enumerate(block.args))
+                children = []
+                for i, child in enumerate(block.ops):
+                    children.append(node(child, local))
+                    local.update((v, ("res", len(env), i, j)) for j, v in enumerate(child.results))
+                nested.append(([str(v.type) for v in block.args], children))
+        attrs = {k: str(v) for k, v in inst.attributes.items() if not k.startswith("prov.")}
+        return (
+            inst.name,
+            {k: str(v) for k, v in inst.properties.items()},
+            attrs,
+            [(env.get(v), str(v.type)) for v in inst.operands],
+            [str(v.type) for v in inst.results],
+            nested,
+        )
+
+    return node(op, {v: i for i, v in enumerate(dict.fromkeys(inputs))})
+
+
 def print_generic(module: ModuleOp) -> str:
     stream = io.StringIO()
     Printer(stream=stream, print_generic_format=True).print_op(module)
