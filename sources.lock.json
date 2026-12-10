@@ -142,8 +142,8 @@
     },
     "atlas-functional-model": {
       "repository": "https://github.com/ucb-ee194-tapeout/penguin-perfmodel.git",
-      "commit": "bb2d5cdfb085a46ea533e5635ebd7a55ce44b532",
-      "tree": "5c085e56c49488e735c94aae499810662d972c96",
+      "commit": "6184baa9c659e76b5cc6c053dfd2dac0b04f77b9",
+      "tree": "bba29ba8a83b162149a1156808e8091d54da958a",
       "role": "Atlas functional and performance reference model (Rust, built with rtl-numerics) used by the Atlas execution backend; replaces npu_model b97b2f5"
     }
   },

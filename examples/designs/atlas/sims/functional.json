@@ -7,12 +7,12 @@
     {
       "name": "penguin-functional",
       "driver": null,
-      "about": "penguin-perfmodel (binary npu-model-rs) built with --features rtl-numerics: raw program.bin, DRAM and VMEM preloads and readback (--dram, --vmem, --dump-dram, --dump-vmem), RTL numerics bit for bit, upstream main.",
+      "about": "penguin-perfmodel (binary npu-model-rs) built with --features rtl-numerics: raw program.bin, DRAM and VMEM preloads and readback (--dram, --vmem, --dump-dram, --dump-vmem), penguin reference numerics, upstream branch seed-registers-and-dma-log, main bb2d5cd with two commits that add --seed and every executed DMA transfer with its physical bus address to --json.",
       "sources": [
         {
           "name": "penguin-perfmodel",
           "repo": "git@github.com:ucb-ee194-tapeout/penguin-perfmodel.git",
-          "commit": "bb2d5cdfb085a46ea533e5635ebd7a55ce44b532",
+          "commit": "6184baa9c659e76b5cc6c053dfd2dac0b04f77b9",
           "env": "MERLIN_EXT_PENGUIN_PERFMODEL"
         }
       ],

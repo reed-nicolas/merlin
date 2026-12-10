@@ -7,12 +7,12 @@
     {
       "name": "penguin-perfmodel",
       "driver": null,
-      "about": "penguin-perfmodel's resource-claim performance model (npu-model-rs program.bin --interlocked --json out.json; per-unit busy cycles on stdout, Kanata trace with -o), built with --features rtl-numerics, upstream main.",
+      "about": "penguin-perfmodel's resource-claim performance model (npu-model-rs program.bin --seed 217 --interlocked --json out.json; per-unit busy cycles on stdout, Kanata trace with -o), built with --features rtl-numerics, upstream branch seed-registers-and-dma-log, main bb2d5cd with two commits that add --seed and every executed DMA transfer with its physical bus address to --json.",
       "sources": [
         {
           "name": "penguin-perfmodel",
           "repo": "git@github.com:ucb-ee194-tapeout/penguin-perfmodel.git",
-          "commit": "bb2d5cdfb085a46ea533e5635ebd7a55ce44b532",
+          "commit": "6184baa9c659e76b5cc6c053dfd2dac0b04f77b9",
           "env": "MERLIN_EXT_PENGUIN_PERFMODEL"
         }
       ],
