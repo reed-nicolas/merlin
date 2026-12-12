@@ -278,8 +278,13 @@ def _refuse_forbidden(placement: Any, designs: list[Any]) -> None:
 
 def lower(bundle: Any, designs: list[Any], plan: dict[str, Any] | str | Path | None = None, *,
           check_level: str = "final", keep_stages: bool = False, dispatch_runner=None, tile_recipe=None,
-          elements: frozenset[str] = frozenset(), tile_mappings=None, dialects=(), storage_type=None) -> list[Lowered]:
-    """Run every phase on every program of ``bundle``; raises on a refusal or a failed check."""
+          elements: frozenset[str] = frozenset(), tile_mappings=None, dialects=(), storage_type=None,
+          tables=None) -> list[Lowered]:
+    """Run every phase on every program of ``bundle``; raises on a refusal or a failed check.
+
+    ``tables`` holds the result words of table-defined maps by ``(unit, mapping)``, as for
+    ``merlin.verification.tile.evaluator``.
+    """
     from functools import partial
 
     from merlin.api import _bundle
@@ -307,7 +312,7 @@ def lower(bundle: Any, designs: list[Any], plan: dict[str, Any] | str | Path | N
     intake_s = time.perf_counter() - start
     return _lower_programs(programs, bundle, designs, tile_designs, plan, intake_s=intake_s,
                            check_level=check_level, keep_stages=keep_stages, dispatch_runner=dispatch_runner,
-                           tile_recipe=tile_recipe, dialects=dialects)
+                           tile_recipe=tile_recipe, dialects=dialects, tables=tables)
 
 
 def lower_prepared(prepared, designs, plan=None, *, bundle=None, tile_recipe=None) -> Lowered:
@@ -321,7 +326,7 @@ def lower_prepared(prepared, designs, plan=None, *, bundle=None, tile_recipe=Non
 
 
 def _lower_programs(programs, bundle, designs, tile_designs, plan, *, intake_s, check_level, keep_stages,
-                    dispatch_runner, tile_recipe, dialects) -> list[Lowered]:
+                    dispatch_runner, tile_recipe, dialects, tables=None) -> list[Lowered]:
     from merlin.compiler.interface import verify as verify_interface
     from merlin.compiler.interface.materialize import connect_runs, outline, stamp
     from merlin.compiler.interface.tiles import SOURCES, bind_maps, materialize_tiles, reuse_options, select_reuse
@@ -340,7 +345,7 @@ def _lower_programs(programs, bundle, designs, tile_designs, plan, *, intake_s, 
         ):
             from merlin.verification.tile import evaluator
 
-            evaluate_bound = evaluator(tile_designs)
+            evaluate_bound = evaluator(tile_designs, tables)
         clock = _Clock({"intake_s": round(intake_s, 3)})
         lap, timing = clock.lap, clock.timing
         stages: dict[str, str] = {}
@@ -410,12 +415,12 @@ def _lower_programs(programs, bundle, designs, tile_designs, plan, *, intake_s, 
         lap("place")
         outline(function, placement.regions, kinds)
         tiles = materialize_tiles(module, tile_designs, tile_recipe)
-        maps, tables = bind_maps(function, tile_designs)
+        maps, found = bind_maps(function, tile_designs)
         if maps:
             from merlin.verification.tile import evaluator
 
             tiles += maps
-            evaluate_bound = evaluator(tile_designs, tables)
+            evaluate_bound = evaluator(tile_designs, {**(tables or {}), **found})
             eliminate_dead(function)
         connected = connect_runs(function, kinds) if plan["placement"].get("connect") else []
         stamp(module, prepared.name, placement.units)
