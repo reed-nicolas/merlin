@@ -129,7 +129,7 @@ def _configuration(op):
 
 def _evaluate_scaled(design, unit, mapping, op, env):
     """The tile's readout restored by 2**(lhs exponent + rhs row exponent), then the bias added in binary32 and
-    rounded to nearest even BF16."""
+    rounded to BF16 by the declared ``bias_add`` rule."""
     scale = design.reduction_policy(mapping)["scale"]
     if str(op.results[0].type.element_type) != "bf16":
         raise ReferenceError(f"{unit}.{mapping} scaled tile restores only a BF16 readout")
@@ -150,12 +150,14 @@ def _evaluate_scaled(design, unit, mapping, op, env):
         raise ReferenceError(f"{unit}.{mapping} restored readout outside finite normal BF16 or zero")
     result = (restored.astype(np.float32).view("<u4") >> 16).astype("<u2")
     if bias:
-        if (scale.get("bias"), scale.get("bias_add")) != ("after_output_cast", "binary32_nearest_even"):
+        rule = scale.get("bias_add")
+        if scale.get("bias") != "after_output_cast" or rule not in ("binary32_nearest_even", "binary32_toward_zero"):
             raise ReferenceError(f"{unit}.{mapping} declares no supported bias addition")
         widen = lambda words: (words.astype("<u4") << 16).view(np.float32)  # noqa: E731
         total = widen(result) + widen(bias[0].view("<u2"))
         bits = total.view("<u4").astype(np.uint64)
-        result = np.where(np.isnan(total), 0x7FC0, (bits + 0x7FFF + ((bits >> 16) & 1)) >> 16).astype("<u2")
+        half = 0x7FFF + ((bits >> 16) & 1) if rule == "binary32_nearest_even" else 0
+        result = np.where(np.isnan(total), 0x7FC0, (bits + half) >> 16).astype("<u2")
     dtype = np.dtype(storage_dtype(str(op.results[0].type.element_type))).newbyteorder("<")
     return [result.view(dtype)]
 
