@@ -53,6 +53,8 @@ For a backend with native image and host bindings, `assemble_regions` takes orde
 
 Atlas uses this interface for the mixed regions of each phase, and for the prefill/decode cache and denoising loop across phases. The Atlas OOT binds compiled host functions and synchronized NPU image invocations. The Atlas experiment uses its functional instruction model. This execution mode does not require a single RV64 ELF for the Atlas graph. [Atlas design and runtime examples](../examples/designs/atlas/README.md)
 
+For the static pointer ABI, `forward_dense_views` can remove metadata-only commands between placed device regions. Merlin checks element type, static extent and the ordered element map. The alias retains its typed operand slot and borrows its device producer's dense buffer through the last reader. Static calls pass that buffer in the existing operand order. Inputs are read-only, outputs use separate live buffers, and the public ABI remains caller-owned. [Alias proof](../src/merlin/runtime/dense_views.py) · [Executable example](../tests/unit/runtime/test_dense_views.py)
+
 ### Calling an OOT device image from MLIR
 
 `emit_image_call` checks that an OOT compile receipt belongs to the original `merlin_iface` and selected spec. It writes a typed `func.call` whose declaration names the `.bin` and compile receipt using paths relative to the MLIR file. The declaration pins the receipt by SHA-256. The receipt pins the image and ABI hashes, the spec, and the ISA encoding. Keep the MLIR and compile directory together when moving the artifacts.
