@@ -341,7 +341,7 @@ def _memories(table: _Table, design, facts):
 def _mappings(table: _Table, design, facts):
     formats = design.numerics["formats"]
     arrays = _arrays(facts)
-    for name, mapping in design.software["mappings"].items():
+    for name, mapping in design.matrix_mappings().items():
         base = f"sw.mappings.{name}"
         m, n, k = mapping["tile"]
         table.put(("mappings", name, "tile", "m"), m, Source(spec=base + ".tile[0]"))

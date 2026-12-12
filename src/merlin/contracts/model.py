@@ -65,7 +65,7 @@ class Design:
             "sw": {"readout_bindings", "storage_resources"},
             "app": {"reference_kernels"},
             "isa": {"stream", "configuration_sha256"},
-            "nums": {"readouts", "regression"},  # absent budgets select exact comparison
+            "nums": {"readouts", "regression", "maps"},  # absent budgets select exact comparison
         }
         for key, view in zip(VIEWS, (self.software, self.numerics, self.isa, self.application)):
             fields = set(view) if isinstance(view, dict) else set()
@@ -198,7 +198,26 @@ class Design:
                         raise ValueError(f"{name}: {role} equation types differ from the reduction formats")
             elif not isinstance(reduction["unsupported"], str) or not reduction["unsupported"]:
                 raise ValueError("unsupported arithmetic requires an explanation")
+        map_table = self.numerics.get("maps", {})
+        if not isinstance(map_table, dict):
+            raise ValueError("maps must be a dictionary")
+        for name, entry in map_table.items():
+            if (not isinstance(name, str) or not name.isidentifier() or not isinstance(entry, dict)
+                    or set(entry) != {"inputs", "results", "policy"}):
+                raise ValueError(f"{name}: invalid map fields")
+            for role in ("inputs", "results"):
+                if (not isinstance(entry[role], list) or not entry[role]
+                        or any(not isinstance(f, str) or f not in self.numerics["formats"] for f in entry[role])):
+                    raise ValueError(f"{name}: map {role} need one or more known numerical formats")
+            model = entry["policy"].get("model") if isinstance(entry["policy"], dict) else None
+            if (not isinstance(model, dict) or set(model) != {"engine", "version"}
+                    or not isinstance(model["engine"], str) or not model["engine"] or type(model["version"]) is not int):
+                raise ValueError(f"{name}: map policy requires an arithmetic model with an engine and version")
         for name, mapping in self.software["mappings"].items():
+            if isinstance(mapping, dict) and mapping.get("operation") == "map":
+                self._validate_map(name, mapping, map_table)
+                self._validate_stages(name, mapping, instructions)
+                continue
             extra = {"indexing", "retained_inputs"} & set(mapping)
             if (set(mapping) - extra != {"operation", "tile", "reduction", "operand_storage", "result_storage", "stages",
                                          "transpose_weights", "weight_slots", "result"}
@@ -229,29 +248,7 @@ class Design:
                 raise ValueError(f"{name}: unknown arithmetic mapping")
             if mapping["operand_storage"] not in memories or mapping["result_storage"] not in memories:
                 raise ValueError(f"{name}: unknown physical storage")
-            for stage in mapping["stages"]:
-                if stage["instruction"] not in instructions:
-                    raise ValueError(f"{name}: stage references an unknown instruction")
-                for control in stage["controls"]:
-                    if (set(control) - {"field", "constant", "selector", "payload", "register"}
-                            or ("constant" in control) == ("selector" in control)):
-                        raise ValueError("a stage control requires one constant or selector")
-                    instruction = instructions[stage["instruction"]]
-                    candidates = instruction["operands"]
-                    if control.get("payload"):
-                        form = next((p for p in instruction.get("payloads", ()) if p["name"] == control["payload"]), None)
-                        register = next((r for r in form["registers"] if r["register"] == control.get("register")), None) if form else None
-                        candidates = register["fields"] if register else []
-                    field = next((f for f in candidates if f["name"] == control["field"]), None)
-                    if field is None:
-                        raise ValueError("stage control refers to an unknown instruction field")
-                    if "constant" in control:
-                        value = control["constant"]
-                        if (type(value) is not int or not field.get("minimum", 0) <= value <= field.get("maximum", (1 << field["width"]) - 1)
-                                or value % field.get("step", 1)):
-                            raise ValueError("stage control constant does not fit its field")
-                    elif not isinstance(control["selector"], str) or not control["selector"]:
-                        raise ValueError("stage selector must name a scheduling parameter")
+            self._validate_stages(name, mapping, instructions)
         from .numerics.readout import validate_readouts
         validate_readouts(self)
         seen = set()
@@ -274,6 +271,8 @@ class Design:
             seen.add(case["name"])
             if case["mapping"] not in self.software["mappings"]:
                 raise ValueError("test references an unknown mapping")
+            if self.software["mappings"][case["mapping"]]["operation"] != "matmul":
+                raise ValueError("a matrix-product case references a mapping that is not a matrix product")
             for axis in ("m", "k", "n"):
                 _positive(case[axis], "case extent")
             if case["input_bound"] is not None and (type(case["input_bound"]) is not int or case["input_bound"] < 0):
@@ -283,6 +282,61 @@ class Design:
         if generators.keys() - seen:
             raise ValueError("authored input generator references an unknown case")
         canonical(self.record())
+
+    def _validate_map(self, name, mapping, maps):
+        """An elementwise or grouped tile function: N input tiles of one shape, M results."""
+        if set(mapping) != {"operation", "tile", "arithmetic", "operand_storage", "result_storage", "stages"}:
+            raise ValueError(f"{name}: invalid map mapping fields")
+        if not isinstance(mapping["tile"], list) or len(mapping["tile"]) != 2:
+            raise ValueError(f"{name}: a map tile has rank 2")
+        for extent in mapping["tile"]:
+            _positive(extent, "tile extent")
+        if mapping["arithmetic"] not in maps:
+            raise ValueError(f"{name}: unknown map arithmetic")
+        memories = self.software["memories"]
+        if mapping["operand_storage"] not in memories or mapping["result_storage"] not in memories:
+            raise ValueError(f"{name}: unknown physical storage")
+
+    def _validate_stages(self, name, mapping, instructions):
+        for stage in mapping["stages"]:
+            if stage["instruction"] not in instructions:
+                raise ValueError(f"{name}: stage references an unknown instruction")
+            for control in stage["controls"]:
+                if (set(control) - {"field", "constant", "selector", "payload", "register"}
+                        or ("constant" in control) == ("selector" in control)):
+                    raise ValueError("a stage control requires one constant or selector")
+                instruction = instructions[stage["instruction"]]
+                candidates = instruction["operands"]
+                if control.get("payload"):
+                    form = next((p for p in instruction.get("payloads", ()) if p["name"] == control["payload"]), None)
+                    register = next((r for r in form["registers"] if r["register"] == control.get("register")), None) if form else None
+                    candidates = register["fields"] if register else []
+                field = next((f for f in candidates if f["name"] == control["field"]), None)
+                if field is None:
+                    raise ValueError("stage control refers to an unknown instruction field")
+                if "constant" in control:
+                    value = control["constant"]
+                    if (type(value) is not int or not field.get("minimum", 0) <= value <= field.get("maximum", (1 << field["width"]) - 1)
+                            or value % field.get("step", 1)):
+                        raise ValueError("stage control constant does not fit its field")
+                elif not isinstance(control["selector"], str) or not control["selector"]:
+                    raise ValueError("stage selector must name a scheduling parameter")
+
+    def is_map(self, mapping):
+        """Whether ``mapping`` names a standalone map row."""
+        row = self.software["mappings"].get(mapping) if isinstance(mapping, str) else None
+        return row is not None and row.get("operation") == "map"
+
+    def matrix_mappings(self):
+        """The mapping rows other than standalone maps, in declaration order."""
+        return {name: row for name, row in self.software["mappings"].items() if row.get("operation") != "map"}
+
+    def map_arithmetic(self, mapping):
+        """The selected ``numerics['maps']`` entry of a map mapping."""
+        row = self.software["mappings"][mapping]
+        if row["operation"] != "map":
+            raise ValueError(f"{mapping}: not a map mapping")
+        return self.numerics["maps"][row["arithmetic"]]
 
     def reduction_policy(self, mapping):
         reduction = self.software["mappings"][mapping]["reduction"]

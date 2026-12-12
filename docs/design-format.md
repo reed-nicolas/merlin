@@ -42,6 +42,17 @@ The emitted scalar record has `name`, `arguments`, `result` and `expression`, th
 
 `load_design(path)` assembles the Gemmini spec shipped with the checkout and parses portable declarations as data. `write_design(design, fresh_path)` exports the public format as a flat directory, including configuration when present. The semantic digest covers all resolved views and configuration data. The file hashes identify the public inputs used by the compiler.
 
+## Map mappings
+
+A `SOFTWARE.mappings` row with `operation: 'map'` declares an elementwise or grouped tile function instead of a matrix product. Its fields are `tile` (rank 2), `arithmetic`, `operand_storage`, `result_storage` and `stages`. `arithmetic` names an entry of `NUMERICS.maps`, which lists `inputs` and `results` as format names from `NUMERICS.formats` and a `policy` whose `model` (`engine` and integer `version`) selects Merlin's reference engine. An unknown engine or version is refused.
+
+A bound map tile is a `merlin_iface.tile` with one operand per declared input, each of the mapping's tile shape, and one result per declared result, in the shapes the engine gives. Every operand and result is stored as its declared format's element type; the reference refuses any other shape or element type.
+
+- `bf16_unary_table` v1 takes one 16-bit floating input and returns one 16-bit floating result by table lookup. `policy.table_sha256` is the SHA-256 of the 65,536 little-endian result words in input order. The caller binds the words with `merlin.verification.tile.evaluator(designs, tables)`, keyed by `(unit, mapping)`; words with another digest are refused, and Merlin supplies no table.
+- `scaled_fp8_quantize` v1 takes one 16-bit floating input and returns codes in the format of `policy.codes` and one `unsigned(8)` E8M0 scale code per group. `policy.operand_scale` has the E8M0 record fields `codec`, `elements`, `bias`, `minimum_absmax`, `nonfinite_code`, `exponent_shift`, `encode` and `decode`. The integer `elements` is the size of the trailing block of the tile that shares one scale code, so the scale result keeps the leading extents and has extent 1 in the grouped ones. The scale code is floor(log2(peak)) - `exponent_shift` + `bias`, where peak is the largest finite magnitude in the group, or `bias` when the peak is 0, and codes round each value divided by 2^(code - bias) to nearest even. A group whose nonzero peak is below `minimum_absmax`, or whose code is not below `nonfinite_code`, is refused, as are `elements` that are not a trailing block of the tile.
+
+Map rows have no reduction, so matrix-only consumers (`Design.matrix_mappings()`: dispatch discovery, virtual tile signatures, hardware facts, quantization formats and scheme contracts) skip them, and a matrix-product test case cannot name one. Discovering map candidates in a model and lowering them to a device are not provided yet.
+
 ## Inspect and generate a test
 
 ```sh
