@@ -107,3 +107,22 @@ def test_routes_with_other_arithmetic_or_the_host_are_refused():
         materialize_tiles(ir.parse(text), [design], recipe, routes=[("atlas", "mxu1_matmul")])
     with pytest.raises(InterfaceError, match="routes differ"):
         materialize_tiles(ir.parse(text), [design], recipe, routes=[])
+
+
+def test_the_menu_holds_only_routes_the_selected_compiler_and_allowed_units_offer():
+    design = load_design(SPEC)
+    same = _renamed(design, "atlas_b")
+    text, _ = _source(design, "mxu0_matmul")
+    full, = place(text, [design, same]).tiles
+    assert [a["unit"] for a in full.alternatives] == ["atlas", "atlas_b"]
+    # A same-arithmetic route whose mapping the selected compiler does not offer is not on the menu.
+    site, = place(text, [design, same], tile_mappings=frozenset({"mxu1_matmul"})).tiles
+    assert [(a["unit"], a["mapping"]) for a in site.alternatives] == [("atlas", "mxu0_matmul")]
+    with pytest.raises(PlacementError, match="not a route"):
+        place(text, [design, same], {"sites": {"op0": {"unit": "atlas_b", "variant": 0}}},
+              tile_mappings=frozenset({"mxu1_matmul"}))
+    # A unit that is not among the allowed tile designs is not on the menu either.
+    site, = place(text, [design, same], tile_designs=[design]).tiles
+    assert [a["unit"] for a in site.alternatives] == ["atlas"]
+    site, = place(text, [design, same], tile_mappings=frozenset({"mxu0_matmul"})).tiles
+    assert [a["unit"] for a in site.alternatives] == ["atlas", "atlas_b"]

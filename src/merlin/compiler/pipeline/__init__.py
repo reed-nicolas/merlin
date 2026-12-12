@@ -307,7 +307,7 @@ def lower(bundle: Any, designs: list[Any], plan: dict[str, Any] | str | Path | N
     intake_s = time.perf_counter() - start
     return _lower_programs(programs, bundle, designs, tile_designs, plan, intake_s=intake_s,
                            check_level=check_level, keep_stages=keep_stages, dispatch_runner=dispatch_runner,
-                           tile_recipe=tile_recipe, dialects=dialects)
+                           tile_recipe=tile_recipe, dialects=dialects, tile_mappings=tile_mappings)
 
 
 def lower_prepared(prepared, designs, plan=None, *, bundle=None, tile_recipe=None) -> Lowered:
@@ -321,7 +321,7 @@ def lower_prepared(prepared, designs, plan=None, *, bundle=None, tile_recipe=Non
 
 
 def _lower_programs(programs, bundle, designs, tile_designs, plan, *, intake_s, check_level, keep_stages,
-                    dispatch_runner, tile_recipe, dialects) -> list[Lowered]:
+                    dispatch_runner, tile_recipe, dialects, tile_mappings=None) -> list[Lowered]:
     from merlin.compiler.interface import verify as verify_interface
     from merlin.compiler.interface.materialize import outline, stamp
     from merlin.compiler.interface.tiles import SOURCE, materialize_tiles, reuse_options, select_reuse
@@ -405,7 +405,8 @@ def _lower_programs(programs, bundle, designs, tile_designs, plan, *, intake_s, 
             from merlin.common.digest import sha256_file
             source_sha = sha256_file(bundle.path / "bundle.json") if bundle else prepared.prepared_sha256
             identity = [source_sha, prepared.name, normalized.record()["weight_layouts"]]
-        placement = place(text, designs, plan["placement"], benchmark=benchmark, identity=identity, dialects=dialects)
+        placement = place(text, designs, plan["placement"], benchmark=benchmark, identity=identity, dialects=dialects,
+                          tile_designs=tile_designs, tile_mappings=tile_mappings)
         _refuse_forbidden(placement, designs)
         lap("place")
         outline(function, placement.regions, kinds)

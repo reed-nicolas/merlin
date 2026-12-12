@@ -18,9 +18,9 @@ A plan can only choose from the menu; any other choice is refused. Float contrac
 listed as sites too, so the record says why each one stays on the host.
 
 A source tile already bound to a numerical contract is a site too. Its menu is the declared
-(unit, mapping) first, then every other one among the plan's units that declares the same
-arithmetic identity (``merlin.compiler.interface.tiles.arithmetic_identity``) and accepts its
-types. By default it stays on its declared route. The host is not on its menu until a host
+(unit, mapping) first, then every other one among the plan's allowed tile designs and the
+selected compiler's tile mappings that declares the same arithmetic identity
+(``merlin.compiler.interface.tiles.arithmetic_identity``) and accepts its types. By default it stays on its declared route. The host is not on its menu until a host
 implementation of that arithmetic is qualified, so a plan that chooses the host is refused.
 Automatic placement keeps bound tiles on their declared routes.
 """
@@ -94,8 +94,12 @@ def _route(site: Site) -> tuple[str, str]:
 
 
 def _tile_sites(ops: list[Any], indices: list[int], names: dict[int, str], designs: list[Any],
-                plan: dict[str, Any]) -> list[Site]:
-    """Make each bound source tile a site whose menu holds only routes with its declared arithmetic."""
+                plan: dict[str, Any], mappings: Any = None) -> list[Site]:
+    """Make each bound source tile a site whose menu holds only routes with its declared arithmetic.
+
+    ``designs`` are the tile designs the plan allows and ``mappings`` the tile mappings the selected
+    compiler offers (None for all); a moved route outside either is not on the menu.
+    """
     from merlin.compiler.interface.tiles import tile_routes
 
     units = [d for d in designs if d.name in plan["units"]]
@@ -104,7 +108,9 @@ def _tile_sites(ops: list[Any], indices: list[int], names: dict[int, str], desig
     for index in indices:
         op = ops[index]
         alternatives, counts = [], {}
-        for unit, mapping in tile_routes(op, units, identities):
+        for position, (unit, mapping) in enumerate(tile_routes(op, units, identities)):
+            if position and mappings is not None and mapping not in mappings:
+                continue
             counts[unit] = counts.get(unit, -1) + 1
             alternatives.append({"unit": unit, "variant": counts[unit], "mapping": mapping})
         site = Site(names[index], index, "bound", [d for v in op.operands for d in v.type.get_shape()],
@@ -175,7 +181,8 @@ def _validate(plan: dict[str, Any], units: list[str]) -> dict[str, Any]:
             "shared_operands": plan.get("shared_operands", False), "sites": plan.get("sites", {})}
 
 
-def place(text: str, designs: list[Any], plan: dict[str, Any] | None = None, *, benchmark=None, identity=None, dialects=()) -> Placement:
+def place(text: str, designs: list[Any], plan: dict[str, Any] | None = None, *, benchmark=None, identity=None, dialects=(),
+          tile_designs: list[Any] | None = None, tile_mappings: Any = None) -> Placement:
     """Place every contraction site of a normalized (and transformed) program."""
     from merlin.compiler.discovery import discover
 
@@ -210,7 +217,8 @@ def place(text: str, designs: list[Any], plan: dict[str, Any] | None = None, *, 
         site.alternatives = [{"unit": HOST, "variant": None}] + [
             _summary(region, k, unit) for unit in names for k, region in enumerate(menus[index].get(unit, []))]
 
-    tiles = _tile_sites(ops, tile_indices, site_name, designs, plan)
+    tiles = _tile_sites(ops, tile_indices, site_name, designs if tile_designs is None else tile_designs, plan,
+                        tile_mappings)
     unknown = set(plan["sites"]) - {s.site for s in sites.values()} - {s.site for s in tiles}
     if unknown:
         raise PlacementError(f"the plan names sites the program does not have: {sorted(unknown)[:5]}")
