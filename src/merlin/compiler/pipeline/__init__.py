@@ -325,7 +325,7 @@ def _lower_programs(programs, bundle, designs, tile_designs, plan, *, intake_s, 
                     dispatch_runner, tile_recipe, dialects, supports_region=None) -> list[Lowered]:
     from merlin.compiler.interface import verify as verify_interface
     from merlin.compiler.interface.materialize import outline, stamp
-    from merlin.compiler.interface.tiles import SOURCE, materialize_tiles, reuse_options, select_reuse
+    from merlin.compiler.interface.tiles import SOURCES, materialize_tiles, reuse_options, select_reuse
     from merlin.compiler.normalize import normalize
     from merlin.compiler.normalize.canonical import canonicalize, eliminate_dead
     from merlin.compiler.normalize.cse import eliminate_common
@@ -337,7 +337,7 @@ def _lower_programs(programs, bundle, designs, tile_designs, plan, *, intake_s, 
     for prepared in programs:
         evaluate_bound = None
         if (check_level != "none" or dispatch_runner is not None) and any(
-            ir.op_name(op) == SOURCE for op in prepared.module.walk()
+            ir.op_name(op) in SOURCES for op in prepared.module.walk()
         ):
             from merlin.verification.tile import evaluator
 
