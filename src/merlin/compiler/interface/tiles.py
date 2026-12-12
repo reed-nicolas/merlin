@@ -293,10 +293,83 @@ def verified_tile_values(module, designs, recipe, mappings=None):
                      for value in (*op.operands, *op.results))
 
 
-def materialize_tiles(module, designs, recipe):
+def arithmetic_identity(design, mapping):
+    """What a tile computes, apart from where it runs: its executable tensor ABI and declared reduction policy.
+
+    Two mappings with the same identity are evaluated by the same independent reference on the same
+    operand words. A mapping without an executable virtual tile has no identity and never substitutes.
+    """
+    from dataclasses import asdict
+
+    from merlin.contracts.dialects.virtual import virtual_tile_signatures
+
+    signature = virtual_tile_signatures(design).get(mapping)
+    if signature is None:
+        return None
+    return canonical_sha256({"signature": asdict(signature), "policy": design.reduction_policy(mapping)})
+
+
+def tile_routes(op, designs, identities=None):
+    """The declared (unit, mapping) of a bound source tile, then every other one that computes the same words.
+
+    A route must declare the same arithmetic identity, accept the tile's operand and result types, and
+    issue no instruction its design forbids. The declared route is listed first even when its design is
+    not among ``designs``; materialization refuses it then. ``identities`` caches
+    ``arithmetic_identity`` by (unit, mapping) across the tiles of one program.
+    """
+    from merlin.contracts.isa.policy import ForbiddenInstruction, forbidden, instruction_uses, refuse
+
+    unit, mapping = (getattr(op.attributes.get(key), "data", None) for key in ("unit", "mapping"))
+    routes = [(unit, mapping)]
+    identities = {} if identities is None else identities
+
+    def identity_of(design, name):
+        if (design.name, name) not in identities:
+            identities[design.name, name] = arithmetic_identity(design, name)
+        return identities[design.name, name]
+
+    source = next((d for d in designs if d.name == unit), None)
+    if source is None or mapping not in source.software["mappings"]:
+        return routes
+    identity = identity_of(source, mapping)
+    if identity is None:
+        return routes
+    operands, results = [v.type for v in op.operands], [v.type for v in op.results]
+    for design in designs:
+        for name in design.software["mappings"]:
+            if (design.name, name) == (unit, mapping) or identity_of(design, name) != identity:
+                continue
+            try:
+                inputs, output = _types(design, name, len(operands) == 3)
+                refuse(forbidden(design), instruction_uses(design, name), what=f"tile {name}")
+            except (InterfaceError, ForbiddenInstruction):
+                continue
+            if operands == inputs and results == [output]:
+                routes.append((design.name, name))
+    return routes
+
+
+def materialize_tiles(module, designs, recipe, routes=None):
+    """Bind each source tile to its declared unit, or to the route placement chose for it.
+
+    ``routes`` lists one (unit, mapping) per source tile in program order. A route other than the
+    declared one must compute the declared arithmetic identity.
+    """
+    sources = list(_source_tiles(module, designs, recipe))
+    if routes is not None and len(routes) != len(sources):
+        raise InterfaceError("tile routes differ from the bound source tiles")
+    units = {d.name: d for d in designs}
     bound = []
-    for op, design, attrs in list(_source_tiles(module, designs, recipe)):
-        replacement = tile_op(design, attrs["mapping"], op.operands)
+    for index, (op, design, attrs) in enumerate(sources):
+        unit, mapping = routes[index] if routes is not None else (attrs["unit"], attrs["mapping"])
+        target = units.get(unit)
+        if target is None or mapping not in target.software["mappings"]:
+            raise InterfaceError(f"tile route {unit}.{mapping} has no configured design")
+        moved = (unit, mapping) != (attrs["unit"], attrs["mapping"])
+        if moved and (arithmetic_identity(design, attrs["mapping"]) is None
+                      or arithmetic_identity(target, mapping) != arithmetic_identity(design, attrs["mapping"])):
+            raise InterfaceError(f"tile route {unit}.{mapping} does not compute the bound arithmetic")
+        replacement = tile_op(target, mapping, op.operands)
         Rewriter.replace_op(op, replacement)
-        bound.append(attrs)
+        bound.append({**attrs, "route": {"unit": unit, "mapping": mapping}} if moved else attrs)
     return bound

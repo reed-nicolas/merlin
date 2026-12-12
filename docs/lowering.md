@@ -19,7 +19,7 @@ The phases always run, in this order. A plan cannot add a phase, skip one, or re
 | normalize | exact cleanup every program receives | Merlin | `compiler/normalize` |
 | transform | exact library passes | **plan**: which ones, in what order, with what options | `compiler/pipeline.TRANSFORMS` |
 | cleanup | unread values and duplicate work the transforms left behind | Merlin | `compiler/normalize` |
-| place | legal alternatives for each contraction site, on each unit | Merlin decides legality; **the plan** chooses among the legal alternatives | `compiler/placement` |
+| place | legal alternatives for each contraction site and each bound source tile, on each unit | Merlin decides legality; **the plan** chooses among the legal alternatives | `compiler/placement` |
 | materialize | each placed region becomes a `dispatch`; residency intent is recorded | Merlin | `compiler/interface/materialize.py` |
 | emit | the interface rules | Merlin | `compiler/interface.verify` |
 | check | the independent interpreter must match the prepared program bit for bit | Merlin | `compiler/pipeline.check`, `verification/interface.py` |
@@ -30,7 +30,7 @@ The split follows one rule. **Anything that decides what the program computes, o
 - **Normalization and cleanup** change no value, and no target would decline them, so they always run.
 - **Legality** of a region on a unit comes from the unit's design description, through shared discovery (`merlin.compiler.discovery.discover`): its mappings, numerics and readout bindings. An agent that could declare a region legal could make the program compute something else.
 - **Boundaries** are mechanical once placement is fixed. Their correctness is the outlining rules below, not a choice.
-- **Selectable:** which exact transforms run, and their order and options; which legal alternative each site takes (host, a unit, which fused variant); the unit preference order; and whether two products that share an operand become one dispatch. These depend on a target's costs, which an agent experiment measures. The host is always legal.
+- **Selectable:** which exact transforms run, and their order and options; which legal alternative each site takes (host, a unit, which fused variant); the unit preference order; and whether two products that share an operand become one dispatch. These depend on a target's costs, which an agent experiment measures. The host is always legal for a contraction site.
 
 Fusion lives in two places. Fusion that never changes a value and that every target wants (pointwise chains, CSE through provenance) is normalization. A unit's fusion candidates (absorbing a bias preload, a rectifier and a scaled exit into the contraction's readout, or two products sharing a retained operand) are the alternatives legality offers at each site. The plan picks among them.
 
@@ -48,12 +48,13 @@ A plan is data that an agent experiment or a person writes:
 ```
 
 - `transforms` lists passes in execution order. Both `layout.propagate` and `layout.islands` accept a positive integer `maximum_added_operations`. Merlin validates the plan before lowering and verifies the module after each transform. With `--check each`, it also compares each result with the prepared program.
-- `placement.units`: the preference order among the given designs. An empty list keeps everything on the host.
+- `placement.units`: the preference order among the given designs. An empty list keeps every contraction on the host. A program with a bound source tile is then refused, since a bound tile has no host route.
 - `placement.prefer`: `largest` (the default) absorbs as many operations as a legal region allows; `smallest` takes the bare contraction.
 - `placement.shared_operands`: replaces two bare products that retain one operand with one dispatch.
 - `placement.sites`: per-site overrides, either `"host"` or `{unit, variant}`. A variant indexes that site's legal alternatives on that unit, as `placement.json` lists them.
+- A source tile already bound to a numerical contract is a site too, listed under `bound_tile_sites`. Its menu is its declared unit and mapping, then every other mapping the selected compiler offers (the `tile_mappings` of its manifest, which `merlin oot lower`, the dispatch catalog, and OOT grading pass; `merlin lower` without a compiler offers every mapping of the given designs) on a unit in `placement.units` that declares the same arithmetic identity (the executable tile signature and the reduction policy) and accepts the tile's types. It keeps its declared route by default. Materialization rechecks the identity, and the final check evaluates the moved tile with its new contract. The host is not on its menu until a host implementation of that arithmetic is qualified. Automatic placement keeps every bound tile on its declared route and refuses a per-site choice for one.
 
-Anything else is refused by name: an unknown pass, an option of the wrong type, an unknown site, a unit that was not given, or a variant outside the legal menu. Without a plan, no transforms run and every site takes its largest legal region on the first unit.
+Anything else is refused by name: an unknown pass, an option of the wrong type, an unknown site, a unit that was not given, or a variant outside the legal menu. Without a plan, no transforms run, every contraction site takes its largest legal region on the first unit, and every bound tile keeps its declared route.
 
 ## `merlin_iface`
 
@@ -102,7 +103,7 @@ Outlining is refused, before anything changes, if an intermediate value of the r
 `DIR/<program>/`:
 
 - `interface.mlir`: `merlin_iface`.
-- `placement.json` (`merlin.placement`): for every contraction site, its kind, shape, full menu of legal alternatives (unit, variant, mapping, exit, absorbed operations, parameters), the choice and why. Float contractions are listed, with the reason they stay on the host.
+- `placement.json` (`merlin.placement`): for every contraction site, its kind, shape, full menu of legal alternatives (unit, variant, mapping, exit, absorbed operations, parameters), the choice and why. Float contractions are listed, with the reason they stay on the host. `bound_tile_sites` lists each bound source tile the same way, with its menu of routes (unit, variant, mapping), and `bound_tiles` records each materialized tile's declared unit, mapping, design and contract digests, plus `route` when the plan moved it.
 - `lowering.json` (`merlin.lowering`): the phases, the plan digest, unit design digests, normalization rewrites and weight layouts, transforms with rewrite counts, the interface census (dispatches and contractions per unit, host operations), the check, and the time per phase.
 - With `--stages`, inspect `normalized.mlir`, each `transform-NN-PASS.mlir` before cleanup, and
   `transformed.mlir` after cleanup when the plan requests transforms. Each transform record links
