@@ -9,7 +9,7 @@ def quantization_evidence(design):
     from .formats import mapping_formats
 
     result = {"schema": "merlin.quantization_evidence.v1", "design_sha256": design.sha256, "mappings": {}}
-    for i, name in enumerate(design.software["mappings"]):
+    for i, name in enumerate(design.matrix_mappings()):
         derived = mapping_formats(design, name)
         profile = derived.get("floating_recipe")
         rows = []
