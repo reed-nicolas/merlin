@@ -34,6 +34,10 @@ Operations (only inside a dispatch body, which reads nothing from outside it):
   ``scale`` the result is ``i32``. A commit may carry ``prov.int8_conversion``.
 * ``merlin_iface.yield``: the body's results, in the dispatch's result order.
 
+A connected dispatch (``merlin.compiler.interface.materialize.connect``) instead runs bound
+operations (``merlin_iface.tile``, ``merlin_iface.scaled_tile``) of its unit in program order, and
+carries ``mappings``, its members' distinct mappings in program order, in place of ``mapping``.
+
 Dispatch attributes: ``unit`` (a design in ``merlin_iface.units``), ``mapping`` (that design's
 mapping the region was matched to), ``sites`` (the contractions' ``prov.region_id``),
 ``resident`` (operands stored in the bundle, invariant across invocations: they may be
@@ -48,6 +52,7 @@ from typing import Any
 
 DIALECT = "merlin_iface"
 DISPATCH, MATMUL, COMMIT, YIELD = (f"{DIALECT}.{name}" for name in ("dispatch", "matmul", "commit", "yield"))
+BOUND = (f"{DIALECT}.tile", f"{DIALECT}.scaled_tile")
 EPILOGUE = ("relu", "scale")
 
 
@@ -103,8 +108,33 @@ def _check_commit(op: Any) -> None:
         raise InterfaceError(f"commit result {result}")
 
 
-def _check_dispatch(op: Any, units: set[str]) -> dict[str, Any]:
-    for key in ("unit", "mapping", "sites", "resident", "resident_results"):
+def _check_bound(op: Any, digests: dict[str, Any], designs) -> tuple[str, bool]:
+    """The unit of a bound operation, and whether it is a map."""
+    from merlin.common.digest import is_sha256
+    from .tiles import PINS, SCALED, verify_tile
+
+    attrs = {k: getattr(op.attributes.get(k), "data", None) for k in PINS}
+    unit = attrs["unit"]
+    selected = next((d for d in designs or () if d.name == unit), None)
+    mapped = selected is not None and selected.is_map(attrs["mapping"])
+    if (unit not in digests or not attrs["mapping"] or not is_sha256(attrs["design_sha256"])
+            or attrs["design_sha256"] != digests[unit].data
+            or not is_sha256(attrs["contract_sha256"])
+            or not mapped and (len(op.operands) not in ((4, 5) if op_name(op) == SCALED else (2, 3))
+                               or len(op.results) != 1)
+            or op.regions or op.successors):
+        raise InterfaceError("invalid typed tile or unit digest")
+    if designs is not None:
+        if selected is None:
+            raise InterfaceError(f"missing design for {unit}")
+        verify_tile(op, selected)
+    return unit, mapped
+
+
+def _check_dispatch(op: Any, digests: dict[str, Any], designs=None) -> dict[str, Any]:
+    units = set(digests)
+    connected = "mappings" in op.attributes
+    for key in ("unit", "mappings" if connected else "mapping", "sites", "resident", "resident_results"):
         if key not in op.attributes:
             raise InterfaceError(f"dispatch without {key}")
     unit = op.attributes["unit"].data
@@ -124,19 +154,27 @@ def _check_dispatch(op: Any, units: set[str]) -> dict[str, Any]:
     if [v.type for v in inner[-1].operands] != [r.type for r in op.results]:
         raise InterfaceError("yield types must match the dispatch results")
     defined = {id(a) for a in block.args}
-    matmuls = 0
+    matmuls, mappings = 0, []
     for body_op in inner:
         name = op_name(body_op)
         if any(id(v) not in defined for v in body_op.operands):
             raise InterfaceError(f"{name} reads a value from outside its dispatch")
-        if name == MATMUL:
+        if name == MATMUL and not connected:
             _check_matmul(body_op)
             matmuls += 1
-        elif name == COMMIT:
+        elif name == COMMIT and not connected:
             _check_commit(body_op)
+        elif name in BOUND and connected:
+            member, mapped = _check_bound(body_op, digests, designs)
+            if member != unit:
+                raise InterfaceError(f"a {unit} dispatch runs a {member} operation")
+            mappings.append(body_op.attributes["mapping"].data)
+            matmuls += not mapped
         elif name != YIELD or body_op is not inner[-1]:
             raise InterfaceError(f"{name} inside a dispatch")
         defined.update(id(r) for r in body_op.results)
+    if connected and (not mappings or _strings(op.attributes["mappings"]) != list(dict.fromkeys(mappings))):
+        raise InterfaceError("a connected dispatch's mappings are its members' distinct mappings in program order")
     return {"unit": unit, "matmuls": matmuls}
 
 
@@ -145,7 +183,7 @@ def verify(module: Any, designs=None) -> dict[str, Any]:
     attributes = module.attributes
     if f"{DIALECT}.program" not in attributes or f"{DIALECT}.units" not in attributes:
         raise InterfaceError(f"a {DIALECT} module names its program and units")
-    units = set(attributes[f"{DIALECT}.units"].data)
+    digests = attributes[f"{DIALECT}.units"].data
     functions = [op for op in module.ops if op.name == "func.func" and op.body.blocks]
     if len(functions) != 1:
         raise InterfaceError("one function with a body")
@@ -154,30 +192,13 @@ def verify(module: Any, designs=None) -> dict[str, Any]:
     host = 0
     for op in functions[0].body.blocks[0].ops:
         name = op_name(op)
-        if name in ("merlin_iface.tile", "merlin_iface.scaled_tile"):
-            from merlin.common.digest import is_sha256
-            from .tiles import PINS, SCALED, verify_tile
-
-            attrs = {k: getattr(op.attributes.get(k), "data", None) for k in PINS}
-            unit = attrs["unit"]
-            selected = next((d for d in designs or () if d.name == unit), None)
-            mapped = selected is not None and selected.is_map(attrs["mapping"])
-            if (unit not in units or not attrs["mapping"] or not is_sha256(attrs["design_sha256"])
-                    or attrs["design_sha256"] != attributes[f"{DIALECT}.units"].data[unit].data
-                    or not is_sha256(attrs["contract_sha256"])
-                    or not mapped and (len(op.operands) not in ((4, 5) if name == SCALED else (2, 3))
-                                       or len(op.results) != 1)
-                    or op.regions or op.successors):
-                raise InterfaceError("invalid typed tile or unit digest")
-            if designs is not None:
-                if selected is None:
-                    raise InterfaceError(f"missing design for {unit}")
-                verify_tile(op, selected)
+        if name in BOUND:
+            unit, mapped = _check_bound(op, digests, designs)
             dispatches[unit] = dispatches.get(unit, 0) + 1
             contractions[unit] = contractions.get(unit, 0) + (not mapped)
             continue
         if name == DISPATCH:
-            row = _check_dispatch(op, units)
+            row = _check_dispatch(op, digests, designs)
             dispatches[row["unit"]] = dispatches.get(row["unit"], 0) + 1
             contractions[row["unit"]] = contractions.get(row["unit"], 0) + row["matmuls"]
             continue
@@ -190,4 +211,4 @@ def verify(module: Any, designs=None) -> dict[str, Any]:
     return {"dispatches": dispatches, "contractions": contractions, "host_ops": host - 1}
 
 
-__all__ = ["COMMIT", "DISPATCH", "EPILOGUE", "MATMUL", "YIELD", "InterfaceError", "op_name", "verify"]
+__all__ = ["BOUND", "COMMIT", "DISPATCH", "EPILOGUE", "MATMUL", "YIELD", "InterfaceError", "op_name", "verify"]

@@ -2,6 +2,7 @@
 
 import copy
 import dataclasses
+import hashlib
 from pathlib import Path
 
 import ml_dtypes
@@ -11,17 +12,20 @@ import pytest
 from merlin.compiler.frontend import ir
 from merlin.compiler.interface import InterfaceError, verify
 from merlin.compiler.interface.materialize import stamp
-from merlin.compiler.interface.tiles import SCALED, TILE, contract_digest, materialize_tiles
+from merlin.compiler.interface.tiles import SCALED, TILE, bind_maps, contract_digest, materialize_tiles
 from merlin.contracts import load_design, signed, unsigned
 from merlin.contracts.model import Design
 from merlin.verification.reference import ReferenceError
 from merlin.verification.tile import evaluator
 
 ROOT = Path(__file__).resolve().parents[3]
-MATRIX, QUANTIZE = "mxu1_matmul", "quantize_static"
+MATRIX, QUANTIZE, RECTIFY = "mxu1_matmul", "quantize_static", "rectify"
+WORDS = np.arange(1 << 16, dtype="<u2")
+ORDERED = np.where(WORDS.view(ml_dtypes.bfloat16).astype(np.float32) < 0, 0, WORDS).astype("<u2")
+SIGN = np.where(WORDS & 0x8000, 0, WORDS).astype("<u2")
 
 
-def _design(*, bias_add="binary32_nearest_even"):
+def _design(*, bias_add="binary32_nearest_even", rectifier=None):
     """The matrix example plus a static quantizer and the operand scales of its scaled product."""
     design = load_design(ROOT / "examples/designs/atlas/spec")
     software, numerics = copy.deepcopy(design.software), copy.deepcopy(design.numerics)
@@ -41,6 +45,11 @@ def _design(*, bias_add="binary32_nearest_even"):
         "operation": "map", "tile": [32, 32], "arithmetic": "static", "operand_storage": memory,
         "result_storage": memory, "stages": [{"role": "load", "instruction": load, "controls": []},
                                              {"role": "store", "instruction": store, "controls": []}]}
+    if rectifier is not None:
+        numerics["maps"]["rectifier"] = {"inputs": ["result"], "results": ["result"], "policy": {
+            "model": {"engine": "bf16_unary_table", "version": 1},
+            "table_sha256": hashlib.sha256(rectifier.tobytes()).hexdigest()}}
+        software["mappings"][RECTIFY] = {**software["mappings"][QUANTIZE], "arithmetic": "rectifier"}
     reduction = numerics["reductions"][software["mappings"][MATRIX]["reduction"]]["policy"]
     reduction["scale"] = {**reduction["scale"], "bias_add": bias_add, "operands": {
         "lhs": {"format": "code", "codec": "E8M0", "bias": 127, "elements": 1024},
@@ -283,3 +292,108 @@ def test_scales_and_restored_readouts_outside_the_declared_domain_are_refused(lh
 def test_a_scaled_tile_with_a_readout_other_than_bf16_is_refused():
     with pytest.raises(ReferenceError, match="restores only a BF16 readout"):
         _scaled(_design(), 127, 0, result="f32")
+
+
+def _chain_inputs(flip=False):
+    rng = np.random.default_rng(3)
+    values = [-1.0, -0.5, 0.0, 0.5, 1.0]
+    x = rng.choice(values, (32, 32)).astype(ml_dtypes.bfloat16)
+    if flip:
+        words = x.view("<u2").reshape(-1)
+        words[np.flatnonzero(words)[0]] ^= 0x8000
+    return [x, rng.choice(values, (32, 32)).astype(ml_dtypes.float8_e4m3fn), np.full((32, 1), -5, np.int32),
+            rng.choice(values, 32).astype(ml_dtypes.bfloat16) * 2.0 ** -4]
+
+
+def _outputs(text, design, tables, flip=False):
+    from merlin.verification import reference
+
+    run = evaluator([design], tables)
+    return [np.asarray(r).view("<u2").copy() for r in reference.evaluate(reference.parse(text), _chain_inputs(flip),
+                                                                        evaluate_bound=run)]
+
+
+def test_an_elementwise_generic_binds_only_to_a_map_whose_table_it_computes_on_every_word(tmp_path):
+    design = _design(rectifier=ORDERED)
+    function = ir.entry_function(ir.parse(_prepare(tmp_path, design, unrelated=False).prepared_text))
+    bound, tables = bind_maps(function, [design])
+    assert [row["mapping"] for row in bound] == [RECTIFY, RECTIFY]
+    assert tables == {(design.name, RECTIFY): ORDERED.tobytes()}
+    assert [ir.op_name(op) for op in function.body.block.ops].count(TILE) == 2
+    assert not any(op.name == "linalg.generic" for op in function.walk())
+    assert np.count_nonzero(ORDERED != SIGN) == 128  # -0 and the 127 negative NaNs
+    other = _design(rectifier=SIGN)
+    function = ir.entry_function(ir.parse(_prepare(tmp_path, other, unrelated=False).prepared_text))
+    assert bind_maps(function, [other]) == ([], {})
+    assert sum(op.name == "linalg.generic" for op in function.walk()) == 2
+
+
+_FAST = "fastmath = #arith.fastmath<none>"
+_POSITIONAL = f"""
+    %one = "arith.constant"() <{{value = 1.000000e+00 : bf16}}> : () -> bf16
+    %row = "linalg.index"() <{{dim = 0 : i64}}> : () -> index
+    %first = "arith.constant"() <{{value = 0 : index}}> : () -> index
+    %at = "arith.cmpi"(%row, %first) <{{predicate = 0 : i64}}> : (index, index) -> i1
+    %is = "arith.cmpf"(%in, %one) <{{predicate = 1 : i64, {_FAST}}}> : (bf16, bf16) -> i1
+    %both = "arith.andi"(%at, %is) : (i1, i1) -> i1
+    %y = "arith.select"(%both, %zero, %max) : (i1, bf16, bf16) -> bf16"""
+_CAPTURED = f"""
+    %is = "arith.cmpf"(%in, %t) <{{predicate = 1 : i64, {_FAST}}}> : (bf16, bf16) -> i1
+    %y = "arith.select"(%is, %zero, %max) : (i1, bf16, bf16) -> bf16"""
+
+
+@pytest.mark.parametrize("extra", [_POSITIONAL, _CAPTURED], ids=["index", "captured"])
+def test_a_generic_whose_result_depends_on_more_than_its_input_element_stays_unbound(extra):
+    from merlin.verification import reference
+
+    tile = "tensor<32x32xbf16>"
+    function = ir.entry_function(ir.parse(f"""
+func.func @main(%x: {tile}, %t: bf16) -> {tile} {{
+  %i = "tensor.empty"() : () -> {tile}
+  %r = "linalg.generic"(%x, %i) <{{indexing_maps = [affine_map<(d0, d1) -> (d0, d1)>,
+      affine_map<(d0, d1) -> (d0, d1)>], iterator_types = [#linalg.iterator_type<parallel>,
+      #linalg.iterator_type<parallel>], operandSegmentSizes = array<i32: 1, 1>}}> ({{
+  ^bb0(%in: bf16, %out: bf16):
+    %zero = "arith.constant"() <{{value = 0.000000e+00 : bf16}}> : () -> bf16
+    %less = "arith.cmpf"(%in, %zero) <{{predicate = 4 : i64, {_FAST}}}> : (bf16, bf16) -> i1
+    %max = "arith.select"(%less, %zero, %in) : (i1, bf16, bf16) -> bf16{extra}
+    "linalg.yield"(%y) : (bf16) -> ()
+  }}) : ({tile}, {tile}) -> {tile}
+  func.return %r : {tile}
+}}
+"""))
+    design = _design(rectifier=ORDERED)
+    assert bind_maps(function, [design]) == ([], {})
+    (generic,) = [op for op in function.walk() if op.name == "linalg.generic"]
+    if extra is _POSITIONAL:
+        ones = np.ones((32, 32), ml_dtypes.bfloat16)
+        (y,) = reference.evaluate_op(generic, {id(generic.inputs[0]): ones, id(generic.outputs[0]): ones})
+        assert np.count_nonzero(np.asarray(y) != ones) == 32
+
+
+def test_a_dispatch_across_mappings_lists_them_in_program_order(tmp_path):
+    from merlin.compiler.pipeline import lower_prepared
+
+    design = _design(rectifier=ORDERED)
+    prepared = _prepare(tmp_path, design, unrelated=False)
+    separate = lower_prepared(prepared, [design])
+    assert separate.placement["dispatches"] == 6 and "connected_dispatches" not in separate.placement
+    connected = lower_prepared(prepared, [design], {"schema": "merlin.plan", "placement": {"connect": True}})
+    assert connected.placement["connected_dispatches"] == [
+        {"unit": design.name, "mappings": [QUANTIZE, MATRIX, RECTIFY], "members": 6}]
+    assert connected.placement["dispatches"] == 1
+    assert verify(ir.parse(connected.text), [design]) == {
+        "dispatches": {design.name: 1}, "contractions": {design.name: 2}, "host_ops": 0}
+
+    tables = {(design.name, RECTIFY): ORDERED.tobytes()}
+    expected = _outputs(prepared.prepared_text, design, tables)
+    assert np.count_nonzero(expected[0]) and np.count_nonzero(expected[0] == 0)
+    for lowered in (separate, connected):
+        assert all(np.array_equal(a, b) for a, b in zip(_outputs(lowered.text, design, tables), expected, strict=True))
+    mutated = _outputs(connected.text, design, tables, flip=True)
+    assert not all(np.array_equal(a, b) for a, b in zip(mutated, expected, strict=True))
+    reordered = connected.text.replace(f'mappings = ["{QUANTIZE}", "{MATRIX}", "{RECTIFY}"]',
+                                       f'mappings = ["{MATRIX}", "{QUANTIZE}", "{RECTIFY}"]')
+    assert reordered != connected.text
+    with pytest.raises(InterfaceError, match="distinct mappings in program order"):
+        verify(ir.parse(reordered), [design])
