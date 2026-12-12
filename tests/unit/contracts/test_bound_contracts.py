@@ -138,6 +138,10 @@ def test_the_bias_is_added_after_restoring_and_rounded_to_nearest_even():
     materialize_tiles(module, [design], None)
     y = _run(design, module, *_inputs(np.full(32, 5)))[2]
     assert y.view("<u2").tolist() == [[0x3FE1] * 32] * 32  # 1.75 + 3 * 2**-9 rounds up, truncation is 0x3FE0
+    design = _design(bias_add="binary32_toward_zero")
+    module = _program(design)
+    materialize_tiles(module, [design], None)
+    assert _run(design, module, *_inputs(np.full(32, 5)))[2].view("<u2").tolist() == [[0x3FE0] * 32] * 32
 
 
 def test_a_scaled_tile_without_bias_restores_the_readout():
