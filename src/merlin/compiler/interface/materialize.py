@@ -212,7 +212,7 @@ def _copy(op: Any, values: dict[int, Any]) -> Operation:
 
 
 def connect(function: Any, members: list[Any], kinds: dict[int, str]) -> Operation:
-    """Run dispatches and bound tiles of one unit and mapping as a single dispatch, if that is exact.
+    """Run dispatches and bound tiles of one unit and mapping as a single dispatch.
 
     The body runs the members in program order. Its results are the member results read outside
     the group, so a member with several results keeps each one that is read. As for an outlined

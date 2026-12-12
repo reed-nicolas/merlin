@@ -179,7 +179,7 @@ def _chained_tiles(design, observe_first=False):
     return module, first, second
 
 
-def _outputs(module, design):
+def _outputs(module, design, flip=False):
     import numpy as np
 
     from merlin.verification import reference
@@ -188,6 +188,9 @@ def _outputs(module, design):
     rng = np.random.default_rng(11)
     values = [-2.0, -1.0, -0.5, 0.0, 0.5, 1.0, 2.0]
     inputs = [rng.choice(values, (32, 32)).astype(reference.storage_dtype("f8E4M3FN")) for _ in range(2)]
+    if flip:
+        codes = inputs[0].view(np.uint8).reshape(-1)
+        codes[np.flatnonzero(codes & 0x7F)[0]] ^= 0x80
     text = ir.print_generic(module)
     return [np.asarray(r).view(np.uint16).copy() for r in
             reference.evaluate(reference.parse(text), inputs, evaluate_bound=evaluator([design]))]
@@ -241,6 +244,8 @@ def test_connect_refuses_a_result_read_inside_the_group():
 def test_a_target_plan_connects_adjacent_bound_tiles(tmp_path):
     from functools import partial
 
+    import numpy as np
+
     from merlin.compiler.frontend.bundle import Argument, Program, Result, TensorRef
     from merlin.compiler.frontend.prepare import prepare_program
     from merlin.compiler.interface.tiles import verified_tile_values
@@ -270,3 +275,9 @@ def test_a_target_plan_connects_adjacent_bound_tiles(tmp_path):
     assert connected.placement["connected_dispatches"] == [{"unit": "atlas", "mapping": "mxu1_matmul", "members": 2}]
     assert connected.placement["dispatches"] == 1
     assert verify(ir.parse(connected.text), [design])["dispatches"] == {"atlas": 1}
+    expected = _outputs(module, design)
+    for lowered in (separate, connected):
+        words = _outputs(ir.parse(lowered.text), design)
+        assert len(words) == len(expected) and all(np.array_equal(a, b) for a, b in zip(words, expected))
+    mutated = _outputs(ir.parse(connected.text), design, flip=True)
+    assert not all(np.array_equal(a, b) for a, b in zip(mutated, expected))
