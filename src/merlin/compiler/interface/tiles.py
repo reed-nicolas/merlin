@@ -377,3 +377,71 @@ def materialize_tiles(module, designs, recipe):
         Rewriter.replace_op(op, replacement)
         bound.append(attrs)
     return bound
+
+
+def bind_maps(function, designs):
+    """Bind each top-level elementwise ``linalg.generic`` whose body is a scalar function of its input element alone
+    and whose result on every input word is a declared map's table.
+
+    Returns the bound pins and the table words, by ``(unit, mapping)``, the reference evaluates them with.
+    """
+    from merlin.verification.tile import map_engine
+
+    maps = [(d, m) for d in designs for m in d.software["mappings"] if d.is_map(m)]
+    bound, tables = [], {}
+    for op in list(function.body.block.ops):
+        if not maps or not _elementwise(op) or not _scalar(op):
+            continue
+        words = None
+        for design, mapping in maps:
+            if ([v.type for v in op.inputs], [r.type for r in op.results]) != _map_types(design, mapping):
+                continue
+            words = _words(op) if words is None else words
+            try:
+                map_engine(design, mapping).check_table(words)
+            except ValueError:
+                continue
+            Rewriter.replace_op(op, tile_op(design, mapping, list(op.inputs)))
+            bound.append(_pins(design, mapping))
+            tables[(design.name, mapping)] = words
+            break
+    return bound, tables
+
+
+def _elementwise(op):
+    from xdsl.ir.affine import AffineMap
+
+    from merlin.compiler.normalize.fusion import parallel
+
+    return (parallel(op) and len(op.inputs) == len(op.outputs) == 1
+            and all(m.data == AffineMap.identity(m.data.num_dims) for m in op.indexing_maps)
+            and not op.body.blocks[0].args[1].uses and op.inputs[0].type.get_shape() == op.results[0].type.get_shape())
+
+
+def _scalar(op):
+    body = list(op.body.walk())
+    inside = {id(op.body.blocks[0].args[0])} | {id(r) for o in body for r in o.results}
+    return all(o.name == "linalg.yield" or o.name.partition(".")[0] in ("arith", "math") for o in body) and all(
+        id(v) in inside for o in body for v in o.operands)
+
+
+def _words(op):
+    """The op's result words for every 16-bit input word, in input order, or ``b""`` if it has no reference."""
+    import numpy as np
+
+    from merlin.verification import reference
+
+    value = op.inputs[0].type
+    dtype = np.dtype(reference.storage_dtype(str(value.element_type)))
+    if dtype.itemsize != 2:
+        return b""
+    shape = value.get_shape()
+    inputs = np.resize(np.arange(1 << 16, dtype="<u2"), -(-(1 << 16) // prod(shape)) * prod(shape))
+    results = []
+    try:
+        for chunk in inputs.view(dtype).reshape(-1, *shape):
+            env = {id(op.inputs[0]): chunk, id(op.outputs[0]): np.zeros(shape, dtype)}
+            results.append(np.asarray(reference.evaluate_op(op, env)[0]).reshape(-1))
+    except reference.ReferenceError:
+        return b""
+    return np.ascontiguousarray(np.concatenate(results)[:1 << 16]).view("<u2").tobytes()
