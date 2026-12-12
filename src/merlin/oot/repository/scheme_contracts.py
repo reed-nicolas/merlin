@@ -43,7 +43,9 @@ def design_schemes(design):
         contracts[contract_digest(body)] = f"{mapping} / raw virtual tile"
     runtime_workloads = [w["id"] for w in design.application["workloads"]
                          if w.get("quantization", {}).get("runtime_products")]
-    for mapping in design.software["mappings"]:
+    for mapping, row in design.software["mappings"].items():
+        if row.get("operation") == "map":
+            continue
         found = mapping_formats(design, mapping)
         if profile := found.get("floating_recipe"):
             raw = {**profile, "mapping": mapping, "design_sha256": design.sha256}

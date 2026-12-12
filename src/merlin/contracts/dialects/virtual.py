@@ -139,6 +139,8 @@ def virtual_tile_signatures(design):
     """Derive the set of pure reduction ops eligible for virtual dialect generation."""
     signatures = {}
     for name, mapping in design.software["mappings"].items():
+        if mapping.get("operation") == "map":
+            continue
         signature = (mx_fp8_tile_signature(design, name) or _mx_packed_signature(design, name, mapping)
                      or _anchored_signature(design, name, mapping)
                      or _dense_tile_signature(design, name, mapping))

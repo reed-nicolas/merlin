@@ -145,7 +145,8 @@ def quant_formats(design):
         "target": design.name,
         "design_sha256": design.sha256,
         "mappings": {
-            name: mapping_formats(design, name) for name in design.software["mappings"]
+            name: mapping_formats(design, name) for name, row in design.software["mappings"].items()
+            if row.get("operation") != "map"
         },
     }
 

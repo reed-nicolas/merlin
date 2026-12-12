@@ -113,7 +113,9 @@ def finite_dot_candidates(design, module):
     candidates = []
     if not roots:
         return candidates
-    for mapping in design.software["mappings"]:
+    for mapping, row in design.software["mappings"].items():
+        if row.get("operation") == "map":
+            continue
         recipe = floating_recipe(design, mapping)
         if recipe is None:
             continue
