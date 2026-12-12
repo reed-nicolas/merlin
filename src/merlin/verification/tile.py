@@ -1,6 +1,8 @@
 """Execute contract-bound tiles in the independent interface reference."""
 
+import copy
 import hashlib
+from collections.abc import Mapping
 from functools import partial
 from math import prod
 
@@ -31,7 +33,8 @@ def evaluator(designs, tables=None):
 
 def _evaluate(designs, signatures, tables, op, env):
     name = op.op_name.data if op.name == "builtin.unregistered" else op.name
-    if name not in ("m2m_contract.tile", "merlin_iface.tile"):
+    if name not in ("m2m_contract.tile", "m2m_contract.quantize", "m2m_contract.scaled_tile",
+                    "merlin_iface.tile", "merlin_iface.scaled_tile"):
         return None
     unit, mapping = (op.attributes[name].data for name in ("unit", "mapping"))
     design = designs.get(unit)
@@ -41,6 +44,8 @@ def _evaluate(designs, signatures, tables, op, env):
         raise ReferenceError(f"{unit}.{mapping} has a different selected design")
     if design.is_map(mapping):
         return _evaluate_map(design, unit, mapping, tables.get((unit, mapping)), op, env)
+    if name.endswith("scaled_tile"):
+        return _evaluate_scaled(design, unit, mapping, op, env)
     signature = signatures[unit].get(mapping)
     if signature is None or len(op.operands) not in ((2, 3) if signature.seeded else (2,)) or len(op.results) != 1:
         raise ReferenceError(f"{unit}.{mapping} has no executable reference for this tile form")
@@ -71,7 +76,7 @@ def exact_words(actual, expected):
 
 def _evaluate_map(design, unit, mapping, table, op, env):
     try:
-        engine = map_engine(design, mapping)
+        engine = map_engine(design, mapping).configured(_configuration(op))
     except ValueError as error:
         raise ReferenceError(str(error)) from error
     inputs, results = engine.shapes
@@ -106,6 +111,74 @@ def _element(fmt):
     return _ELEMENTS.get((fmt["kind"], fmt.get("name"), fmt["bits"]))
 
 
+def _configuration(op):
+    value = op.attributes.get("configuration")
+    entries = getattr(value, "data", {}) if value is not None else {}
+    if value is not None and not isinstance(entries, Mapping):
+        raise ReferenceError("a tile configuration is a dictionary")
+    result = {}
+    for key, entry in entries.items():
+        data = getattr(entry, "value", entry)
+        result[key] = getattr(data, "data", None)
+        if type(result[key]) not in (int, str):
+            raise ReferenceError("a tile configuration holds integers and strings")
+    return result
+
+
+def _evaluate_scaled(design, unit, mapping, op, env):
+    """The tile's readout restored by 2**(lhs exponent + rhs row exponent), then the bias added in binary32 and
+    rounded to nearest even BF16."""
+    scale = design.reduction_policy(mapping)["scale"]
+    if str(op.results[0].type.element_type) != "bf16":
+        raise ReferenceError(f"{unit}.{mapping} scaled tile restores only a BF16 readout")
+    arrays = []
+    for value in op.operands:
+        array = np.asarray(env[id(value)])
+        dtype = np.dtype(storage_dtype(str(value.type.element_type))).newbyteorder("<")
+        if array.dtype != dtype or array.shape != value.type.get_shape():
+            raise ReferenceError(f"{unit}.{mapping} operand differs from its declared tensor type")
+        arrays.append(array)
+    lhs, lhs_scale, rhs, rhs_scale, *bias = arrays
+    words = np.frombuffer(evaluate_virtual_tile(design, mapping, lhs.tobytes(), rhs.tobytes()), "<u2")
+    words = words.reshape(op.results[0].type.get_shape())
+    exponents = [_exponents(scale, side, array) for side, array in (("lhs", lhs_scale), ("rhs", rhs_scale))]
+    total = exponents[0].reshape(-1, 1) + exponents[1].reshape(1, -1)
+    low, high = scale["sum"]
+    if not ((low <= total) & (total <= high)).all():
+        raise ReferenceError(f"{unit}.{mapping} scale exponent sum outside {scale['sum']}")
+    _, values = _bf16_values(words)
+    restored = np.ldexp(values, np.broadcast_to(total, values.shape))
+    magnitude = np.abs(restored)
+    if (((words & 0x7F80) == 0x7F80) | (magnitude != 0) & ((magnitude < 2.0 ** -126)
+                                                           | (magnitude > float.fromhex("0x1.fep127")))).any():
+        raise ReferenceError(f"{unit}.{mapping} restored readout outside finite normal BF16 or zero")
+    result = (restored.astype(np.float32).view("<u4") >> 16).astype("<u2")
+    if bias:
+        if (scale.get("bias"), scale.get("bias_add")) != ("after_output_cast", "binary32_nearest_even"):
+            raise ReferenceError(f"{unit}.{mapping} declares no supported bias addition")
+        widen = lambda words: (words.astype("<u4") << 16).view(np.float32)  # noqa: E731
+        total = widen(result) + widen(bias[0].view("<u2"))
+        bits = total.view("<u4").astype(np.uint64)
+        result = np.where(np.isnan(total), 0x7FC0, (bits + 0x7FFF + ((bits >> 16) & 1)) >> 16).astype("<u2")
+    dtype = np.dtype(storage_dtype(str(op.results[0].type.element_type))).newbyteorder("<")
+    return [result.view(dtype)]
+
+
+def _exponents(scale, side, array):
+    record = scale["operands"][side]
+    exponents = array.astype(np.int64)
+    if record["codec"] == "E8M0":
+        if (exponents == 255).any():
+            raise ReferenceError("an E8M0 scale code 255 has no decoded value")
+        exponents = exponents - record["bias"]
+    elif record["codec"] != "exponent":
+        raise ReferenceError(f"unsupported scale codec {record['codec']}")
+    low, high = scale["exponent"]
+    if not ((low <= exponents) & (exponents <= high)).all():
+        raise ReferenceError(f"a scale exponent outside {scale['exponent']}")
+    return exponents
+
+
 def _bf16_values(array):
     """Raw words and exact float64 values of a 16-bit binary floating tile; nonfinite words read as 0."""
     words = np.ascontiguousarray(array).view("<u2")
@@ -126,6 +199,12 @@ class _MapEngine:
 
     def refuse(self, reason):
         raise ValueError(f"{self.design.name}.{self.mapping}: {reason}")
+
+    def configured(self, configuration):
+        """This engine for one call's configuration; most maps leave nothing open."""
+        if configuration:
+            self.refuse("this map takes no configuration")
+        return self
 
     def check_table(self, words):
         self.refuse("this map is not defined by a table")
@@ -178,7 +257,7 @@ class ScaledQuantize(_MapEngine):
     def __init__(self, design, mapping):
         super().__init__(design, mapping)
         policy = self.policy
-        scale, codes = policy.get("operand_scale"), policy.get("codes")
+        scale = policy.get("operand_scale")
         if (set(policy) != {"model", "operand_scale", "input_scale_direction", "codes"}
                 or len(self.inputs) != 1 or len(self.results) != 2
                 or self.inputs[0]["kind"] != "floating" or self.inputs[0]["bits"] != 16
@@ -190,6 +269,16 @@ class ScaledQuantize(_MapEngine):
                 or type(scale["exponent_shift"]) is not int
                 or type(scale["minimum_absmax"]) is not float or not scale["minimum_absmax"] > 0):
             self.refuse("unsupported operand_scale record")
+        self._check_codes()
+        tile = tuple(self.row["tile"])
+        rank = next((r for r in range(1, len(tile) + 1) if prod(tile[len(tile) - r:]) == scale["elements"]), None)
+        if rank is None:
+            self.refuse("operand_scale elements are not a trailing block of the tile")
+        self.axes = tuple(range(len(tile) - rank, len(tile)))
+        self.shapes = ([tile], [tile, tile[:len(tile) - rank] + (1,) * rank])
+
+    def _check_codes(self):
+        codes = self.policy.get("codes")
         if (not isinstance(codes, dict)
                 or set(codes) != {"format", "rounding", "finite_max", "subnormal", "nan", "infinity"}
                 or codes["format"] not in _CODES or codes["format"] != self.results[0].get("name")
@@ -198,12 +287,6 @@ class ScaledQuantize(_MapEngine):
                 != ("rne", "flush_to_positive_zero", "positive_zero", "saturate")):
             self.refuse("unsupported codes record")
         self.finite_max = self._encode_magnitude(float(codes["finite_max"]))
-        tile = tuple(self.row["tile"])
-        rank = next((r for r in range(1, len(tile) + 1) if prod(tile[len(tile) - r:]) == scale["elements"]), None)
-        if rank is None:
-            self.refuse("operand_scale elements are not a trailing block of the tile")
-        self.axes = tuple(range(len(tile) - rank, len(tile)))
-        self.shapes = ([tile], [tile, tile[:len(tile) - rank] + (1,) * rank])
 
     def _encode_magnitude(self, value):
         ebits, mbits, bias = _CODES[self.policy["codes"]["format"]]
@@ -218,16 +301,21 @@ class ScaledQuantize(_MapEngine):
         if table is not None:
             self.refuse("a scaled quantize map takes no table")
         (array,) = arrays
-        scale, codes = self.policy["operand_scale"], self.policy["codes"]
-        ebits, mbits, bias = _CODES[codes["format"]]
+        scale = self.policy["operand_scale"]
         words, x = _bf16_values(array)
-        field = (words >> 7) & 0xFF
-        finite = field != 0xFF
+        finite = ((words >> 7) & 0xFF) != 0xFF
         peak = np.max(np.abs(x), axis=self.axes, keepdims=True)
         stored = np.where(peak > 0, np.frexp(peak)[1] - 1 - scale["exponent_shift"] + scale["bias"], scale["bias"])
         if np.any((peak > 0) & ((peak < scale["minimum_absmax"]) | (stored < 0) | (stored >= scale["nonfinite_code"]))):
             self.refuse("a group's peak has no scale code in the record")
         exponent = stored - scale["bias"]
+        return [self._codes(words, x, finite, exponent),
+                np.broadcast_to(stored.astype(np.uint8), self.shapes[1][1]).copy()]
+
+    def _codes(self, words, x, finite, exponent):
+        codes = self.policy["codes"]
+        ebits, mbits, bias = _CODES[codes["format"]]
+        field = (words >> 7) & 0xFF
         q = np.ldexp(x, -np.broadcast_to(exponent, x.shape).astype(np.int64))
         mantissa, e = np.frexp(np.abs(np.where(finite, q, 0.0)))
         rounded = np.ldexp(np.rint(mantissa * 2 ** (mbits + 1)), e - (mbits + 1))
@@ -241,10 +329,51 @@ class ScaledQuantize(_MapEngine):
         code = np.where(rounded > codes["finite_max"], saturated, np.where(magnitude == 0, 0, sign | magnitude))
         code = np.where(field == 0, 0, code)                                        # zero and subnormal input
         code = np.where(finite, code, np.where((words & 0x7F) != 0, 0, saturated))  # NaN, then infinity
-        return [code.astype(np.uint8), np.broadcast_to(stored.astype(np.uint8), self.shapes[1][1]).copy()]
+        return code.astype(np.uint8)
 
 
-_MAP_ENGINES = {("bf16_unary_table", 1): UnaryTable, ("scaled_fp8_quantize", 1): ScaledQuantize}
+class StaticQuantize(ScaledQuantize):
+    """``static_fp8_quantize`` v1: one 16-bit floating tile to the codes of ``scaled_fp8_quantize`` at the call's
+    E8M0 ``scale_code``, chosen before execution; the scale result repeats that code over the tile."""
+
+    SCALE = {"codec", "elements", "bias", "nonfinite_code", "encode", "decode"}
+
+    def __init__(self, design, mapping):
+        _MapEngine.__init__(self, design, mapping)
+        policy, scale = self.policy, self.policy.get("operand_scale")
+        if (set(policy) != {"model", "operand_scale", "input_scale_direction", "codes"}
+                or len(self.inputs) != 1 or len(self.results) != 2
+                or self.inputs[0]["kind"] != "floating" or self.inputs[0]["bits"] != 16
+                or self.results[1] != {"kind": "unsigned_integer", "bits": 8}
+                or policy["input_scale_direction"] != "divide"):
+            self.refuse("a static quantize map has one 16-bit floating input, codes and an 8-bit scale code")
+        tile = tuple(self.row["tile"])
+        if (not isinstance(scale, dict) or set(scale) != self.SCALE or scale["codec"] != "E8M0"
+                or scale["elements"] != prod(tile) or scale["bias"] != 127 or scale["nonfinite_code"] != 255):
+            self.refuse("unsupported operand_scale record")
+        self._check_codes()
+        self.shapes, self.scale_code = ([tile], [tile, (1,) * len(tile)]), None
+
+    def configured(self, configuration):
+        code = configuration.get("scale_code")
+        if set(configuration) != {"scale_code"} or type(code) is not int or not 0 <= code < 255:
+            self.refuse("a static quantizer takes one scale_code from 0 through 254")
+        engine = copy.copy(self)
+        engine.scale_code = code
+        return engine
+
+    def evaluate(self, arrays, table):
+        if table is not None or self.scale_code is None:
+            self.refuse("a static quantizer takes its scale_code and no table")
+        (array,) = arrays
+        words, x = _bf16_values(array)
+        exponent = np.int64(self.scale_code - self.policy["operand_scale"]["bias"])
+        return [self._codes(words, x, ((words >> 7) & 0xFF) != 0xFF, exponent),
+                np.full(self.shapes[1][1], self.scale_code, dtype=np.uint8)]
+
+
+_MAP_ENGINES = {("bf16_unary_table", 1): UnaryTable, ("scaled_fp8_quantize", 1): ScaledQuantize,
+                ("static_fp8_quantize", 1): StaticQuantize}
 
 
 def map_engine(design, mapping):
