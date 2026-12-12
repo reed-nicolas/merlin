@@ -21,12 +21,12 @@ def _check_edges(rows, returns, inputs, read_key, write_key, aliases):
     if set(aliases).intersection((*writes, *returns, *bases)):
         raise ValueError("view aliases must be private and name a direct backing slot")
     targets = {slot: row["target"] for row in rows for slot in row[write_key]}
-    if any(targets.get(base) != "device" for base in bases):
-        raise ValueError("a view alias requires a device result")
     if inputs is None:
         used = {backing_slot(slot, aliases) for row in rows for slot in row[read_key]}
         inputs = (used | set(returns)) - set(writes)
     available = set(inputs)
+    if any(base not in available and targets.get(base) != "device" for base in bases):
+        raise ValueError("a view alias requires a device result or graph input")
     if available.intersection(writes):
         raise ValueError("an SSA result overwrites a graph input")
     if available.intersection(aliases):

@@ -1,11 +1,11 @@
-"""Views use the live producer's pointer through the authored call ABI."""
+"""Views borrow the backing pointer of a device result or graph input through the authored call ABI."""
 
 import shutil
 import subprocess
 
 import pytest
 from xdsl.dialects.builtin import ModuleOp, StringAttr, TensorType, i32
-from xdsl.dialects.tensor import CollapseShapeOp, EmptyOp, ExtractSliceOp
+from xdsl.dialects.tensor import CollapseShapeOp, EmptyOp, ExpandShapeOp, ExtractSliceOp
 
 from merlin.runtime.abi import Param
 from merlin.runtime.dense_views import forward_affine_views
@@ -16,6 +16,10 @@ from merlin.runtime.view_map import dense_strides
 
 def _dense(reader, slot, base, offset, shape, strides):
     return offset == 0 and strides == dense_strides(shape)
+
+
+def _dense_or_offset(reader, slot, base, offset, shape, strides):
+    return strides == dense_strides(shape)
 
 
 def _row(key, target, reads, writes):
@@ -114,6 +118,56 @@ int main(void) {
 """)
     binary = tmp_path / "alias"
     subprocess.run([cc, "-std=c11", "-pedantic-errors", source, "-o", binary], check=True)
+    subprocess.run([binary], check=True)
+
+
+def test_graph_input_select_and_unsqueeze_borrow_the_input_pointer(tmp_path):
+    source, out = EmptyOp((), TensorType(i32, (2, 3))), EmptyOp((), TensorType(i32, (1, 3)))
+    row = ExtractSliceOp(source, [1, 0], [1, 3], [1, 1], TensorType(i32, (1, 3)))
+    flat = CollapseShapeOp(operands=[row], result_types=[TensorType(i32, (3,))],
+                           properties={"reassociation": _reassociation([0, 1])})
+    view = ExpandShapeOp(flat, [], _reassociation([0, 1]), [1, 3], TensorType(i32, (1, 3)))
+    for op, aten in ((row, "aten.select.int"), (flat, "aten.select.int"), (view, "aten.unsqueeze.default")):
+        op.attributes["prov.aten"] = StringAttr(aten)
+    ModuleOp([source, row, flat, view, out]).verify()
+    nodes = dict(select=row, drop=flat, unsqueeze=view, finish=out)
+    slots = dict(input=source.results[0], row=row.results[0], flat=flat.results[0], view=view.results[0],
+                 out=out.results[0])
+    commands = [_row("select", "host", ["input"], ["row"]), _row("drop", "host", ["row"], ["flat"]),
+                _row("unsqueeze", "host", ["flat"], ["view"]), _row("finish", "device", ["view"], ["out"])]
+    assert forward_affine_views(commands, ["out"], slots, nodes, lambda *_: False) == (commands, {})
+    kept, aliases = forward_affine_views(commands, ["out"], slots, nodes, _dense_or_offset)
+    assert [row["key"] for row in kept] == ["finish"]
+    assert aliases["view"] == {"base": "input", "offset": 3, "strides": [0, 1]}
+    with pytest.raises(ValueError, match="device result or graph input"):
+        assemble_regions([_row("make", "host", [], ["input"]), *kept], ["out"], inputs=[], aliases=aliases)
+    with pytest.raises(ValueError, match="overwrites a graph input"):
+        assemble_regions([*kept, _row("clobber", "device", ["out"], ["input"])], ["out"], inputs=["input"],
+                         aliases=aliases)
+    regions = assemble_regions(kept, ["out"], inputs=["input"], aliases=aliases)
+    graph = link_regions(regions, ["out"], lambda _: None, inputs=["input"], aliases=aliases)
+    types = {slot: Param(slot, "i32", value.type.get_shape()) for slot, value in slots.items()}
+    driver = static_driver(graph, inputs=["input"], returns=["out"], types=types, entries=[("finish", None)])
+    assert "(const unsigned char *)(inputs[0]) + 12u" in driver.source
+    cc = shutil.which("cc")
+    assert cc, "a C compiler is required"
+    program = tmp_path / "input_view.c"
+    program.write_text(driver.source + """
+int finish(void *context, const void *const *inputs, void *const *outputs) {
+    memcpy(outputs[0], inputs[0], 12);
+    return 0;
+}
+int main(void) {
+    _Alignas(16) unsigned char scratch[16];
+    int32_t input[6] = {1, 2, 3, 21, 22, 23}, output[3] = {0};
+    const void *inputs[] = {input};
+    void *outputs[] = {output};
+    if (merlin_forward(NULL, inputs, outputs, scratch, sizeof scratch)) return 1;
+    return output[0] != 21 || output[1] != 22 || output[2] != 23;
+}
+""")
+    binary = tmp_path / "input_view"
+    subprocess.run([cc, "-std=c11", "-pedantic-errors", program, "-o", binary], check=True)
     subprocess.run([binary], check=True)
 
 

@@ -176,15 +176,16 @@ def forward_affine_views(commands, returns, slots, nodes, accepts):
     """Forward checked element maps accepted by every remaining backend reader.
 
     accepts(reader, slot, base, offset, index_shape, strides) describes the backend's
-    read-only operand ABI. The reader borrows the storage of the device result base,
-    starting at the view's first element. Strides are in index_shape order. Reshapes
-    preserve the flat element order even when their output axes cannot express the
-    input's strides.
+    read-only operand ABI. The reader borrows the storage of the base, a device result
+    or a graph input, starting at the view's first element. Strides are in index_shape
+    order. Reshapes preserve the flat element order even when their output axes cannot
+    express the input's strides.
 
     The backend supplies the placed commands of its dense ABI. Device calls borrow
     their inputs read-only and write separate SSA output buffers. Host outlines also
-    borrow their inputs read-only. Under that contract no reader can write the base
-    while Merlin extends its lifetime to the last reader of any admitted alias.
+    borrow their inputs read-only, and no command writes a graph input. Under that
+    contract no reader can write the base while Merlin extends its lifetime to the
+    last reader of any admitted alias.
     """
     producers = {slot: row for row in commands for slot in row["writes"]}
     readers = defaultdict(list)
@@ -210,7 +211,7 @@ def forward_affine_views(commands, returns, slots, nodes, accepts):
         producer = producers.get(source_slot)
         if source_slot in candidates:
             _, base, offset, index_shape, strides, _ = candidates[source_slot]
-        elif producer is not None and producer["target"] == "device" and _dense_type(source.type):
+        elif (producer is None or producer["target"] == "device") and _dense_type(source.type):
             index_shape = source.type.get_shape()
             base, offset, strides = source_slot, 0, dense_strides(index_shape)
         else:
