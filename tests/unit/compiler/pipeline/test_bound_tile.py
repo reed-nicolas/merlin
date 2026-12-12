@@ -131,7 +131,8 @@ def test_tile_admission_is_limited_to_verified_values(tmp_path):
             }},
             "formats": {"word": {"kind": "signed_integer", "bits": 16}}, "functions": {},
         },
-        memory=lambda _: {}, reduction_policy=lambda _: {},
+        memory=lambda _: {}, reduction_policy=lambda _: {}, is_map=lambda _: False,
+        matrix_mappings=lambda: {mapping: row},
     )
     module = ir.parse(tile_program(design, mapping).replace(TILE, SOURCE))
     op = next(op for op in module.walk() if ir.op_name(op) == SOURCE)

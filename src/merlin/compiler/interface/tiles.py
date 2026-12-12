@@ -21,6 +21,16 @@ REUSE_INDICES = ("producer", "consumer")
 
 def contract_digest(design, mapping):
     row = design.software["mappings"][mapping]
+    if row.get("operation") == "map":
+        arithmetic = design.map_arithmetic(mapping)
+        return canonical_sha256({
+            "mapping": row, "map": arithmetic,
+            "isa": canonical_sha256(design.isa),
+            "configuration": design.software["configuration"],
+            "memory": {key: design.memory(row[key]) for key in ("operand_storage", "result_storage")},
+            "formats": {name: design.numerics["formats"][name]
+                        for name in (*arithmetic["inputs"], *arithmetic["results"])},
+        })
     reduction = design.numerics["reductions"][row["reduction"]]
     return canonical_sha256({
         "mapping": row, "reduction": reduction, "policy": design.reduction_policy(mapping),
@@ -37,6 +47,8 @@ def contract_digest(design, mapping):
 def _element(fmt):
     if fmt["kind"] == "signed_integer":
         return builtin.IntegerType(fmt["bits"])
+    if fmt["kind"] == "unsigned_integer":
+        return builtin.IntegerType(fmt["bits"], builtin.Signedness.UNSIGNED)
     formats = {("fp8.e4m3.raw", 8): builtin.Float8E4M3FNType, ("bf16.raw", 16): builtin.BFloat16Type}
     constructor = formats.get((fmt.get("name"), fmt["bits"]))
     if constructor is None:
@@ -68,6 +80,33 @@ def _types(design, mapping, seeded):
     return inputs, output
 
 
+def _map_types(design, mapping):
+    """N input tiles and M results, shaped by the map's reference engine."""
+    from merlin.verification.tile import map_engine
+
+    formats = design.numerics["formats"]
+    arithmetic = design.map_arithmetic(mapping)
+    try:
+        inputs, results = map_engine(design, mapping).shapes
+    except ValueError as error:
+        raise InterfaceError(str(error)) from error
+    return ([builtin.TensorType(_element(formats[name]), shape) for name, shape in zip(arithmetic["inputs"], inputs, strict=True)],
+            [builtin.TensorType(_element(formats[name]), shape) for name, shape in zip(arithmetic["results"], results, strict=True)])
+
+
+def _verify_map_tile(op, design, mapping, attrs):
+    if ir.op_name(op) not in (SOURCE, TILE) or op.regions or op.successors:
+        raise InterfaceError("a bound map tile has no regions or successors")
+    if attrs != _pins(design, mapping):
+        raise InterfaceError("tile mapping, unit or contract digest differs from the selected design")
+    from merlin.contracts.isa.policy import forbidden, instruction_uses, refuse
+
+    refuse(forbidden(design), instruction_uses(design, mapping), what=f"tile {mapping}")
+    inputs, outputs = _map_types(design, mapping)
+    if [v.type for v in op.operands] != inputs or [v.type for v in op.results] != outputs:
+        raise InterfaceError(f"{mapping} tile expects {inputs} -> {outputs}")
+
+
 def _pins(design, mapping):
     return dict(zip(PINS, (design.name, mapping, design.sha256, contract_digest(design, mapping)), strict=True))
 
@@ -84,6 +123,9 @@ def reference_recipe(design, mapping):
 
 
 def verify_tile(op, design):
+    mapping = getattr(op.attributes.get("mapping"), "data", None)
+    if design.is_map(mapping):
+        return _verify_map_tile(op, design, mapping, {k: getattr(op.attributes.get(k), "data", None) for k in PINS})
     if ir.op_name(op) not in (SOURCE, TILE) or op.regions or op.successors or len(op.operands) not in (2, 3):
         raise InterfaceError("a bound tile has two operands, an optional seed and no regions or successors")
     if len(op.results) != 1:
@@ -101,8 +143,11 @@ def verify_tile(op, design):
 
 
 def tile_op(design, mapping, operands):
-    _, output = _types(design, mapping, len(operands) == 3)
-    op = ir.context().get_op(TILE).create(operands=operands, result_types=[output],
+    if design.is_map(mapping):
+        outputs = _map_types(design, mapping)[1]
+    else:
+        outputs = [_types(design, mapping, len(operands) == 3)[1]]
+    op = ir.context().get_op(TILE).create(operands=operands, result_types=outputs,
             attributes={key: builtin.StringAttr(value) for key, value in _pins(design, mapping).items()})
     verify_tile(op, design)
     return op
@@ -111,11 +156,17 @@ def tile_op(design, mapping, operands):
 def tile_program(design, mapping, *, seeded=False):
     from merlin.compiler.interface.materialize import stamp
 
-    inputs, output = _types(design, mapping, seeded)
+    if design.is_map(mapping):
+        if seeded:
+            raise InterfaceError(f"{mapping} is a map tile and takes no seed")
+        inputs, outputs = _map_types(design, mapping)
+    else:
+        inputs, output = _types(design, mapping, seeded)
+        outputs = [output]
     block = Block(arg_types=inputs)
     op = tile_op(design, mapping, block.args)
-    block.add_ops((op, func.ReturnOp(op.results[0])))
-    module = builtin.ModuleOp([func.FuncOp("forward", (inputs, [output]), Region(block))])
+    block.add_ops((op, func.ReturnOp(*op.results)))
+    module = builtin.ModuleOp([func.FuncOp("forward", (inputs, outputs), Region(block))])
     stamp(module, "forward", {design.name: design.sha256})
     module.verify()
     return ir.print_generic(module)
