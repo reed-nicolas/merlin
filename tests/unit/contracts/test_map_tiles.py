@@ -37,7 +37,7 @@ def _toy(*, maps=None, mappings=None, base="gemmini"):
         "code": {"kind": "floating", "bits": 8, "name": "fp8.e4m3.raw"},
         "exponent": {"kind": "unsigned_integer", "bits": 8},
     })
-    numerics["maps"] = maps if maps is not None else {
+    numerics["maps"] = {**numerics.get("maps", {}), **(maps if maps is not None else {
         "negate": {"inputs": ["wide"], "results": ["wide"], "policy": {
             "model": {"engine": "bf16_unary_table", "version": 1},
             "table_sha256": hashlib.sha256(NEGATE).hexdigest()}},
@@ -47,7 +47,7 @@ def _toy(*, maps=None, mappings=None, base="gemmini"):
         "quantize_row": {"inputs": ["wide"], "results": ["code", "exponent"], "policy": {
             "model": {"engine": "scaled_fp8_quantize", "version": 1},
             "operand_scale": {**SCALE, "elements": 8}, "input_scale_direction": "divide", "codes": CODES}},
-    }
+    })}
     from merlin.contracts.isa.policy import forbidden
 
     memory = next(iter(software["memories"]))
@@ -238,6 +238,7 @@ def test_matrix_only_consumers_skip_map_rows():
 
     for base in ("gemmini", "atlas"):
         plain, design = _toy(base=base)
-        assert set(quant_formats(design)["mappings"]) == set(plain.software["mappings"])
+        assert set(quant_formats(design)["mappings"]) == {m for m, r in plain.software["mappings"].items()
+                                                          if r["operation"] != "map"}
         assert len(design_schemes(design)) == len(design_schemes(plain))
         derive(design)

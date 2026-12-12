@@ -1,10 +1,11 @@
-"""Selected FP8/BF16 matrix precision and Atlas compiler conversion rules."""
+"""Selected FP8/BF16 matrix precision, the static FP8 quantizer and VRELU maps, and Atlas compiler conversion rules."""
 
-from merlin.contracts import floating
+from merlin.contracts import floating, signed, unsigned
 from .config import TILE
 
 FORMATS = {"operand": floating("fp8.e4m3.raw", 8), "partial_sum": floating("bf16.raw", 16),
-           "accumulator": floating("bf16.raw", 16), "result": floating("bf16.raw", 16)}
+           "accumulator": floating("bf16.raw", 16), "result": floating("bf16.raw", 16),
+           "scale": unsigned(8), "exponent": signed(32)}
 
 POLICY = {'model': {'engine': 'finite_binary_reference'},
  'operand_dtype': 'fp8_e4m3',
@@ -47,7 +48,10 @@ ANCHORED = {
                  "rounding": "rne", "underflow": "flush_after_rounding", "zero": "positive"},
     "scale": {"kind": "power_of_two", "exponent": [-127, 127], "sum": [-133, 127],
               "constant_over": "reduction", "restore": "after_last_readout",
-              "restored_domain": "finite_normal_or_zero", "bias": "after_output_cast"},
+              "restored_domain": "finite_normal_or_zero", "bias": "after_output_cast",
+              "bias_add": "binary32_toward_zero", "operands": {
+                  "lhs": {"format": "scale", "codec": "E8M0", "bias": 127, "elements": TILE * TILE},
+                  "rhs": {"format": "exponent", "codec": "exponent", "elements": TILE}}},
     "reduction_order": "index_sequential", "reduction_cadence": "per_instruction",
     "accumulation": {"instruction_k": TILE, "alignment": "truncating", "overflow": "wrap_i32",
                      "normalization": "short_sum", "continuation": "seed_previous_bf16",
@@ -62,5 +66,18 @@ NUMERICS = {
                                    'mac': None, 'add': None, 'readout': None, 'policy': ANCHORED,
                                    'unsupported': 'Uses the anchored instruction oracle supplied by the backend.'}},
     "policy": POLICY,
-    "unresolved": ["Vector numerics and application quality limits are not migrated."],
+    "maps": {
+        "fp8_quantize_static": {"inputs": ["result"], "results": ["operand", "scale"], "policy": {
+            "model": {"engine": "static_fp8_quantize", "version": 1},
+            "operand_scale": {"codec": "E8M0", "elements": TILE * TILE, "bias": 127, "nonfinite_code": 255,
+                              "encode": "the static exponent plus bias, fixed at export",
+                              "decode": "2**(code - bias), for codes 0 through 254"},
+            "input_scale_direction": "divide",
+            "codes": {"format": "fp8.e4m3.raw", "rounding": "rne", "finite_max": 448,
+                      "subnormal": "flush_to_positive_zero", "nan": "positive_zero", "infinity": "saturate"}}},
+        "bf16_relu": {"inputs": ["result"], "results": ["result"], "policy": {
+            "model": {"engine": "bf16_unary_table", "version": 1}, "steps": [["y", "relu", ["x"]]],
+            "table_sha256": "bb9dc319dfa17392015f7a8b6b0d22f7187c09e1eaa8979fe25e797d45d662c8"}}},
+    "unresolved": ["Vector numerics other than the static FP8 quantizer and VRELU, and application quality limits, "
+                   "are not migrated."],
 }

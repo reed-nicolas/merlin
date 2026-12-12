@@ -1,4 +1,4 @@
-"""VMEM geometry and the instruction bindings for two matrix arithmetic implementations."""
+"""VMEM geometry and the instruction bindings for two matrix arithmetic implementations and two vector maps."""
 
 from .config import CONFIG, TILE, VMEM_BYTES, VMEM_BANKS, VMEM_LINE_BYTES, WEIGHT_SLOTS
 
@@ -42,7 +42,19 @@ SOFTWARE = {'schema': 'merlin.design.sw',
              {'role': 'first_product', 'instruction': 'VMATMUL_MXU1', 'controls': [WEIGHT, ACC]},
              {'role': 'next_product', 'instruction': 'VMATMUL_ACC_MXU1', 'controls': [WEIGHT, ACC]},
              {'role': 'readout', 'instruction': 'VMATPOP_BF16_MXU1', 'controls': [ACC]},
-         ]}},
+         ]},
+     'vpu_quantize_static': {
+         'operation': 'map', 'tile': [TILE, TILE], 'arithmetic': 'fp8_quantize_static',
+         'operand_storage': 'vmem', 'result_storage': 'vmem',
+         'stages': [{'role': 'load', 'instruction': 'VLOAD', 'controls': []},
+                    {'role': 'encode', 'instruction': 'VFP8PACK', 'controls': []},
+                    {'role': 'store', 'instruction': 'VSTORE', 'controls': []}]},
+     'vpu_relu': {
+         'operation': 'map', 'tile': [TILE, TILE], 'arithmetic': 'bf16_relu',
+         'operand_storage': 'vmem', 'result_storage': 'vmem',
+         'stages': [{'role': 'load', 'instruction': 'VLOAD', 'controls': []},
+                    {'role': 'apply', 'instruction': 'VRELU', 'controls': []},
+                    {'role': 'store', 'instruction': 'VSTORE', 'controls': []}]}},
  'programming': {'ingress': 'host_run_csr',
                  'issue_order': 'in_order',
                  'hazard_policy': 'software_scheduled',
