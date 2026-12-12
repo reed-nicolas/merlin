@@ -160,3 +160,113 @@ def test_tile_admission_is_limited_to_verified_values(tmp_path):
     op.parent_block().insert_op_before(EmptyOp([], op.results[0].type), op)
     with pytest.raises(FrontendRefusal, match=r"C06 \(received\)"):
         prepare_program(make_program(), "as_authored", verify_tiles=verify_tiles)
+
+
+def _chained_tiles(design, observe_first=False):
+    from xdsl.dialects import func
+    from merlin.compiler.interface.tiles import tile_op
+
+    module = ir.parse(tile_program(design, "mxu1_matmul"))
+    block = ir.entry_function(module).body.block
+    first, ret = block.ops
+    second = tile_op(design, "mxu1_matmul", [*block.args, first.results[0]])
+    block.insert_op_before(second, ret)
+    block.erase_op(ret)
+    returned = (first.results[0], second.results[0]) if observe_first else (second.results[0],)
+    block.add_op(func.ReturnOp(*returned))
+    ir.entry_function(module).function_type = func.FunctionType.from_lists(
+        [a.type for a in block.args], [v.type for v in returned])
+    return module, first, second
+
+
+def _outputs(module, design):
+    import numpy as np
+
+    from merlin.verification import reference
+    from merlin.verification.tile import evaluator
+
+    rng = np.random.default_rng(11)
+    values = [-2.0, -1.0, -0.5, 0.0, 0.5, 1.0, 2.0]
+    inputs = [rng.choice(values, (32, 32)).astype(reference.storage_dtype("f8E4M3FN")) for _ in range(2)]
+    text = ir.print_generic(module)
+    return [np.asarray(r).view(np.uint16).copy() for r in
+            reference.evaluate(reference.parse(text), inputs, evaluate_bound=evaluator([design]))]
+
+
+@pytest.mark.parametrize("observe_first", [False, True])
+def test_connected_tiles_run_as_one_exact_dispatch(observe_first):
+    import numpy as np
+
+    from merlin.compiler.interface.materialize import connect
+
+    design = load_design(Path(__file__).resolve().parents[4] / "examples/designs/atlas/spec")
+    module, first, second = _chained_tiles(design, observe_first)
+    before = _outputs(module, design)
+    assert all(words.any() for words in before)
+    dispatch = connect(ir.entry_function(module), [first, second], {})
+    assert len(dispatch.results) == 1 + observe_first
+    assert verify(module, [design]) == {"dispatches": {"atlas": 1}, "contractions": {"atlas": 2}, "host_ops": 0}
+    after = _outputs(ir.parse(ir.print_generic(module)), design)
+    assert len(after) == len(before) and all(np.array_equal(a, b) for a, b in zip(after, before))
+    assert forms_of(ir.print_generic(module)) == [
+        {"form": "dispatch_tile", "sites": [], "unit": "atlas", "mapping": "mxu1_matmul"}]
+
+
+def test_connect_runs_groups_only_adjacent_members():
+    from merlin.compiler.interface.materialize import connect_runs
+
+    design = load_design(Path(__file__).resolve().parents[4] / "examples/designs/atlas/spec")
+    module, first, second = _chained_tiles(design)
+    assert connect_runs(ir.entry_function(module), {}) == [{"unit": "atlas", "mapping": "mxu1_matmul", "members": 2}]
+    assert verify(module, [design])["dispatches"] == {"atlas": 1}
+    module, first, second = _chained_tiles(design)
+    reader = ir.context().get_op("test.read").create(operands=[first.operands[0]], result_types=[])
+    ir.entry_function(module).body.block.insert_op_before(reader, second)
+    assert connect_runs(ir.entry_function(module), {}) == []
+
+
+def test_connect_refuses_a_result_read_inside_the_group():
+    from merlin.compiler.interface.materialize import OutlineError, connect
+
+    design = load_design(Path(__file__).resolve().parents[4] / "examples/designs/atlas/spec")
+    module, first, second = _chained_tiles(design)
+    reader = ir.context().get_op("test.read").create(operands=[first.results[0]], result_types=[])
+    ir.entry_function(module).body.block.insert_op_before(reader, second)
+    with pytest.raises(OutlineError, match="read before the group's last member"):
+        connect(ir.entry_function(module), [first, second], {})
+    with pytest.raises(OutlineError, match="two or more"):
+        connect(ir.entry_function(module), [first], {})
+
+
+def test_a_target_plan_connects_adjacent_bound_tiles(tmp_path):
+    from functools import partial
+
+    from merlin.compiler.frontend.bundle import Argument, Program, Result, TensorRef
+    from merlin.compiler.frontend.prepare import prepare_program
+    from merlin.compiler.interface.tiles import verified_tile_values
+    from merlin.compiler.pipeline import lower_prepared
+    from merlin.infra.artifacts import file_sha256
+
+    design = load_design(Path(__file__).resolve().parents[4] / "examples/designs/atlas/spec")
+    module, first, second = _chained_tiles(design)
+    recipe = {key: first.attributes[key].data for key in ("mapping", "contract_sha256", "design_sha256")}
+
+    def tensor(value):
+        return TensorRef(str(value.type.element_type), value.type.get_shape(), "", "")
+
+    block = ir.entry_function(module).body.block
+    model = tmp_path / "model.mlir"
+    model.write_text(ir.print_generic(module).replace(TILE, SOURCE))
+    program = Program("forward", tmp_path, "forward",
+                      tuple(Argument(i, str(i), "input", tensor(a)) for i, a in enumerate(block.args)),
+                      (Result(0, tensor(second.results[0])),),
+                      {"files": {"model.mlir": {"sha256": file_sha256(model)}}, "census": {"integer_contractions": 0}})
+    verify_tiles = partial(verified_tile_values, designs=[design], recipe=recipe, mappings=["mxu1_matmul"])
+    prepared = prepare_program(program, "as_authored", verify_tiles=verify_tiles)
+    separate = lower_prepared(prepared, [design], tile_recipe=recipe)
+    assert separate.placement["dispatches"] == 2 and "connected_dispatches" not in separate.placement
+    connected = lower_prepared(prepared, [design], {"schema": "merlin.plan", "placement": {"connect": True}},
+                               tile_recipe=recipe)
+    assert connected.placement["connected_dispatches"] == [{"unit": "atlas", "mapping": "mxu1_matmul", "members": 2}]
+    assert connected.placement["dispatches"] == 1
+    assert verify(ir.parse(connected.text), [design])["dispatches"] == {"atlas": 1}

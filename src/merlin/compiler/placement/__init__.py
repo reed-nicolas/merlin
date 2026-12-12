@@ -12,6 +12,7 @@ The choice among legal alternatives is the plan's (``merlin.plan``, ``placement`
     {"units": ["unit_a"],            # preference order; default: every unit, in the order given
      "prefer": "largest",             # or "smallest": how many operations a dispatch absorbs
      "shared_operands": false,        # merge two bare products that retain one operand
+     "connect": false,                # run adjacent dispatches of one unit and mapping as one, if exact
      "sites": {"matmul_7": "host", "matmul_9": {"unit": "unit_a", "variant": 0}}}
 
 A plan can only choose from the menu; any other choice is refused. Float contractions are
@@ -28,7 +29,7 @@ from merlin.compiler.frontend import ir
 HOST = "host"
 PREFERENCES = ("largest", "smallest")
 TRIAL_PRIORITIES = ("round_robin", "device_first")
-PLACEMENT_KEYS = {"units", "prefer", "shared_operands", "sites", "automatic"}
+PLACEMENT_KEYS = {"units", "prefer", "shared_operands", "connect", "sites", "automatic"}
 
 
 class PlacementError(ValueError):
@@ -98,6 +99,8 @@ def _validate(plan: dict[str, Any], units: list[str]) -> dict[str, Any]:
         raise PlacementError(f"prefer must be one of {PREFERENCES}")
     if type(plan.get("shared_operands", False)) is not bool:
         raise PlacementError("shared_operands is true or false")
+    if type(plan.get("connect", False)) is not bool:
+        raise PlacementError("connect is true or false")
     if not isinstance(plan.get("sites", {}), dict):
         raise PlacementError("sites maps a site name to 'host' or {unit, variant}")
     auto = plan.get("automatic")

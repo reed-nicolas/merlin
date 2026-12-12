@@ -30,7 +30,7 @@ from xdsl.ir import Block, BlockArgument, Operation, Region
 from xdsl.rewriter import InsertPoint, Rewriter
 
 from merlin.compiler.frontend import ir
-from merlin.compiler.interface import COMMIT, DISPATCH, MATMUL, YIELD, op_name
+from merlin.compiler.interface import COMMIT, DISPATCH, MATMUL, TILE, YIELD, op_name
 from merlin.compiler.normalize.canonical import eliminate_dead
 
 #: Bundle argument kinds stored in the bundle. A program is a pure function (state such as a
@@ -189,13 +189,115 @@ def outline(function: Any, placed: list[tuple[str, dict[str, Any], list[str]]], 
             Rewriter.erase_op(member)
         dispatches.append(dispatch)
     eliminate_dead(function)
+    _mark_resident_results(dispatches)
+    return dispatches
+
+
+def _mark_resident_results(dispatches: list[Operation]) -> None:
     for dispatch in dispatches:
         unit = dispatch.attributes["unit"].data
         kept = [i for i, result in enumerate(dispatch.results)
                 if result.uses and all(op_name(use.operation) == DISPATCH
                                        and use.operation.attributes["unit"].data == unit for use in result.uses)]
         dispatch.attributes["resident_results"] = DenseArrayBase.from_list(i64, kept)
-    return dispatches
+
+
+def _copy(op: Any, values: dict[int, Any]) -> Operation:
+    if op.regions or op.successors:
+        raise OutlineError(f"{op_name(op)} has regions or successors")
+    copy = _op(op_name(op), operands=[values[id(v)] for v in op.operands],
+               result_types=[r.type for r in op.results], attributes=dict(op.attributes))
+    values.update({id(r): c for r, c in zip(op.results, copy.results, strict=True)})
+    return copy
+
+
+def connect(function: Any, members: list[Any], kinds: dict[int, str]) -> Operation:
+    """Run dispatches and bound tiles of one unit and mapping as a single dispatch, if that is exact.
+
+    The body runs the members in program order. Its results are the member results read outside
+    the group, so a member with several results keeps each one that is read. As for an outlined
+    region, every outside reader must come after the last member.
+    """
+    ops = list(function.body.block.ops)
+    position = {id(op): i for i, op in enumerate(ops)}
+    if len({id(m) for m in members}) != len(members) or len(members) < 2:
+        raise OutlineError("a connected dispatch groups two or more distinct operations")
+    if any(id(m) not in position or op_name(m) not in (DISPATCH, TILE) for m in members):
+        raise OutlineError("only top-level dispatches and bound tiles can be connected")
+    members = sorted(members, key=lambda m: position[id(m)])
+    pins = {(m.attributes["unit"].data, m.attributes["mapping"].data) for m in members}
+    if len(pins) != 1:
+        raise OutlineError(f"connected members run on one unit and mapping, not {sorted(pins)}")
+    (unit, mapping), = pins
+    inside = {id(m) for m in members}
+    last = position[id(members[-1])]
+    outputs, operands = [], []
+    for member in members:
+        for value in member.operands:
+            if id(value.owner) not in inside and all(value is not o for o in operands):
+                operands.append(value)
+        for result in member.results:
+            readers = [_top(use.operation, function) for use in result.uses]
+            outside = [r for r in readers if id(r) not in inside]
+            if any(position[id(r)] < last for r in outside):
+                raise OutlineError(f"{op_name(member)} result is read before the group's last member")
+            if outside:
+                outputs.append(result)
+    block = Block(arg_types=[v.type for v in operands])
+    values = {id(v): a for v, a in zip(operands, block.args, strict=True)}
+    sites: list[str] = []
+    for member in members:
+        if op_name(member) == TILE:
+            block.add_op(_copy(member, values))
+            continue
+        body = member.regions[0].blocks[0]
+        values.update({id(a): values[id(v)] for a, v in zip(body.args, member.operands, strict=True)})
+        *inner, terminator = body.ops
+        for op in inner:
+            block.add_op(_copy(op, values))
+        values.update({id(r): values[id(v)] for r, v in zip(member.results, terminator.operands, strict=True)})
+        sites += [s.data for s in member.attributes["sites"].data]
+    block.add_op(_op(YIELD, operands=[values[id(o)] for o in outputs]))
+    resident = [i for i, v in enumerate(operands) if kinds.get(_argument_index(v)) in STORED]
+    dispatch = _op(DISPATCH, operands=operands, result_types=[o.type for o in outputs], regions=[Region(block)],
+                   attributes={"unit": StringAttr(unit), "mapping": StringAttr(mapping), "sites": _strings(sites),
+                               "resident": DenseArrayBase.from_list(i64, resident),
+                               "resident_results": DenseArrayBase.from_list(i64, [])})
+    Rewriter.insert_op(dispatch, InsertPoint.before(members[-1]))
+    for output, result in zip(outputs, dispatch.results, strict=True):
+        output.replace_all_uses_with(result)
+    for member in reversed(members):
+        Rewriter.erase_op(member)
+    _mark_resident_results([op for op in function.body.block.ops if op_name(op) == DISPATCH])
+    return dispatch
+
+
+def connect_runs(function: Any, kinds: dict[int, str]) -> list[dict[str, Any]]:
+    """Connect every run of adjacent dispatches and bound tiles that share a unit and mapping.
+
+    A run that ``connect`` refuses keeps its separate dispatches; its row records why.
+    """
+    runs, run, key = [], [], None
+    for op in function.body.block.ops:
+        pins = ((op.attributes["unit"].data, op.attributes["mapping"].data)
+                if op_name(op) in (DISPATCH, TILE) else None)
+        if run and pins != key:
+            runs.append(run)
+            run = []
+        if pins is not None:
+            run.append(op)
+        key = pins
+    runs.append(run)
+    rows = []
+    for members in (r for r in runs if len(r) > 1):
+        row = {"unit": members[0].attributes["unit"].data, "mapping": members[0].attributes["mapping"].data,
+               "members": len(members)}
+        try:
+            connect(function, members, kinds)
+        except OutlineError as error:
+            row["refused"] = str(error)
+        rows.append(row)
+    return rows
 
 
 def _top(op: Any, function: Any) -> Any:
@@ -211,4 +313,4 @@ def stamp(module: Any, program: str, units: dict[str, str]) -> None:
     module.attributes["merlin_iface.units"] = DictionaryAttr({u: StringAttr(s) for u, s in units.items()})
 
 
-__all__ = ["OutlineError", "outline", "stamp"]
+__all__ = ["OutlineError", "connect", "connect_runs", "outline", "stamp"]
