@@ -44,7 +44,8 @@ def compile_case(invoke, command, repo, plan, program, source, out, timeout_s, j
                 raise hooks.HookRefusal(problems)
             prepared = FrontendProgram.from_prepared_ir(program.name, program.text, captured=program.captured)
             lowered = lower_prepared(prepared, [design], controls.plan, bundle=program.bundle,
-                                     tile_recipe=recipe["recipe"] if recipe else None)
+                                     tile_recipe=recipe["recipe"] if recipe else None,
+                                     tile_mappings=manifest.tile_mappings)
             if refused := hooks.refused_dispatches(manifest, lowered.text, dialects=prepared.dialects):
                 raise hooks.HookRefusal([f"declare the emitted dispatch forms: {refused[:3]}"])
             host_only = lowered.placement["dispatches"] == 0
