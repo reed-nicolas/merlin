@@ -6,11 +6,14 @@ from pathlib import Path
 
 import numpy as np
 import pytest
+from xdsl.dialects import builtin, func
+from xdsl.ir import Block, Region
 
 from merlin.compiler.frontend import ir
 from merlin.compiler.interface import InterfaceError, verify
 from merlin.compiler.interface.materialize import stamp
-from merlin.compiler.interface.tiles import SOURCE, TILE, arithmetic_identity, materialize_tiles, tile_program
+from merlin.compiler.interface.tiles import (SOURCE, TILE, arithmetic_identity, materialize_tiles, signature, tile_op,
+                                             tile_program)
 from merlin.compiler.placement import PlacementError, place
 from merlin.contracts import load_design
 
@@ -38,7 +41,18 @@ def _renamed(design, name, changed=None):
 
 
 def _source(design, mapping):
-    text = tile_program(design, mapping).replace(TILE, SOURCE)
+    if design.is_map(mapping) and design.map_arithmetic(mapping)["policy"]["model"]["engine"] == "static_fp8_quantize":
+        inputs, outputs = signature(design, mapping)
+        block = Block(arg_types=inputs)
+        op = tile_op(design, mapping, block.args,
+                     configuration=builtin.DictionaryAttr({"scale_code": builtin.IntegerAttr(120, 64)}))
+        block.add_ops((op, func.ReturnOp(*op.results)))
+        module = builtin.ModuleOp([func.FuncOp("forward", (inputs, outputs), Region(block))])
+        stamp(module, "forward", {design.name: design.sha256})
+        program = ir.print_generic(module)
+    else:
+        program = tile_program(design, mapping)
+    text = program.replace(TILE, SOURCE)
     op = next(op for op in ir.parse(text).walk() if ir.op_name(op) == SOURCE)
     return text, {key: op.attributes[key].data for key in ("mapping", "contract_sha256", "design_sha256")}
 
@@ -59,7 +73,9 @@ def _materialize(text, designs, recipe, placement):
 def test_a_bound_tile_keeps_its_declared_route_by_default(name):
     design = _design(name)
     mappings = list(design.software["mappings"])
-    assert len({arithmetic_identity(design, m) for m in mappings}) == len(mappings)
+    identities = {m: arithmetic_identity(design, m) for m in mappings}
+    assert all((identity is None) == design.is_map(m) for m, identity in identities.items())
+    assert len({i for i in identities.values() if i is not None}) == len([m for m in mappings if not design.is_map(m)])
     for mapping in mappings:
         text, recipe = _source(design, mapping)
         placement = place(text, [design])
