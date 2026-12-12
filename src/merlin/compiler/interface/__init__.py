@@ -154,9 +154,9 @@ def verify(module: Any, designs=None) -> dict[str, Any]:
     host = 0
     for op in functions[0].body.blocks[0].ops:
         name = op_name(op)
-        if name == "merlin_iface.tile":
+        if name in ("merlin_iface.tile", "merlin_iface.scaled_tile"):
             from merlin.common.digest import is_sha256
-            from .tiles import PINS, verify_tile
+            from .tiles import PINS, SCALED, verify_tile
 
             attrs = {k: getattr(op.attributes.get(k), "data", None) for k in PINS}
             unit = attrs["unit"]
@@ -165,7 +165,8 @@ def verify(module: Any, designs=None) -> dict[str, Any]:
             if (unit not in units or not attrs["mapping"] or not is_sha256(attrs["design_sha256"])
                     or attrs["design_sha256"] != attributes[f"{DIALECT}.units"].data[unit].data
                     or not is_sha256(attrs["contract_sha256"])
-                    or not mapped and (len(op.operands) not in (2, 3) or len(op.results) != 1)
+                    or not mapped and (len(op.operands) not in ((4, 5) if name == SCALED else (2, 3))
+                                       or len(op.results) != 1)
                     or op.regions or op.successors):
                 raise InterfaceError("invalid typed tile or unit digest")
             if designs is not None:

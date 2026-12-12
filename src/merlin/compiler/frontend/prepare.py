@@ -38,7 +38,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from xdsl.dialects.builtin import ModuleOp, TensorType
-from xdsl.ir import Block, Dialect, SSAValue
+from xdsl.ir import Block, Dialect, OpResult, SSAValue
 
 from merlin.compiler.frontend import ir, quant
 from merlin.compiler.frontend.bundle import Bundle, Program, _argument_identity_problem
@@ -124,6 +124,35 @@ def _tensor_values(module: ModuleOp):
                 yield op, value
 
 
+def _bound_flow(tile_values: frozenset[SSAValue]) -> set[SSAValue]:
+    """Values of an element type the tiles declare that a verified tile value depends on, that depend on one, or
+    that such a dependent value depends on.
+
+    Only an operation with one result makes that result depend on its operands; returns, yields, and other
+    operations with no or several results join none of their operands.
+    """
+    def operands(value):
+        owner = value.owner if isinstance(value, OpResult) else None
+        return owner.operands if owner is not None and len(owner.results) == 1 else ()
+
+    def dependents(value):
+        return [use.operation.results[0] for use in value.uses if len(use.operation.results) == 1]
+
+    def closure(values, step):
+        seen, frontier = set(values), list(values)
+        while frontier:
+            for value in step(frontier.pop()):
+                if value not in seen:
+                    seen.add(value)
+                    frontier.append(value)
+        return seen
+
+    declared = {str(value.type.element_type) for value in tile_values}
+    downstream = closure(tile_values, dependents)
+    joined = closure(tile_values, operands) | closure(downstream, operands)
+    return {v for v in joined if isinstance(v.type, TensorType) and str(v.type.element_type) in declared}
+
+
 def _structure_rules(module: ModuleOp, program: Program, checker: _Checker, *, received: bool,
                      elements: frozenset[str], tile_values: frozenset[SSAValue],
                      dialects: tuple[Dialect, ...]) -> None:
@@ -132,10 +161,11 @@ def _structure_rules(module: ModuleOp, program: Program, checker: _Checker, *, r
     checker.check("C01", "E", [f for f in functions if f not in entry] if len(entry) == 1 else functions or ["<none>"],
                   f"expected exactly one function @{program.entry} with a body")
     checker.check("C02", "E", [op for op in module.walk() if op.name == "func.call"], "opaque func.call ops")
-    from merlin.compiler.interface.tiles import SOURCE
+    from merlin.compiler.interface.tiles import SOURCES
 
     allowed_elements = ALLOWED_ELEMENTS | elements
-    unregistered = [op for op in module.walk() if op.name == "builtin.unregistered" and ir.op_name(op) != SOURCE]
+    tile_values = _bound_flow(tile_values)
+    unregistered = [op for op in module.walk() if op.name == "builtin.unregistered" and ir.op_name(op) not in SOURCES]
     if received:
         unregistered = [op for op in unregistered if ir.op_name(op) not in quant.RECEIVED_OPS]
     allowed = ALLOWED_DIALECTS | {dialect.name for dialect in dialects}
@@ -143,7 +173,7 @@ def _structure_rules(module: ModuleOp, program: Program, checker: _Checker, *, r
         allowed.add("quant_ext")
     checker.check("C03", "E", unregistered, "unregistered ops")
     checker.check("C04", "E", [op for op in module.walk()
-                               if ir.op_name(op) != SOURCE and ir.op_name(op).split(".")[0] not in allowed
+                               if ir.op_name(op) not in SOURCES and ir.op_name(op).split(".")[0] not in allowed
                                or (op.name.startswith("cf.") and op.name != "cf.assert")],
                   f"ops outside {sorted(allowed)}")
     dynamic, unsupported = [], []
