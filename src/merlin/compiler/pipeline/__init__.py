@@ -409,7 +409,7 @@ def _lower_programs(programs, bundle, designs, tile_designs, plan, *, intake_s, 
         _refuse_forbidden(placement, designs)
         lap("place")
         outline(function, placement.regions, kinds)
-        tiles = materialize_tiles(module, tile_designs, tile_recipe)
+        tiles = materialize_tiles(module, tile_designs, tile_recipe, routes=placement.tile_routes())
         stamp(module, prepared.name, placement.units)
         placed = placement.record()
         if tiles:

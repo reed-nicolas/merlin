@@ -16,6 +16,13 @@ The choice among legal alternatives is the plan's (``merlin.plan``, ``placement`
 
 A plan can only choose from the menu; any other choice is refused. Float contractions are
 listed as sites too, so the record says why each one stays on the host.
+
+A source tile already bound to a numerical contract is a site too. Its menu is the declared
+(unit, mapping) first, then every other one among the plan's units that declares the same
+arithmetic identity (``merlin.compiler.interface.tiles.arithmetic_identity``) and accepts its
+types. By default it stays on its declared route. The host is not on its menu until a host
+implementation of that arithmetic is qualified, so a plan that chooses the host is refused.
+Automatic placement keeps bound tiles on their declared routes.
 """
 
 from __future__ import annotations
@@ -59,6 +66,15 @@ class Placement:
     units: dict[str, str]  # unit -> design sha256
 
     search: dict[str, Any] | None = None
+    tiles: list[Site] = field(default_factory=list)  # bound source tiles, in program order
+
+    def tile_routes(self) -> list[tuple[str, str]] | None:
+        """One (unit, mapping) per bound tile, or None when every tile keeps its declared route."""
+        routes = [_route(site) for site in self.tiles]
+        if all(site.variant == 0 and route == (site.alternatives[0]["unit"], site.alternatives[0]["mapping"])
+               for site, route in zip(self.tiles, routes, strict=True)):
+            return None
+        return routes
 
     def record(self) -> dict[str, Any]:
         placed: dict[str, int] = {}
@@ -68,7 +84,46 @@ class Placement:
                 "dispatches": len(self.regions),
                 "shared_operand_dispatches": sum("retain" in r or "row_stack" in r for r in self.shared),
                 **({"grouped_dispatches": self.shared} if self.shared else {}),
+                **({"bound_tile_sites": [s.record() for s in self.tiles]} if self.tiles else {}),
                 "sites": [s.record() for s in self.sites]}
+
+
+def _route(site: Site) -> tuple[str, str]:
+    row = [a for a in site.alternatives if a["unit"] == site.unit][site.variant]
+    return row["unit"], row["mapping"]
+
+
+def _tile_sites(ops: list[Any], indices: list[int], names: dict[int, str], designs: list[Any],
+                plan: dict[str, Any]) -> list[Site]:
+    """Make each bound source tile a site whose menu holds only routes with its declared arithmetic."""
+    from merlin.compiler.interface.tiles import tile_routes
+
+    units = [d for d in designs if d.name in plan["units"]]
+    identities: dict[tuple[str, str], str | None] = {}
+    tiles = []
+    for index in indices:
+        op = ops[index]
+        alternatives, counts = [], {}
+        for unit, mapping in tile_routes(op, units, identities):
+            counts[unit] = counts.get(unit, -1) + 1
+            alternatives.append({"unit": unit, "variant": counts[unit], "mapping": mapping})
+        site = Site(names[index], index, "bound", [d for v in op.operands for d in v.type.get_shape()],
+                    alternatives, alternatives[0]["unit"], 0, "bound: declared route")
+        choice = plan["sites"].get(site.site)
+        if choice is not None and plan["automatic"] is not None:
+            raise PlacementError(f"{site.site}: automatic placement keeps bound tiles on their declared routes")
+        if choice == HOST:
+            raise PlacementError(f"{site.site}: no qualified host implementation computes its bound arithmetic")
+        if choice is not None:
+            if not isinstance(choice, dict) or set(choice) != {"unit", "variant"}:
+                raise PlacementError(f"{site.site}: a choice is 'host' or {{unit, variant}}, not {choice!r}")
+            menu = [a for a in alternatives if a["unit"] == choice["unit"]]
+            if type(choice["variant"]) is not int or not 0 <= choice["variant"] < len(menu):
+                raise PlacementError(f"{site.site}: {choice} is not a route with its bound arithmetic "
+                                     f"({len(menu)} on {choice['unit']!r})")
+            site.unit, site.variant, site.why = choice["unit"], choice["variant"], "plan: same bound arithmetic"
+        tiles.append(site)
+    return tiles
 
 
 def _site_names(ops: list[Any], indices: list[int]) -> dict[int, str]:
@@ -130,8 +185,11 @@ def place(text: str, designs: list[Any], plan: dict[str, Any] | None = None, *, 
     plan = _validate(plan or {}, names)
     module = ir.parse(text, dialects=dialects)
     ops = list(ir.entry_function(module).body.block.ops)
+    from merlin.compiler.interface.tiles import SOURCE
+
     indices = [i for i, op in enumerate(ops) if ir.integer_contraction(op) or ir.float_contraction(op)]
-    site_name = _site_names(ops, indices)
+    tile_indices = [i for i, op in enumerate(ops) if ir.op_name(op) == SOURCE]
+    site_name = _site_names(ops, indices + tile_indices)  # contraction names do not depend on tiles
     sites = {i: Site(site_name[i], i, "integer" if ir.integer_contraction(ops[i]) else "float",
                      [d for v in ops[i].inputs for d in v.type.get_shape()]) for i in indices}
     menus: dict[int, dict[str, list[dict[str, Any]]]] = {i: {} for i in indices}
@@ -152,7 +210,8 @@ def place(text: str, designs: list[Any], plan: dict[str, Any] | None = None, *, 
         site.alternatives = [{"unit": HOST, "variant": None}] + [
             _summary(region, k, unit) for unit in names for k, region in enumerate(menus[index].get(unit, []))]
 
-    unknown = set(plan["sites"]) - {s.site for s in sites.values()}
+    tiles = _tile_sites(ops, tile_indices, site_name, designs, plan)
+    unknown = set(plan["sites"]) - {s.site for s in sites.values()} - {s.site for s in tiles}
     if unknown:
         raise PlacementError(f"the plan names sites the program does not have: {sorted(unknown)[:5]}")
     chosen: dict[int, tuple[str, dict[str, Any]]] = {}
@@ -207,13 +266,15 @@ def place(text: str, designs: list[Any], plan: dict[str, Any] | None = None, *, 
         covered.update(region["ops"])
         regions.append((unit, region, [sites[i].site for i in region["ops"] if i in sites]))
     units = {d.name: d.sha256 for d in designs}
-    result = Placement(list(sites.values()), regions, shared, units)
+    result = Placement(list(sites.values()), regions, shared, units, tiles=tiles)
     auto = plan["automatic"]
     if auto is None:
         return result
 
     from .automatic import select
-    return select(text, ops, sites, menus, [*pairs, *stacks], plan, result, benchmark, identity, refusals)
+    selected = select(text, ops, sites, menus, [*pairs, *stacks], plan, result, benchmark, identity, refusals)
+    selected.tiles = tiles
+    return selected
 
 
 __all__ = ["HOST", "Placement", "PlacementError", "Site", "place"]

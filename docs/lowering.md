@@ -30,7 +30,7 @@ The split follows one rule. **Anything that decides what the program computes, o
 - **Normalization and cleanup** change no value, and no target would decline them, so they always run.
 - **Legality** of a region on a unit comes from the unit's design description, through shared discovery (`merlin.compiler.discovery.discover`): its mappings, numerics and readout bindings. An agent that could declare a region legal could make the program compute something else.
 - **Boundaries** are mechanical once placement is fixed. Their correctness is the outlining rules below, not a choice.
-- **Selectable:** which exact transforms run, and their order and options; which legal alternative each site takes (host, a unit, which fused variant); the unit preference order; and whether two products that share an operand become one dispatch. These depend on a target's costs, which an agent experiment measures. The host is always legal.
+- **Selectable:** which exact transforms run, and their order and options; which legal alternative each site takes (host, a unit, which fused variant); the unit preference order; and whether two products that share an operand become one dispatch. These depend on a target's costs, which an agent experiment measures. The host is always legal for a contraction site.
 
 Fusion lives in two places. Fusion that never changes a value and that every target wants (pointwise chains, CSE through provenance) is normalization. A unit's fusion candidates (absorbing a bias preload, a rectifier and a scaled exit into the contraction's readout, or two products sharing a retained operand) are the alternatives legality offers at each site. The plan picks among them.
 
@@ -52,6 +52,7 @@ A plan is data that an agent experiment or a person writes:
 - `placement.prefer`: `largest` (the default) absorbs as many operations as a legal region allows; `smallest` takes the bare contraction.
 - `placement.shared_operands`: replaces two bare products that retain one operand with one dispatch.
 - `placement.sites`: per-site overrides, either `"host"` or `{unit, variant}`. A variant indexes that site's legal alternatives on that unit, as `placement.json` lists them.
+- A source tile already bound to a numerical contract is a site too, listed under `bound_tile_sites`. Its menu is its declared unit and mapping, then every other mapping on a unit in `placement.units` that declares the same arithmetic identity (the executable tile signature and the reduction policy) and accepts the tile's types. It keeps its declared route by default. Materialization rechecks the identity, and the final check evaluates the moved tile with its new contract. The host is not on its menu until a host implementation of that arithmetic is qualified, and automatic placement does not move it.
 
 Anything else is refused by name: an unknown pass, an option of the wrong type, an unknown site, a unit that was not given, or a variant outside the legal menu. Without a plan, no transforms run and every site takes its largest legal region on the first unit.
 
