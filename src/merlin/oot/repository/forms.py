@@ -83,6 +83,8 @@ def _name(op: Any) -> str:
 
 def form_of(dispatch: Any) -> str:
     """The form of one parsed ``merlin_iface.dispatch`` operation."""
+    if "mappings" in dispatch.attributes:
+        return "dispatch_tile"
     body = list(dispatch.regions[0].blocks[0].ops)
     matmuls = [op for op in body if _name(op) == f"{DIALECT}.matmul"]
     commits = [op for op in body if _name(op) == f"{DIALECT}.commit"]
@@ -111,6 +113,8 @@ def forms_of(text: str, *, dialects=()) -> list[dict[str, Any]]:
             rows.append({"form": form_of(op), "sites": [s.data for s in op.attributes["sites"].data],
                          "unit": op.attributes["unit"].data,
                          **({"schedule": op.attributes["schedule"].data} if "schedule" in op.attributes else {})})
+            if "mappings" in op.attributes:
+                rows[-1]["mappings"] = [m.data for m in op.attributes["mappings"].data]
     return rows
 
 
