@@ -3,6 +3,8 @@
 The source operation already calls the selected numerical contract. Ordinary
 framework matrix products require a separate precision decision before export.
 """
+from math import prod
+
 from xdsl.dialects import builtin, func
 from xdsl.ir import Block, Region
 from xdsl.rewriter import Rewriter
@@ -13,6 +15,10 @@ from merlin.compiler.interface import InterfaceError
 
 SOURCE = "m2m_contract.tile"
 TILE = "merlin_iface.tile"
+SCALED = "merlin_iface.scaled_tile"
+QUANTIZE_SOURCE = "m2m_contract.quantize"
+SCALED_SOURCE = "m2m_contract.scaled_tile"
+SOURCES = {SOURCE: TILE, QUANTIZE_SOURCE: TILE, SCALED_SOURCE: SCALED}
 PINS = ("unit", "mapping", "design_sha256", "contract_sha256")
 REUSE = "merlin_iface.tile_reuse"
 REUSE_FIELDS = ("id", "kind", "producer", "consumer", "unit", "mapping")
@@ -95,16 +101,72 @@ def _map_types(design, mapping):
 
 
 def _verify_map_tile(op, design, mapping, attrs):
-    if ir.op_name(op) not in (SOURCE, TILE) or op.regions or op.successors:
+    if ir.op_name(op) not in (SOURCE, QUANTIZE_SOURCE, TILE) or op.regions or op.successors:
         raise InterfaceError("a bound map tile has no regions or successors")
     if attrs != _pins(design, mapping):
         raise InterfaceError("tile mapping, unit or contract digest differs from the selected design")
+    from merlin.verification.tile import map_engine
+
+    try:
+        map_engine(design, mapping).configured(configuration(op))
+    except ValueError as error:
+        raise InterfaceError(str(error)) from error
     from merlin.contracts.isa.policy import forbidden, instruction_uses, refuse
 
     refuse(forbidden(design), instruction_uses(design, mapping), what=f"tile {mapping}")
     inputs, outputs = _map_types(design, mapping)
     if [v.type for v in op.operands] != inputs or [v.type for v in op.results] != outputs:
         raise InterfaceError(f"{mapping} tile expects {inputs} -> {outputs}")
+
+
+def configuration(op):
+    """The per-call values a bound operation carries for what its contract leaves open."""
+    value = op.attributes.get("configuration")
+    if value is None:
+        return {}
+    if not isinstance(value, builtin.DictionaryAttr) or not all(
+            isinstance(v, (builtin.IntegerAttr, builtin.StringAttr)) for v in value.data.values()):
+        raise InterfaceError("a configuration is a dictionary of integers and strings")
+    return {k: v.value.data if isinstance(v, builtin.IntegerAttr) else v.data for k, v in value.data.items()}
+
+
+def _scaled_types(design, mapping, biased):
+    """Codes and scale of each operand, an optional bias, and the restored result, from the declared scales."""
+    row = design.software["mappings"][mapping]
+    scale = design.reduction_policy(mapping).get("scale", {})
+    inputs, output = _types(design, mapping, False)
+    formats = design.numerics["formats"]
+    try:
+        scales = [builtin.TensorType(_element(formats[s["format"]]), _block(value.get_shape(), s["elements"]))
+                  for s, value in zip((scale["operands"]["lhs"], scale["operands"]["rhs"]), inputs, strict=True)]
+    except (KeyError, TypeError, StopIteration) as error:
+        raise InterfaceError(f"{mapping} declares no operand scales") from error
+    if row.get("operation") != "matmul" or not row["transpose_weights"]:
+        raise InterfaceError(f"{mapping} is not a scaled matrix tile")
+    bias = [builtin.TensorType(output.element_type, output.get_shape()[1:])] if biased else []
+    return [inputs[0], scales[0], inputs[1], scales[1], *bias], output
+
+
+def _block(shape, elements):
+    """The shape of one scale per trailing block of ``elements`` elements."""
+    rank = next(r for r in range(1, len(shape) + 1) if prod(shape[len(shape) - r:]) == elements)
+    return (*shape[:len(shape) - rank], *(1,) * rank)
+
+
+def _verify_scaled_tile(op, design):
+    attrs = {k: getattr(op.attributes.get(k), "data", None) for k in PINS}
+    mapping = attrs["mapping"]
+    if (ir.op_name(op) not in (SCALED_SOURCE, SCALED) or op.regions or op.successors
+            or len(op.operands) not in (4, 5) or len(op.results) != 1 or "configuration" in op.attributes):
+        raise InterfaceError("a bound scaled tile has codes and scale of each operand, an optional bias and one result")
+    if mapping not in design.matrix_mappings() or attrs != _pins(design, mapping):
+        raise InterfaceError("tile mapping, unit or contract digest differs from the selected design")
+    from merlin.contracts.isa.policy import forbidden, instruction_uses, refuse
+
+    refuse(forbidden(design), instruction_uses(design, mapping), what=f"tile {mapping}")
+    inputs, output = _scaled_types(design, mapping, len(op.operands) == 5)
+    if [v.type for v in op.operands] != inputs or [v.type for v in op.results] != [output]:
+        raise InterfaceError(f"{mapping} scaled tile expects {inputs} -> {output}")
 
 
 def _pins(design, mapping):
@@ -123,10 +185,13 @@ def reference_recipe(design, mapping):
 
 
 def verify_tile(op, design):
+    if ir.op_name(op) in (SCALED_SOURCE, SCALED):
+        return _verify_scaled_tile(op, design)
     mapping = getattr(op.attributes.get("mapping"), "data", None)
     if design.is_map(mapping):
         return _verify_map_tile(op, design, mapping, {k: getattr(op.attributes.get(k), "data", None) for k in PINS})
-    if ir.op_name(op) not in (SOURCE, TILE) or op.regions or op.successors or len(op.operands) not in (2, 3):
+    if (ir.op_name(op) not in (SOURCE, TILE) or op.regions or op.successors or len(op.operands) not in (2, 3)
+            or "configuration" in op.attributes):
         raise InterfaceError("a bound tile has two operands, an optional seed and no regions or successors")
     if len(op.results) != 1:
         raise InterfaceError("a bound tile has one result")
@@ -142,13 +207,23 @@ def verify_tile(op, design):
         raise InterfaceError(f"{mapping} tile expects {inputs} -> {output}")
 
 
-def tile_op(design, mapping, operands):
+def signature(design, mapping, *, scaled=False, operands=2):
+    """Operand and result types of a bound operation with ``operands`` operands, as the design declares them."""
+    if scaled:
+        inputs, output = _scaled_types(design, mapping, operands == 5)
+        return inputs, [output]
     if design.is_map(mapping):
-        outputs = _map_types(design, mapping)[1]
-    else:
-        outputs = [_types(design, mapping, len(operands) == 3)[1]]
-    op = ir.context().get_op(TILE).create(operands=operands, result_types=outputs,
-            attributes={key: builtin.StringAttr(value) for key, value in _pins(design, mapping).items()})
+        return _map_types(design, mapping)
+    inputs, output = _types(design, mapping, operands == 3)
+    return inputs, [output]
+
+
+def tile_op(design, mapping, operands, *, name=TILE, configuration=None):
+    outputs = signature(design, mapping, scaled=name == SCALED, operands=len(operands))[1]
+    attributes = {key: builtin.StringAttr(value) for key, value in _pins(design, mapping).items()}
+    if configuration is not None:
+        attributes["configuration"] = configuration
+    op = ir.context().get_op(name).create(operands=operands, result_types=outputs, attributes=attributes)
     verify_tile(op, design)
     return op
 
@@ -179,7 +254,7 @@ def reuse_candidates(function, designs):
     last_weight, partials = {}, {}
     site = 0
     for op in function.body.block.ops:
-        if ir.op_name(op) != TILE:
+        if ir.op_name(op) != TILE or units[op.attributes["unit"].data].is_map(op.attributes["mapping"].data):
             # An unknown host operation or a different dispatch can clobber device state.
             last_weight.clear()
             partials.clear()
@@ -273,7 +348,7 @@ def verify_reuse(module, designs):
 def _source_tiles(module, designs, recipe, mappings=None):
     units = {d.name: d for d in designs}
     for op in module.walk():
-        if ir.op_name(op) != SOURCE:
+        if ir.op_name(op) not in SOURCES:
             continue
         attrs = {k: getattr(op.attributes.get(k), "data", None) for k in PINS}
         design = units.get(attrs["unit"])
@@ -282,7 +357,8 @@ def _source_tiles(module, designs, recipe, mappings=None):
         verify_tile(op, design)
         if mappings is not None and attrs["mapping"] not in mappings:
             raise InterfaceError("source tile mapping is unavailable from the selected compiler")
-        if not recipe or any(recipe.get(k) != attrs[k] for k in ("design_sha256", "mapping", "contract_sha256")):
+        if ir.op_name(op) == SOURCE and (not recipe or any(
+                recipe.get(k) != attrs[k] for k in ("design_sha256", "mapping", "contract_sha256"))):
             raise InterfaceError("source tile requires its bound numerical recipe")
         yield op, design, attrs
 
@@ -296,7 +372,8 @@ def verified_tile_values(module, designs, recipe, mappings=None):
 def materialize_tiles(module, designs, recipe):
     bound = []
     for op, design, attrs in list(_source_tiles(module, designs, recipe)):
-        replacement = tile_op(design, attrs["mapping"], op.operands)
+        replacement = tile_op(design, attrs["mapping"], op.operands, name=SOURCES[ir.op_name(op)],
+                              configuration=op.attributes.get("configuration"))
         Rewriter.replace_op(op, replacement)
         bound.append(attrs)
     return bound
