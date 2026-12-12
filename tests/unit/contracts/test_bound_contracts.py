@@ -397,3 +397,22 @@ def test_a_dispatch_across_mappings_lists_them_in_program_order(tmp_path):
     assert reordered != connected.text
     with pytest.raises(InterfaceError, match="distinct mappings in program order"):
         verify(ir.parse(reordered), [design])
+
+
+def test_a_bound_map_source_materializes_and_evaluates_by_its_table():
+    design = _design(rectifier=SIGN)
+    tile, pins = "tensor<32x32xbf16>", _pins(design, RECTIFY, {})
+    text = f"""
+func.func @main(%x: {tile}) -> {tile} {{
+  %y = "m2m_contract.map"(%x) {{{pins}}} : ({tile}) -> {tile}
+  func.return %y : {tile}
+}}
+"""
+    module = ir.parse(text)
+    assert [row["mapping"] for row in materialize_tiles(module, [design], None)] == [RECTIFY]
+    op = next(op for op in module.walk() if ir.op_name(op) == TILE)
+    x = WORDS.reshape(64, 32, 32)[37].view(ml_dtypes.bfloat16)
+    (y,) = evaluator([design], {(design.name, RECTIFY): SIGN.tobytes()})(op, {id(op.operands[0]): x})
+    assert y.view("<u2").tolist() == SIGN.reshape(64, 32, 32)[37].tolist()
+    with pytest.raises(InterfaceError, match="a bound tile has two operands"):
+        materialize_tiles(ir.parse(text.replace(pins, _pins(design, MATRIX, {}))), [design], None)

@@ -17,8 +17,9 @@ SOURCE = "m2m_contract.tile"
 TILE = "merlin_iface.tile"
 SCALED = "merlin_iface.scaled_tile"
 QUANTIZE_SOURCE = "m2m_contract.quantize"
+MAP_SOURCE = "m2m_contract.map"
 SCALED_SOURCE = "m2m_contract.scaled_tile"
-SOURCES = {SOURCE: TILE, QUANTIZE_SOURCE: TILE, SCALED_SOURCE: SCALED}
+SOURCES = {SOURCE: TILE, QUANTIZE_SOURCE: TILE, MAP_SOURCE: TILE, SCALED_SOURCE: SCALED}
 PINS = ("unit", "mapping", "design_sha256", "contract_sha256")
 REUSE = "merlin_iface.tile_reuse"
 REUSE_FIELDS = ("id", "kind", "producer", "consumer", "unit", "mapping")
@@ -101,7 +102,7 @@ def _map_types(design, mapping):
 
 
 def _verify_map_tile(op, design, mapping, attrs):
-    if ir.op_name(op) not in (SOURCE, QUANTIZE_SOURCE, TILE) or op.regions or op.successors:
+    if ir.op_name(op) not in (SOURCE, QUANTIZE_SOURCE, MAP_SOURCE, TILE) or op.regions or op.successors:
         raise InterfaceError("a bound map tile has no regions or successors")
     if attrs != _pins(design, mapping):
         raise InterfaceError("tile mapping, unit or contract digest differs from the selected design")

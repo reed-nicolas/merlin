@@ -33,7 +33,7 @@ def evaluator(designs, tables=None):
 
 def _evaluate(designs, signatures, tables, op, env):
     name = op.op_name.data if op.name == "builtin.unregistered" else op.name
-    if name not in ("m2m_contract.tile", "m2m_contract.quantize", "m2m_contract.scaled_tile",
+    if name not in ("m2m_contract.tile", "m2m_contract.quantize", "m2m_contract.map", "m2m_contract.scaled_tile",
                     "merlin_iface.tile", "merlin_iface.scaled_tile"):
         return None
     unit, mapping = (op.attributes[name].data for name in ("unit", "mapping"))
