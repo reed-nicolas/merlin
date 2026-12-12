@@ -167,7 +167,7 @@ def _run(
 
     def substitute(op, _index, results, env):
         if op.name == "builtin.unregistered" and op.op_name.data == "merlin_iface.dispatch":
-            evaluate_dispatch(op, env, observe=record)
+            evaluate_dispatch(op, env, observe=record, evaluate_bound=evaluate_bound)
         elif results:
             record(op, results[0])
 
@@ -323,8 +323,8 @@ def lower_prepared(prepared, designs, plan=None, *, bundle=None, tile_recipe=Non
 def _lower_programs(programs, bundle, designs, tile_designs, plan, *, intake_s, check_level, keep_stages,
                     dispatch_runner, tile_recipe, dialects, tile_mappings=None) -> list[Lowered]:
     from merlin.compiler.interface import verify as verify_interface
-    from merlin.compiler.interface.materialize import outline, stamp
-    from merlin.compiler.interface.tiles import SOURCES, materialize_tiles, reuse_options, select_reuse
+    from merlin.compiler.interface.materialize import connect_runs, outline, stamp
+    from merlin.compiler.interface.tiles import SOURCES, bind_maps, materialize_tiles, reuse_options, select_reuse
     from merlin.compiler.normalize import normalize
     from merlin.compiler.normalize.canonical import canonicalize, eliminate_dead
     from merlin.compiler.normalize.cse import eliminate_common
@@ -411,8 +411,18 @@ def _lower_programs(programs, bundle, designs, tile_designs, plan, *, intake_s, 
         lap("place")
         outline(function, placement.regions, kinds)
         tiles = materialize_tiles(module, tile_designs, tile_recipe, routes=placement.tile_routes())
+        maps, tables = bind_maps(function, tile_designs)
+        if maps:
+            from merlin.verification.tile import evaluator
+
+            tiles += maps
+            evaluate_bound = evaluator(tile_designs, tables)
+            eliminate_dead(function)
+        connected = connect_runs(function, kinds) if plan["placement"].get("connect") else []
         stamp(module, prepared.name, placement.units)
         placed = placement.record()
+        if connected:
+            placed["connected_dispatches"] = connected
         if tiles:
             from merlin.common.digest import sha256_text
             from merlin.compiler.placement.experiment import compare_residency
@@ -442,6 +452,7 @@ def _lower_programs(programs, bundle, designs, tile_designs, plan, *, intake_s, 
                 placement.search["tile_reuse_candidates"] = options
                 placement.search["selected_tile_reuse"] = selected_reuse
                 placement.search["tile_reuse_search"] = study
+        placed["dispatches"] -= sum(row["members"] - 1 for row in connected if "refused" not in row)
         module.verify()
         lap("materialize")
         census = verify_interface(module, designs)

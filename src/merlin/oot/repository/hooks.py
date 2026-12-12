@@ -481,7 +481,7 @@ def refused_dispatches(manifest: Manifest, text: str, *, dialects=()) -> list[di
 
 def _accepts_dispatch(manifest: Manifest, row: dict) -> bool:
     return row["form"] in manifest.accepts and (
-        row["form"] != "dispatch_tile" or row["mapping"] in manifest.tile_mappings
+        row["form"] != "dispatch_tile" or set(row.get("mappings", [row.get("mapping")])) <= set(manifest.tile_mappings)
     )
 
 

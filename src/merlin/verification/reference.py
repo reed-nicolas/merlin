@@ -849,7 +849,7 @@ def _region(block, env) -> list[Any]:
     return []
 
 
-def evaluate_op(op, env: Mapping[int, Any]) -> list[Any]:
+def evaluate_op(op, env: Mapping[int, Any], evaluate_bound=None) -> list[Any]:
     """Every result of one top-level (or region) operation, from the values in ``env`` by ``id``."""
     name = op.name
     if name == "builtin.unregistered" and op.op_name.data == QUANTIZE:
@@ -861,7 +861,7 @@ def evaluate_op(op, env: Mapping[int, Any]) -> list[Any]:
     if name == "builtin.unregistered" and op.op_name.data == "merlin_iface.dispatch":
         from merlin.verification.interface import evaluate_dispatch
 
-        return evaluate_dispatch(op, env)
+        return evaluate_dispatch(op, env, evaluate_bound=evaluate_bound)
     if name == "linalg.generic":
         return _generic(op, env)
     if name == "linalg.reduce":
@@ -1079,7 +1079,7 @@ def evaluate(module, arguments: Sequence[np.ndarray], *,
         try:
             values = evaluate_bound(op, env) if evaluate_bound is not None else None
             if values is None:
-                values = evaluate_op(op, env)
+                values = evaluate_op(op, env, evaluate_bound)
         except ReferenceError as error:
             region = op.attributes.get("prov.region_id")
             raise ReferenceError(f"op {index} ({op.name}, {getattr(region, 'data', None)}): {error}") from error
