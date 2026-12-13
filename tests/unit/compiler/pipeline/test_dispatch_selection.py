@@ -9,7 +9,7 @@ from merlin.compiler.pipeline import lower, write
 from merlin.compiler.placement import PlacementError
 from merlin.compiler.placement.bounds import bounded_plan
 from merlin.compiler.placement.experiment import DispatchRunner, compare_choices
-from merlin.compiler.placement.selection import comparisons
+from merlin.compiler.placement.selection import comparisons, select_cover
 from merlin.contracts import load_design
 
 ROOT = Path(__file__).resolve().parents[4]
@@ -73,6 +73,31 @@ def test_overlapping_pairs_have_only_disjoint_covers_and_baseline_survives_the_b
     assert not limited["complete_for_candidates"]
     assert list(limited["options"].values()) == [baseline]
 
+
+def test_compiler_covers_move_work_off_the_host_then_merge_dispatches():
+    def cover(name, ops, unit):
+        return {"id": name, "family": name.rstrip("0123456789"), "sites": ops, "ops": ops, "unit": unit,
+                "inputs": [f"v{ops[0]}"], "outputs": [f"v{ops[-1] + 1}"]}
+
+    chain = [cover(f"host{i}", [i], "host") for i in range(4)]
+    baseline = [row["id"] for row in chain]
+    norm = cover("norm", [0, 1, 2], "device")
+    assert sorted(select_cover([0, 1, 2, 3], [*chain, norm], baseline)) == ["host3", "norm"]
+    assert select_cover([0, 1, 2, 3], [*chain, cover("late", [1, 2, 3], "host")], baseline) == baseline
+    assert select_cover([0, 1, 2], [{**norm, "id": "slow", "unit": "host"}, norm], ["slow"]) == ["norm"]
+
+    device = [cover(f"device{i}", [i], "device") for i in range(3)]
+    assert select_cover([0, 1, 2], [*device, norm], ["device0", "device1", "device2"]) == ["norm"]
+    split = [cover("split", [0, 1], "device"), cover("rest", [2], "device")]
+    assert select_cover([0, 1, 2], [norm, *split], ["norm"]) == ["norm"]
+    assert sorted(select_cover([0, 1, 2], [norm, *split, cover("other", [0, 1, 2], "device")], ["norm"])) == ["norm"]
+
+    wide = cover("wide", [0, 1], "host")
+    assert sorted(select_cover([0, 1, 2, 3], [wide, *chain[2:], cover("inner", [1, 2], "device")],
+                               ["wide", "host2", "host3"])) == ["host2", "host3", "wide"]
+    for bad in (["host0", "host1", "host2"], [*baseline, "norm"]):
+        with pytest.raises(ValueError, match="covers each site once"):
+            select_cover([0, 1, 2, 3], [*chain, norm], bad)
 
 def test_transition_cost_and_missing_bounds():
     comps = [{"options": {"H": [], "D": []}, "baseline": "H"} for _ in range(2)]

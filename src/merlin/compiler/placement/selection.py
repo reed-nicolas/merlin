@@ -105,3 +105,26 @@ def comparisons(sites, rows, baseline, limit):
             }
         )
     return reports
+
+
+def select_cover(sites, rows, baseline, limit=64):
+    """Choose among a target's proved covers of ``sites``, starting from its ``baseline`` cover.
+
+    Each component keeps the cover with the most operations off the host, then the fewest
+    device dispatches. A tie keeps the baseline.
+    """
+    by_id = {row["id"]: row for row in rows}
+    initial = [by_id[i] for i in baseline if i in by_id]
+    ops = [op for row in initial for op in row["ops"]]
+    if (len(by_id) != len(rows) or len(initial) != len(baseline) or len(set(ops)) != len(ops)
+            or sorted(name for row in initial for name in row["sites"]) != sorted(sites)
+            or not set(sites).issuperset(name for row in rows for name in row["sites"])):
+        raise ValueError("target covers need distinct IDs and a baseline that covers each site once")
+
+    def rank(ids):
+        device = [by_id[i] for i in ids if by_id[i]["unit"] != "host"]
+        return -len({op for row in device for op in row["ops"]}), len(device)
+
+    distinct = [{**row, "family": [row["family"], row["id"]]} for row in rows]
+    return [i for c in comparisons(sites, distinct, baseline, limit)
+            for i in c["options"][min(c["options"], key=lambda key: rank(c["options"][key]))]]
