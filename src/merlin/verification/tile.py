@@ -126,9 +126,6 @@ def _configuration(op):
 
 
 def _evaluate_scaled(design, unit, mapping, op, env):
-    """The tile's readout restored by 2**(lhs exponent + rhs row exponent), then the bias added in binary32 and
-    rounded to BF16 by the declared ``bias_add`` rule."""
-    scale = design.reduction_policy(mapping)["scale"]
     if str(op.results[0].type.element_type) != "bf16":
         raise ReferenceError(f"{unit}.{mapping} scaled tile restores only a BF16 readout")
     arrays = []
@@ -138,9 +135,17 @@ def _evaluate_scaled(design, unit, mapping, op, env):
         if array.dtype != dtype or array.shape != value.type.get_shape():
             raise ReferenceError(f"{unit}.{mapping} operand differs from its declared tensor type")
         arrays.append(array)
-    lhs, lhs_scale, rhs, rhs_scale, *bias = arrays
+    result = scaled_tile(design, mapping, *arrays).reshape(op.results[0].type.get_shape())
+    dtype = np.dtype(storage_dtype(str(op.results[0].type.element_type))).newbyteorder("<")
+    return [result.view(dtype)]
+
+
+def scaled_tile(design, mapping, lhs, lhs_scale, rhs, rhs_scale, *bias):
+    """The tile's BF16 readout words restored by 2**(lhs exponent + rhs row exponent), then the bias added in
+    binary32 and rounded to BF16 by the declared ``bias_add`` rule."""
+    unit, scale = design.name, design.reduction_policy(mapping)["scale"]
     words = np.frombuffer(evaluate_virtual_tile(design, mapping, lhs.tobytes(), rhs.tobytes()), "<u2")
-    words = words.reshape(op.results[0].type.get_shape())
+    words = words.reshape(len(lhs), -1)
     exponents = [_exponents(scale, side, array) for side, array in (("lhs", lhs_scale), ("rhs", rhs_scale))]
     total = exponents[0].reshape(-1, 1) + exponents[1].reshape(1, -1)
     low, high = scale["sum"]
@@ -162,8 +167,7 @@ def _evaluate_scaled(design, unit, mapping, op, env):
         bits = total.view("<u4").astype(np.uint64)
         half = 0x7FFF + ((bits >> 16) & 1) if rule == "binary32_nearest_even" else 0
         result = np.where(np.isnan(total), 0x7FC0, (bits + half) >> 16).astype("<u2")
-    dtype = np.dtype(storage_dtype(str(op.results[0].type.element_type))).newbyteorder("<")
-    return [result.view(dtype)]
+    return result
 
 
 def _exponents(scale, side, array):

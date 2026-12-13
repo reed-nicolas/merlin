@@ -18,8 +18,10 @@ def _integer(design):
 
 
 def _floating(design, mapping, options):
-    from merlin.compiler.quantization.torchao import FloatingTileQuantization
+    from merlin.compiler.quantization.torchao import FloatingTileQuantization, ScaledLinearQuantization
 
+    if mapping in design.matrix_mappings() and "operands" in design.reduction_policy(mapping).get("scale", {}):
+        return ScaledLinearQuantization(design, mapping, **options)
     if options:
         raise ValueError("floating tile parameters come from the numerical spec")
     return FloatingTileQuantization(design, mapping)
