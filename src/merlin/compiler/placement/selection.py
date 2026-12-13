@@ -107,9 +107,22 @@ def comparisons(sites, rows, baseline, limit):
     return reports
 
 
+def _ordered(rows):
+    producer = {value: row["id"] for row in rows for value in row["outputs"]}
+    waits = {row["id"]: {producer[v] for v in row["inputs"] if v in producer} - {row["id"]} for row in rows}
+    while waits:
+        ready = [key for key, needs in waits.items() if needs.isdisjoint(waits)]
+        if not ready:
+            return False
+        for key in ready:
+            del waits[key]
+    return True
+
+
 def select_cover(sites, rows, baseline, limit=64):
     """Choose among a target's proved covers of ``sites``, starting from its ``baseline`` cover.
 
+    A row's sites need not be adjacent, but a cover whose rows cannot run in some order is refused.
     Each component keeps the cover with the most operations off the host, then the fewest
     device dispatches. A tie keeps the baseline.
     """
@@ -127,4 +140,4 @@ def select_cover(sites, rows, baseline, limit=64):
 
     distinct = [{**row, "family": [row["family"], row["id"]]} for row in rows]
     return [i for c in comparisons(sites, distinct, baseline, limit)
-            for i in c["options"][min(c["options"], key=lambda key: rank(c["options"][key]))]]
+            for i in min((ids for ids in c["options"].values() if _ordered([by_id[i] for i in ids])), key=rank)]

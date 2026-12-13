@@ -99,6 +99,20 @@ def test_compiler_covers_move_work_off_the_host_then_merge_dispatches():
         with pytest.raises(ValueError, match="covers each site once"):
             select_cover([0, 1, 2, 3], [*chain, norm], bad)
 
+
+def test_compiler_covers_may_skip_an_independent_host_op_but_not_enclose_one():
+    def cover(name, ops, unit, inputs, outputs):
+        return {"id": name, "family": name, "sites": ops, "ops": ops, "unit": unit,
+                "inputs": inputs, "outputs": outputs}
+
+    region = cover("region", [0, 2], "device", ["x"], ["c"])
+    beside = [cover("op0", [0], "device", ["x"], ["a"]), cover("op1", [1], "host", ["x"], ["b"]),
+              cover("op2", [2], "device", ["a"], ["c"])]
+    assert sorted(select_cover([0, 1, 2], [*beside, region], ["op0", "op1", "op2"])) == ["op1", "region"]
+    inside = [beside[0], cover("op1", [1], "host", ["a"], ["b"]), cover("op2", [2], "device", ["b"], ["c"])]
+    enclosing = cover("region", [0, 2], "device", ["x", "b"], ["a", "c"])
+    assert select_cover([0, 1, 2], [*inside, enclosing], ["op0", "op1", "op2"]) == ["op0", "op1", "op2"]
+
 def test_transition_cost_and_missing_bounds():
     comps = [{"options": {"H": [], "D": []}, "baseline": "H"} for _ in range(2)]
     model = {"schema": "merlin.dispatch_serial_costs.v1", "evidence_sha256": "f" * 64, "terms": []}
