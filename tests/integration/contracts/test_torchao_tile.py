@@ -38,8 +38,11 @@ def test_atlas_torchao_rule_checks_hardware_domain():
 def test_finite_operand_witness_follows_the_declared_domain(tmp_path, high, maximum):
     pytest.importorskip("torchao")
     pytest.importorskip("m2m")
+    import numpy as np
+    from merlin.compiler.discovery.finite_certificate import finite_tile_certificate
     from merlin.compiler.discovery.finite_dot import finite_dot_candidates
     from merlin.compiler.frontend import ir
+    from merlin.contracts.numerics.recipes import floating_recipe
     from merlin.testgen.quantization.floating import capture
 
     design = load_design(ATLAS)
@@ -52,3 +55,8 @@ def test_finite_operand_witness_follows_the_declared_domain(tmp_path, high, maxi
     for witness in (left, right):
         assert witness["exponent_range"] == domain
         assert witness["max_units"] == maximum << 149
+
+    with np.load(tmp_path / "tensors.npz") as data:
+        a, b = data["lhs_fp8"], data["rhs_fp8"]
+        assert any(((x & 0x78) == 0x78).any() for x in (a, b)) == (high == 15)
+        finite_tile_certificate(floating_recipe(design, "mxu0_matmul"), a, b, data["result_bf16"])

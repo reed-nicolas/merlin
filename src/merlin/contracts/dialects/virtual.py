@@ -36,11 +36,13 @@ def _fp8_units(bits, high):
 
 
 def _bf16_units(word):
-    """Decode a finite normal BF16 word or positive zero into integer multiples of 2^-133."""
+    """Decode a finite normal BF16 word or signed zero into integer multiples of 2^-133."""
     exponent = (word >> 7) & 255
-    if word and not 1 <= exponent <= 254:
-        raise ValueError("a BF16 seed is finite normal or positive zero")
-    magnitude = (128 + (word & 127)) << (exponent - 1) if word else 0
+    if word & 0x7fff == 0:
+        return 0
+    if not 1 <= exponent <= 254:
+        raise ValueError("a BF16 seed is finite normal or signed zero")
+    magnitude = (128 + (word & 127)) << (exponent - 1)
     return -magnitude if word & 32768 else magnitude
 
 
@@ -74,15 +76,21 @@ def tile_product(activation, weight, m, n, k, transposed, high=14, *seeds):
         raise ValueError("expected an optional BF16 seed tile")
     lhs = [_fp8_units(x, high) for x in activation]
     rhs = [_fp8_units(x, high) for x in weight]
-    seed = [_bf16_units(int.from_bytes(seeds[0][i:i + 2], "little")) for i in range(0, 2 * m * n, 2)] if seeds else None
+    seed = seeds[0] if seeds else bytes(2 * m * n)
     result = bytearray()
     for row in range(m):
         for col in range(n):
-            acc = 0 if seed is None else seed[row * n + col]
+            offset = 2 * (row * n + col)
+            word = int.from_bytes(seed[offset:offset + 2], "little")
+            acc = _bf16_units(word)
+            negative_zero = word == 0x8000
             for i in range(k):
                 w = rhs[col * k + i if transposed else i * n + col]
-                acc = _round_acc(acc + (lhs[row * k + i] * w << 115))
-            result.extend(_bf16_word(acc).to_bytes(2, "little"))
+                product = lhs[row * k + i] * w
+                if product:
+                    acc = _round_acc(acc + (product << 115))
+                    negative_zero = False
+            result.extend((0x8000 if negative_zero else _bf16_word(acc)).to_bytes(2, "little"))
     return bytes(result)
 
 
