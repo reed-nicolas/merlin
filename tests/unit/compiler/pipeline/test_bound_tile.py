@@ -417,3 +417,78 @@ def test_reject_edited_chain_body(packed_product, disconnected):
     module.verify()
     with pytest.raises(InterfaceError, match=error):
         verify(module, [design])
+
+
+def test_independent_projections_preserve_exits_and_edges(packed_product):
+    from xdsl.dialects import func
+    from merlin.compiler.interface.tiles import tile_op
+
+    design, text, recipes = packed_product
+    module = ir.parse(text)
+    function = ir.entry_function(module)
+    block = function.body.block
+    for op in reversed(list(block.ops)):
+        block.erase_op(op)
+    outputs = []
+    for exponent in range(-2, 3):
+        pack = tile_op(design, "vpu_quantize_static", block.args[:1], exponent=exponent, source=True)
+        product = tile_op(design, "mxu1_scaled_bias", [*pack.results, *block.args[1:]], source=True)
+        block.add_ops((pack, product))
+        outputs.extend(product.results)
+    block.add_op(func.ReturnOp(*reversed(outputs)))
+    function.update_function_type()
+    prepared = FrontendProgram.from_prepared_ir("forward", ir.print_generic(module))
+
+    def lower(**options):
+        plan = {"schema": "merlin.plan", "placement": {"automatic": options}}
+        return lower_prepared(prepared, [design], plan, tile_recipe=recipes)
+
+    baseline = lower()
+    placed = lower(fusion={"prefer": ["chain"]})
+    search = placed.dispatch_search
+    assert len(search["selected"]) == 1
+    assert search["selected_edges"] == baseline.dispatch_search["selected_edges"]
+    assert len(search["selected_edges"]) == 10
+    assert lower(selections={search["program_key"]: search["selected"]}).text == placed.text
+    result = ir.parse(placed.text)
+    dispatch, ret = ir.entry_function(result).body.block.ops
+    assert len(dispatch.operands) == 4 and len(dispatch.results) == 5
+    assert tuple(ret.operands) == tuple(reversed(dispatch.results))
+    assert verify(result, [design])["dispatches"] == {design.name: 1}
+    with pytest.raises(InterfaceError, match="disconnected"):
+        verify(result)
+    end = dispatch.regions[0].block.last_op
+    end.operands = tuple(reversed(end.operands))
+    with pytest.raises(InterfaceError, match="definition order"):
+        verify(result, [design])
+
+
+def test_branch_requires_declared_shared_operand(packed_product):
+    from xdsl.dialects import func
+    from merlin.compiler.discovery.tile_chain import tile_chains
+    from merlin.compiler.interface.tiles import tile_op
+
+    design, text, _ = packed_product
+    block = ir.entry_function(ir.parse(text)).body.block
+    pack, linear, relu, ret = block.ops
+    block.erase_op(ret)
+    block.erase_op(relu)
+    second = tile_op(design, "vpu_quantize_static", block.args[:1], exponent=-2, source=True)
+    product = tile_op(design, "mxu1_scaled_bias", [*second.results, *block.args[1:]], source=True)
+    block.add_ops((second, product, func.ReturnOp(linear.results[0], product.results[0])))
+    ops = list(block.ops)
+    bound = {i: {k: op.attributes[k].data for k in ("unit", "mapping")} for i, op in enumerate(ops[:-1])}
+
+    def groups():
+        return [row["ops"] for row in tile_chains(design, ops, bound)]
+
+    assert [0, 1, 2, 3] in groups()
+    second.operands = [linear.results[0]]
+    assert groups() == [[0, 1], [2, 3]]
+    second.operands = pack.operands
+    rules = design.software["tile_chains"]
+    del rules["shared_input"]
+    assert groups() == [[0, 1], [2, 3]]
+    rules["shared_input"] = ["vpu_relu"]
+    with pytest.raises(ValueError, match="tile chains"):
+        design.validate()

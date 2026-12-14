@@ -95,7 +95,10 @@ class Design:
         if "tile_chains" in self.software:
             rules = self.software["tile_chains"]
             mappings = self.software["mappings"] | operations
-            if (not isinstance(rules, dict) or set(rules) - {"side_results", "program_only"} != {"starts", "next", "exits"}
+            if (not isinstance(rules, dict)
+                    or set(rules) - {"side_results", "program_only", "shared_input"} != {"starts", "next", "exits"}
+                    or not isinstance(rules.get("shared_input", []), list)
+                    or any(name not in rules["starts"] for name in rules.get("shared_input", []))
                     or not isinstance(rules.get("side_results", []), list)
                     or any(not isinstance(k, str) or k not in mappings for k in rules.get("side_results", ()))
                     or not isinstance(rules.get("program_only", []), list)

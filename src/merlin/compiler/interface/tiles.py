@@ -389,7 +389,8 @@ def verify_chain(dispatch, inner, digest, designs):
         if (tile.attributes["design_sha256"].data != digest or not is_sha256(digest)
                 or not is_sha256(tile.attributes["contract_sha256"].data)):
             raise InterfaceError("invalid tile digest in chain")
-        if i and not all(v in tile.operands for v in tiles[i - 1].results):
+        if i and not all(v in tile.operands or (design is not None and v in selected)
+                         for v in tiles[i - 1].results):
             raise InterfaceError("disconnected tile chain")
         if ir.op_name(tile) == ROW and design is None:
             raise InterfaceError("bound reduction requires its selected design")

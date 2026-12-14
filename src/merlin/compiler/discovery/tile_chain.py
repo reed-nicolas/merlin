@@ -16,11 +16,15 @@ def tile_chains(design, ops, bound):
             if not current or current["unit"] != design.name:
                 break
             mapping = current["mapping"]
-            if mapping not in rules["next"].get(mappings[-1], ()):
-                break
-            observable = mappings[-1] in rules.get("side_results", ())
-            if not all(value in ops[end].operands and (observable or value.has_one_use())
-                       for value in ops[end - 1].results):
+            previous = mappings[-1]
+            results = ops[end - 1].results
+            observable = previous in rules.get("side_results", ())
+            follows = mapping in rules["next"].get(previous, ()) and all(
+                value in ops[end].operands and (observable or value.has_one_use()) for value in results)
+            branch = (mapping == first and first in rules.get("shared_input", ())
+                      and previous in rules["exits"] and len(results) == 1 and results[0].uses
+                      and len(ops[end].operands) == 1 and tuple(ops[end].operands) == tuple(ops[start].operands))
+            if not (follows or branch):
                 break
             mappings.append(mapping)
             if complete and end != len(ops) - 1 - int(ops[-1].name == "func.return"):
