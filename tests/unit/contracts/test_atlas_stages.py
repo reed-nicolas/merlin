@@ -84,3 +84,20 @@ def test_virtual_derivation_requires_the_numeric_contract():
     assert "tests/tile/mxu1_matmul.mlir" in virtual_files(design)
     design.numerics["reductions"]["anchored_dot"]["policy"]["accumulation"]["alignment"] = "rne"
     assert not virtual_files(design)
+
+
+def test_seeded_mxu0_tile_rounds_each_step_from_the_seed():
+    from merlin.contracts.dialects.virtual import evaluate_virtual_tile
+
+    design = load_design(SPEC)
+    a, w, seed = bytearray(1024), bytearray(1024), bytearray(2048)
+    a[:2] = w[:2] = bytes([0x38, 0x38])  # 1 + 1 after the seed
+    seed[:2] = (0x4380).to_bytes(2, "little")  # 256
+    mxu0 = evaluate_virtual_tile(design, "mxu0_matmul", bytes(a), bytes(w), bytes(seed))
+    mxu1 = evaluate_virtual_tile(design, "mxu1_matmul", bytes(a), bytes(w), bytes(seed))
+    assert mxu0 == bytes([0x80, 0x43]) + bytes(2046)  # 257 and 257 each round to 256
+    assert mxu1 == bytes([0x81, 0x43]) + bytes(2046)  # 258, rounded once
+    assert evaluate_virtual_tile(design, "mxu0_matmul", bytes(a), bytes(w)) == bytes([0x00, 0x40]) + bytes(2046)
+    seed[:2] = (0x8000).to_bytes(2, "little")
+    with pytest.raises(ValueError, match="positive zero"):
+        evaluate_virtual_tile(design, "mxu0_matmul", bytes(a), bytes(w), bytes(seed))

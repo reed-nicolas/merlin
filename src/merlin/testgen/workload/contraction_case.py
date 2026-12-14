@@ -13,7 +13,7 @@ from merlin.common.cache import tree_digest
 from merlin.common.digest import sha256_bytes, sha256_file, write_pretty_json
 from merlin.compiler.interface.tiles import reference_recipe
 from merlin.contracts import load_design
-from merlin.contracts.dialects.virtual import virtual_tile_signatures
+from merlin.contracts.dialects.virtual import is_anchored, virtual_tile_signatures
 from merlin.testgen.quantization.floating import capture
 from merlin.testgen.workload.contraction_tiles import capture_contraction_case, captured_contraction
 from merlin.testgen.workload.tile_references import reference_module, reference_source, register_tile
@@ -38,7 +38,7 @@ def build(design, section_bundle, out, *, program, mapping, rows=None, column=0,
     if out.exists():
         raise FileExistsError(out)
     signature = virtual_tile_signatures(design).get(mapping)
-    if signature is None or signature.seeded or signature.packed_format:
+    if signature is None or is_anchored(design, mapping) or signature.packed_format:
         raise ValueError(f"{design.name}.{mapping} does not expose an unseeded matrix tile")
     formats = signature.element, signature.result, signature.transposed
     integer = formats == ("i8", "i32", False) and not signature.lane_precision
