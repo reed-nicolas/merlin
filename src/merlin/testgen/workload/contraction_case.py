@@ -38,7 +38,7 @@ def build(design, section_bundle, out, *, program, mapping, rows=None, column=0,
         raise FileExistsError(out)
     signature = virtual_tile_signatures(design).get(mapping)
     if signature is None or is_anchored(design, mapping) or signature.packed_format:
-        raise ValueError(f"{design.name}.{mapping} does not expose an unseeded matrix tile")
+        raise ValueError(f"{design.name}.{mapping} does not expose an unanchored matrix tile")
     formats = signature.element, signature.result, signature.transposed
     integer = formats == ("i8", "i32", False) and not signature.lane_precision
     ordered_fp8 = formats == ("f8E4M3FN", "bf16", True) and not signature.lane_precision
