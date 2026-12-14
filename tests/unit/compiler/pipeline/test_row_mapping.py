@@ -14,8 +14,8 @@ from merlin.contracts import load_design
 from merlin.oot.repository.forms import forms_of
 
 
-def example():
-    design = load_design(Path(__file__).resolve().parents[4] / "examples/designs/atlas/spec")
+def example(design=None):
+    design = design or load_design(Path(__file__).resolve().parents[4] / "examples/designs/atlas/spec")
     typ = builtin.TensorType(builtin.bf16, (2, 64))
     block = Block(arg_types=[typ])
     op = reduction_op(design, "rms_norm", block.args[0])
@@ -109,3 +109,30 @@ def test_row_requires_ordered_reduction_and_implemented_stages():
     design.software["mappings"]["rms_norm"]["stages"][0]["instruction"] = "missing"
     with pytest.raises(ValueError):
         design.validate()
+
+
+def test_lower_checks_bound_tables_against_golden(tmp_path, monkeypatch):
+    import hashlib
+    import numpy as np
+    from merlin.compiler.frontend.bundle import Argument, Bundle, Program, Result, TensorRef
+    from merlin.compiler.pipeline import lower
+    from merlin.verification import numerical, reference
+
+    design, _, _ = example()
+    tables = {name: bytes(2 * 65536) for name in design.reduction_policy("rms_norm")["tables"]}
+    design.reduction_policy("rms_norm")["tables"] = {k: hashlib.sha256(v).hexdigest() for k, v in tables.items()}
+    _, module, recipe = example(design)
+    text = ir.print_generic(module).encode()
+    (tmp_path / "model.mlir").write_bytes(text)
+    tensor = TensorRef("bf16", (2, 64), "example", "x")
+    record = {"files": {"model.mlir": {"sha256": hashlib.sha256(text).hexdigest()}},
+              "census": {"integer_contractions": 0}}
+    program = Program("forward", tmp_path, "forward", (Argument(0, "x", "input", tensor),), (Result(0, tensor),), record)
+    bundle = Bundle(tmp_path, {"format": "as_authored"}, (program,))
+    data = np.ones((2, 64), dtype=reference.storage_dtype("bf16"))
+    golden = numerical.ProgramData([data], [np.zeros_like(data)], None, None)
+    monkeypatch.setattr(numerical, "load_program", lambda *args, **kwargs: golden)
+    result, = lower(bundle, [design], tile_recipe=recipe, numerical_tables=tables)
+    assert result.record["check"]["final"]["cpu_golden_bit_exact"] == [True]
+    with pytest.raises(reference.ReferenceError, match="table"):
+        lower(bundle, [design], tile_recipe=recipe, numerical_tables={})

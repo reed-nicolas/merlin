@@ -85,14 +85,13 @@ def reference_recipe(design, mapping):
     """Identity of a raw tile whose executable semantics the selected spec defines."""
     from merlin.contracts.dialects.virtual import virtual_tile_signatures
 
-    if design.software["mappings"].get(mapping, {}).get("operation") == "row_reduction":
-        return {"schema": "merlin.oot.tile_recipe.v1", "mapping": mapping, "design_sha256": design.sha256,
-                "contract_sha256": contract_digest(design, mapping), "precision_authorization": "bound_reduction"}
-    if mapping not in virtual_tile_signatures(design):
+    row = design.software["mappings"].get(mapping, {}).get("operation") == "row_reduction"
+    if not row and mapping not in virtual_tile_signatures(design):
         raise InterfaceError(f"{design.name}.{mapping} has no executable virtual tile")
     identity = _pins(design, mapping)
     del identity["unit"]
-    return {"schema": "merlin.oot.tile_recipe.v1", **identity, "precision_authorization": "raw_virtual_tile"}
+    return {"schema": "merlin.oot.tile_recipe.v1", **identity,
+            "precision_authorization": "bound_reduction" if row else "raw_virtual_tile"}
 
 
 def reduction_op(design, mapping, operand, *, source=True):
