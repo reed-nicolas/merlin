@@ -15,14 +15,14 @@ One file per fidelity level. Each file lists every simulator for that level in p
 
 The RTL comes from two repositories. [atlas-npu](https://github.com/ucb-bar/atlas-npu) holds the Atlas tile, and its README says it is used only as a generator inside Chipyard. [bringup-chipyard](https://github.com/ucb-ee194-tapeout/bringup-chipyard) (`main`, `245f2a9`) holds the SoC configurations in `generators/chipyard/src/main/scala/config/AtlasConfigs.scala`. `EE290SimConfig` is the one atlas-npu's baremetal tests run on (`baremetal/Makefile`, `CONFIG ?= EE290SimConfig`). bringup-chipyard pins atlas-npu `0079c054`; the build checks out atlas-npu `main` (`eee27e2`) instead. `src/` and `chipyard/` are identical between the two, and the only commits in between change the baremetal assembler and bump npu-model.
 
-Build it in a separate bringup-chipyard checkout with the chipyard-1.14.0 conda environment (Verilator 5.022, firtool 1.75.0). The Verilator build uses the Atlas generator and its hardware dependencies.
+Building it once, with the chipyard-1.14.0 conda environment (Verilator 5.022, firtool 1.75.0) and no change to that shared checkout:
 
 ```sh
 git clone https://github.com/ucb-ee194-tapeout/bringup-chipyard.git atlas-chipyard && cd atlas-chipyard
 git submodule update --init generators/{testchipip,rocket-chip,boom,rocket-chip-blocks,rocket-chip-inclusive-cache,icenet,constellation,bar-fetchers,shuttle,rerocc,hardfloat,diplomacy,tacit,atlas-npu} \
     tools/{cde,firrtl2,dsptools,rocket-dsp-utils,fixedpoint,DRAMSim2} sims/firesim
 git submodule update --init --recursive generators/saturn
-git -C generators/atlas-npu checkout main && git -C generators/atlas-npu submodule update --init dependencies/fpex dependencies/sp26-fp-units
+git -C generators/atlas-npu checkout main && git -C generators/atlas-npu submodule update --init dependencies/fpex dependencies/sp26-fp-units npu-model
 PATH=$CHIPYARD/.conda-env/bin:$CHIPYARD/.conda-env/riscv-tools/bin:$PATH RISCV=$CHIPYARD/.conda-env/riscv-tools \
     make -C sims/verilator CONFIG=EE290SimConfig -j12
 ```
