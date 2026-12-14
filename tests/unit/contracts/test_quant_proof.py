@@ -44,7 +44,7 @@ def test_domain_changes_disable_floating_profile():
     design = load_design(ROOT / "examples/designs/atlas/spec")
     mapping = next(iter(design.software["mappings"]))
     result = quantization_evidence(design)["mappings"][mapping]
-    assert not result["grids"] and result["floating_recipe"]["max_magnitude"] == 240
+    assert not result["grids"] and result["floating_recipe"]["max_magnitude"] == 448
     assert result["floating_recipe"]["flush_below"] == 15/1024
     design.numerics["policy"]["reduction_cadence"] = "end"
     assert quantization_evidence(design)["mappings"][mapping]["floating_recipe"] is None
