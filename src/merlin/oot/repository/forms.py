@@ -72,6 +72,7 @@ def supports_region(manifest, region):
     params = region["parameters"]
     if "chain" in params:
         return ("chain" in manifest.dispatch_schedules and "dispatch_tile" in manifest.accepts
+                and (manifest.chain_scope == "region" or region.get("whole_program", False))
                 and set(params["chain"]).issubset(manifest.chain_mappings))
     return region_form(region) in manifest.accepts and (
         "direct_convolution" not in params or "direct_convolution" in manifest.dispatch_schedules
@@ -110,7 +111,8 @@ def forms_of(text: str, *, dialects=()) -> list[dict[str, Any]]:
     from merlin.compiler.frontend import ir
 
     rows = []
-    for op in ir.entry_function(ir.parse(text, dialects=dialects)).body.block.ops:
+    ops = list(ir.entry_function(ir.parse(text, dialects=dialects)).body.block.ops)
+    for op in ops:
         if _name(op) == f"{DIALECT}.tile":
             rows.append({"form": "dispatch_tile", "sites": [], "unit": op.attributes["unit"].data,
                          "mapping": op.attributes["mapping"].data})
@@ -118,6 +120,7 @@ def forms_of(text: str, *, dialects=()) -> list[dict[str, Any]]:
             rows.append({"form": form_of(op), "sites": [s.data for s in op.attributes["sites"].data],
                          "unit": op.attributes["unit"].data,
                          **({"mapping": op.attributes["mapping"].data,
+                             "whole_program": len(ops) == 2 and ops[-1].name == "func.return",
                              "mappings": [tile.attributes["mapping"].data
                                           for tile in op.regions[0].block.ops if _name(tile) == f"{DIALECT}.tile"]}
                             if form_of(op) == "dispatch_tile" else {}),

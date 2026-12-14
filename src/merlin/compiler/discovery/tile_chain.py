@@ -22,5 +22,6 @@ def tile_chains(design, ops, bound):
             if mapping in rules["exits"] and len(ops[end].results) == 1:
                 indices = list(range(start, end + 1))
                 yield {"ops": indices, "mapping": first, "exit": None,
+                       "whole_program": start == 0 and end == len(ops) - 2 and ops[-1].name == "func.return",
                        "parameters": {"chain": list(mappings)},
                        "derivation": {"constituent_roots": indices}}
