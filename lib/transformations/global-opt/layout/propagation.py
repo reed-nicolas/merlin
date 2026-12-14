@@ -28,7 +28,8 @@ from xdsl.dialects.builtin import (
     i64,
 )
 from xdsl.dialects.linalg.attrs import IteratorTypeAttr
-from xdsl.dialects.linalg.ops import GenericOp, TransposeOp, YieldOp
+from xdsl.dialects.linalg.ops import GenericOp, IndexOp, MatmulOp, ReduceOp, TransposeOp, YieldOp
+from xdsl.traits import is_side_effect_free
 from xdsl.ir import Operation
 from xdsl.ir.affine import AffineConstantExpr, AffineDimExpr, AffineExpr, AffineMap
 
@@ -180,11 +181,12 @@ def rewrite_module(
     if type(pointwise_only) is not bool or type(maximum_added_operations) is not int or maximum_added_operations <= 0:
         raise ValueError("layout checking requires an explicit family and positive code budget")
     report = LayoutReport()
-    if selected_transposes is not None and (
-        type(selected_transposes) is not tuple
-        or any(type(op) is not TransposeOp or op not in set(module.walk()) for op in selected_transposes)
-    ):
-        raise ValueError("selected layouts require current typed transpose requests")
+    if selected_transposes is not None:
+        current = set(module.walk())
+        if type(selected_transposes) is not tuple or any(
+            type(op) is not TransposeOp or op not in current for op in selected_transposes
+        ):
+            raise ValueError("selected layouts require current typed transpose requests")
     cache = {}
     segments = {}
     added = 0
@@ -518,6 +520,78 @@ def rewrite_module(
         report.ordered_reductions += 1
     module.verify()
     return report
+
+
+def _tensor_computation(op):
+    if op.successors or not op.results:
+        return False
+    if type(op) in (GenericOp, ReduceOp, MatmulOp, TransposeOp):
+        return (
+            all(isinstance(v.type, TensorType) for v in (*op.operands, *op.results))
+            and getattr(op, "library_call", None) is None
+            and all(not inner.successors
+                    and (type(inner) in (YieldOp, IndexOp) or is_side_effect_free(inner))
+                    for region in op.regions for inner in region.walk())
+        )
+    return not op.regions and is_side_effect_free(op)
+
+
+def cancel_inverse_transposes(function, *, declared, dense):
+    """Cancel complete inverse groups on dense values in a pure tensor block.
+
+    The caller authenticates each copy and supplies the physical layout premise.
+    Return the removed producers and their inverse readers for source rebinding.
+    """
+    block = function.body.block
+    if type(block.last_op) is not func.ReturnOp or any(
+        not _tensor_computation(op) for op in block.ops if op is not block.last_op
+    ):
+        return {}
+
+    def copy(op):
+        if type(op) is not TransposeOp or ANCHOR in op.attributes or pointwise_kind(op) != "transpose":
+            return False
+        source, init = op.operands
+        axes = _permutation(op)
+        return (
+            type(init.owner) is tensor.EmptyOp and init.has_one_use() and init.type == op.results[0].type
+            and ANCHOR not in init.owner.attributes and pointwise_kind(init.owner) == "empty"
+            and source.type.element_type == init.type.element_type
+            and tuple(_shape(source)[i] for i in axes) == _shape(init)
+            and declared(op)
+        )
+
+    groups = {}
+    selected = {}
+    for first in block.ops:
+        if first in selected or type(first) is not TransposeOp:
+            continue
+        readers = tuple(use.operation for use in first.results[0].uses)
+        if not readers or any(type(op) is not TransposeOp for op in readers) or not copy(first):
+            continue
+        source = first.operands[0]
+        axes = _permutation(first)
+        if source.owner in selected or not dense(source) or axes == tuple(range(len(axes))):
+            continue
+        if all(op.parent is block and op.operands[0] is first.results[0] and copy(op)
+               and op.results[0].uses and op.results[0].type == source.type
+               and tuple(axes[i] for i in _permutation(op)) == tuple(range(len(axes))) for op in readers):
+            groups[first] = readers
+            selected.update((op, op.operands[1].owner) for op in readers)
+    if groups:
+        edges = [(use.operation, use.index, first.operands[0]) for first, readers in groups.items()
+                 for op in readers for use in op.results[0].uses]
+        report = rewrite_module(function, selected_transposes=tuple(selected))
+        if report.added_operations or any(op.operands[i] is not value for op, i, value in edges):
+            raise ValueError("inverse transpose did not restore its original source")
+        for first in groups:
+            init = first.operands[1].owner
+            block.erase_op(first)
+            block.erase_op(init)
+        for init in selected.values():
+            block.erase_op(init)
+        function.verify()
+    return groups
 
 
 def realize_input_layout(module, value, permutation, anchor):

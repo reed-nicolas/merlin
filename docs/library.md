@@ -66,4 +66,9 @@ The scheduling dialect records the operations, resource constraints and lifetime
 
 Mandatory normalization removes equivalent work and binds stored weights to their expected layout. Optional global passes run in the order selected in the shared plan. Target passes run after conversion to their declared dialect level. Pass records name the scheduled transformations and their options. Keep checks for semantic equivalence separate from profitability measurements.
 
+A backend can call `merlin.compiler.global_opt.layout.propagation.cancel_inverse_transposes` before catalog binding.
+It supplies a declaration for each eligible copy and a density check for its source.
+The helper checks the whole tensor block for effects and requires all readers of the first copy to restore its input layout.
+It returns the removed groups so the caller can rebind source identities before rebuilding placement and liveness.
+
 [Scheduling notebook](../examples/tutorials/05-scheduling-dialect.ipynb) · [Transformation notebook](../examples/tutorials/06-transformations-lib.ipynb) · [Source provenance](library-sources.json)
