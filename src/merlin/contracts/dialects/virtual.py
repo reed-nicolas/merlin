@@ -25,8 +25,8 @@ def integer_tile_product(activation, weight, m, n, k, transposed):
 def _fp8_units(bits):
     """Decode E4M3 into integer multiples of 2^-9 on the finite-normal-or-zero domain."""
     exponent = (bits >> 3) & 15
-    if exponent == 15:
-        raise ValueError("FP8 exponent 15 is outside the selected operand domain")
+    if exponent == 15 and bits & 7 == 7:
+        raise ValueError("FP8 NaN is outside the selected operand domain")
     if exponent == 0:
         return 0
     magnitude = (8 + (bits & 7)) << (exponent - 1)
@@ -249,7 +249,7 @@ def _dense_tile_signature(design, name, mapping):
     integer = policy.get("model") == {"engine": "integer_reference"}
     if not integer and (policy.get("model") != {"engine": "finite_binary_reference"}
             or policy.get("internal_arithmetic") != {
-                "operand_domain": {"exponent_range": [1, 14], "signed_zero": True},
+                "operand_domain": {"exponent_range": [1, 15], "signed_zero": True},
                 "addend_domain": "finite_normal_or_zero", "output_overflow": "finite_bf16_clamp"}
             or policy.get("subnormal_operand_flush") is not True
             or [policy.get(key) for key in ("operand_dtype", "accumulator_dtype", "readout_dtype", "product_rounding",

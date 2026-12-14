@@ -26,7 +26,7 @@
       "path": "spec/public/nums.py",
       "source_path": "examples/designs/atlas/spec/nums.py",
       "source_sha256": "e687e230e79ab65e8bf19708d3db84fb0423bb98af0db627693bc832f1ce53ad",
-      "sha256": "5db707a3308697c0ae990b70166dc630b7c775cc9d511518fe149da116e151dd"
+      "sha256": "a293ef3e77c9db47a5d6ea1e1db7981c9f2344f48378bdcdb85bbe4752324e2b"
     },
     {
       "path": "spec/public/sw.py",

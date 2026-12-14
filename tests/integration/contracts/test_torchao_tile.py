@@ -28,7 +28,7 @@ def test_atlas_torchao_rule_checks_hardware_domain():
     boundary = adapter.profile["flush_below"]
     lhs[0, :4] = torch.tensor([boundary / 2, -boundary / 2, boundary, 448.0])
     packed, _ = adapter.encode(lhs, lhs)
-    assert packed[0, :4].view(torch.uint8).tolist() == [0, 128, 8, 119]
+    assert packed[0, :4].view(torch.uint8).tolist() == [0, 128, 8, 126]
     lhs[0, 0] = float("inf")
     with pytest.raises(RuntimeError, match="requires finite inputs"):
         adapter.encode(lhs, lhs)
