@@ -1,4 +1,4 @@
-"""Common subexpressions that differ only in ``prov.*`` provenance.
+"""Common subexpressions that differ only in source provenance.
 
 Every captured operation carries its own provenance (source op, region, original
 sites), so two identical computations never compare equal and ordinary CSE keeps
@@ -10,10 +10,13 @@ mark in the comparison, so no verifier anchor is merged away.
 from __future__ import annotations
 
 from collections import defaultdict
+from collections.abc import Callable
 from typing import Any
 
-from xdsl.dialects.builtin import ArrayAttr
+from xdsl.dialects.builtin import ArrayAttr, TensorType
+from xdsl.ir import Operation
 from xdsl.rewriter import Rewriter
+from xdsl.traits import Pure, is_side_effect_free
 
 from merlin.compiler.normalize.canonical import pure
 
@@ -31,18 +34,33 @@ def _same_regions(a, b) -> bool:
     return all(x.is_structurally_equivalent(y) for x, y in zip(a.regions, b.regions, strict=True))
 
 
-def eliminate_common(function: Any, *, trace_origins=False) -> int:
+def _declared_key(op: Operation) -> tuple | None:
+    if (not op.has_trait(Pure, value_if_unregistered=False) or not is_side_effect_free(op)
+            or op.regions or op.successors
+            or ANCHOR in op.attributes or not all(isinstance(v.type, TensorType) for v in (*op.operands, *op.results))):
+        return None
+    locations = {"prov.original_sites", "prov.fqn", "prov.module", "m2m.fx_node"}
+    attributes = frozenset((k, v) for k, v in op.attributes.items() if k not in locations)
+    return type(op), op.name, tuple(op.operands), op.result_types, attributes, frozenset(op.properties.items())
+
+
+def eliminate_common(function: Any, *, trace_origins=False,
+                     declared: Callable[[Operation], bool] | None = None) -> int:
+    """With a declaration, consider only selected Pure tensor ops and always trace their sites."""
     seen: dict[tuple, list] = defaultdict(list)
     count = 0
     for op in list(function.body.block.ops):
-        if not pure(op) or not op.results:
+        if not op.results or not (pure(op) if declared is None else declared(op)):
             continue
-        candidates = seen[_key(op)]
+        key = _key(op) if declared is None else _declared_key(op)
+        if key is None:
+            continue
+        candidates = seen[key]
         kept = next((c for c in candidates if _same_regions(c, op)), None)
         if kept is None:
             candidates.append(op)
             continue
-        if trace_origins:
+        if trace_origins or declared is not None:
             sites = dict.fromkeys(site for part in (kept, op) for site in part.attributes.get("prov.original_sites", ()))
             if sites:
                 kept.attributes["prov.original_sites"] = ArrayAttr(sites)
