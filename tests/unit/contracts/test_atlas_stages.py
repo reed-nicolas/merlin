@@ -98,9 +98,34 @@ def test_seeded_mxu0_tile_rounds_each_step_from_the_seed():
     assert mxu0 == bytes([0x80, 0x43]) + bytes(2046)  # 257 and 257 each round to 256
     assert mxu1 == bytes([0x81, 0x43]) + bytes(2046)  # 258, rounded once
     assert evaluate_virtual_tile(design, "mxu0_matmul", bytes(a), bytes(w)) == bytes([0x00, 0x40]) + bytes(2046)
-    seed[:2] = (0x8000).to_bytes(2, "little")
-    with pytest.raises(ValueError, match="positive zero"):
-        evaluate_virtual_tile(design, "mxu0_matmul", bytes(a), bytes(w), bytes(seed))
+
+
+def test_typed_seed_preserves_signed_zero_until_a_nonzero_product(generated):
+    from merlin.contracts.dialects.tile_runner import run_program
+
+    path = generated / "tests/tile/mxu0_matmul.mlir"
+    fp8, bf16 = "tensor<32x32xf8E4M3FN>", "tensor<32x32xbf16>"
+    path.write_text(f"""module {{
+      func.func @mxu0_matmul(%a: {fp8}, %w: {fp8}, %seed: {bf16}) -> {bf16} {{
+        %v = "atlas_tile.mxu0_matmul"(%a, %w, %seed) : ({fp8}, {fp8}, {bf16}) -> {bf16}
+        func.return %v : {bf16}
+      }}
+    }}""")
+
+    def evaluate(word):
+        a, w = bytearray(1024), bytearray(1024)
+        a[:2] = w[:2] = bytes([0x38, 0x38])
+        w[32:34] = bytes([0x38, 0xb8])
+        seed = word.to_bytes(2, "little") * 1024
+        output, = run_program(generated, path, "mxu0_matmul", (bytes(a), bytes(w), seed))
+        return output
+
+    assert evaluate(0x8000) == bytes.fromhex("0040 0000") + bytes.fromhex("0080") * 1022
+    for word in (0, 0x0080, 0x8080, 0x7f7f, 0xff7f):
+        assert evaluate(word)[4:] == word.to_bytes(2, "little") * 1022
+    for word in (1, 0x8001, 0x7f80, 0xff80, 0x7fc0, 0xffc0):
+        with pytest.raises(ValueError, match="BF16 seed"):
+            evaluate(word)
 
 
 def test_legacy_operand_domain_keeps_its_unseeded_limit(tmp_path):
