@@ -53,7 +53,7 @@ def evaluate_dispatch(op: Any, env: dict[int, Any], observe=None, evaluate_bound
         args = [local[id(v)] for v in inner.operands]
         if name == PREFIX + "yield":
             return args
-        if name == PREFIX + "tile" and evaluate_bound is not None:
+        if name in (PREFIX + "tile", PREFIX + "reduction") and evaluate_bound is not None:
             values = evaluate_bound(inner, local)
             local.update((id(r), v) for r, v in zip(inner.results, values, strict=True))
             continue

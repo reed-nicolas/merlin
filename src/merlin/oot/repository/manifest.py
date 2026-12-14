@@ -62,7 +62,8 @@ FLAVORS = ("cpp", "xdsl")
 PREPARED, IFACE = "merlin.prepared", "merlin_iface"
 INPUTS = (PREPARED, IFACE)
 KEYS = {"schema", "target", "kind", "flavor", "input", "dialects", "conversions", "global_opt", "compiler", "accepts",
-        "families", "tile_mappings", "chain_mappings", "dispatch_schedules", "extends", "units", "operations", "kernels", "summary",
+        "families", "tile_mappings", "chain_mappings", "chain_scope", "dispatch_schedules",
+        "extends", "units", "operations", "kernels", "summary",
         "target_pipeline"}
 TARGET_PIPELINE = "dialect/transforms/pipeline.json"
 PLACEHOLDERS = {"python", "repo", "input", "out", "context"}
@@ -137,6 +138,7 @@ class Manifest:
     kernels: tuple[Kernel, ...] = ()
     tile_mappings: tuple[str, ...] = ()
     chain_mappings: tuple[str, ...] = ()
+    chain_scope: str = "region"
     dispatch_schedules: tuple[str, ...] = ()
     raw: dict[str, Any] = field(default_factory=dict, compare=False)
 
@@ -253,12 +255,15 @@ def parse(raw: dict[str, Any]) -> Manifest:
         families=_families(raw.get("families", ())),
         tile_mappings=mappings("tile_mappings"),
         chain_mappings=mappings("chain_mappings"),
+        chain_scope=raw.get("chain_scope", "region"),
         dispatch_schedules=tuple(schedules),
         extends=_extends(raw.get("extends"), need),
         units=tuple(str(u["name"]) for u in raw.get("units", ())),
         operations=_operations(raw.get("operations", ()), need),
         raw=raw,
     )
+    if "chain_scope" in raw and ("chain" not in schedules or manifest.chain_scope not in ("region", "program")):
+        raise ManifestError("chain_scope requires a chain schedule and must be region or program")
     if (bool(manifest.chain_mappings) != ("chain" in schedules)
             or manifest.chain_mappings and "dispatch_tile" not in manifest.accepts):
         raise ManifestError("the chain schedule requires dispatch_tile and chain_mappings")

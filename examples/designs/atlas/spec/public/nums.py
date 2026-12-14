@@ -111,6 +111,7 @@ NUMERICS = {
     },
     "policy": POLICY,
     "tile_functions": {
+        "feature_mul": "bf16_last_axis_mul_rne",
         "static_pack": "bf16_to_e4m3_rne_flush_saturate_i32_exponent",
         "scaled_bias": "bf16_scale_pow2_add_bias_truncate",
         "rectify": "bf16_clamp_sign_bit",

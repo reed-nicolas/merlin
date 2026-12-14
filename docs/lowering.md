@@ -96,7 +96,7 @@ A placed region is replaced at the position of its last operation by one dispatc
 - **Results:** the values the rest of the program reads.
 - **Body:** built from the matched parameters, not copied from the captured operations.
 
-Outlining is refused, before anything changes, if an intermediate value of the region is read outside it, or if a result is read before the region's last operation. Operations that become unread afterwards (scale splats, empty initializers) are removed.
+A bound chain preserves its member operations and can expose intermediate results declared in [the chain schedule](dispatch-selection.md#connected-bound-tiles). Outlining refuses any other intermediate read outside the region or any result read before the region's last operation. Operations that become unread afterwards (scale splats, empty initializers) are removed.
 
 ## Artifacts
 

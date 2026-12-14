@@ -167,7 +167,7 @@ def _run(
 
     def substitute(op, _index, results, env):
         if op.name == "builtin.unregistered" and op.op_name.data == "merlin_iface.dispatch":
-            evaluate_dispatch(op, env, observe=record)
+            evaluate_dispatch(op, env, observe=record, evaluate_bound=evaluate_bound)
         elif results:
             record(op, results[0])
 
@@ -227,7 +227,7 @@ def _dispatch_benchmark(runner, bundle, prepared, normalized, text, kinds, refer
             materialize_tiles(trial, designs, tile_recipe)
         stamp(trial, prepared.name, candidate.units)
         trial.verify()
-        verify(trial)
+        verify(trial, designs)
         trial_text = ir.print_generic(trial)
         pin = hashlib.sha256(trial_text.encode()).hexdigest()
         if pin not in verified:

@@ -3,16 +3,31 @@
 PACK = "bf16_to_e4m3_rne_flush_saturate_i32_exponent"
 PRODUCT = "bf16_scale_pow2_add_bias_truncate"
 CLAMP = "bf16_clamp_sign_bit"
+FEATURE_MUL = "bf16_last_axis_mul_rne"
 
 
-def signature(design, mapping):
+def signature(design, mapping, operands=None):
     row = design.software["tile_operations"][mapping]
-    if not isinstance(row, dict) or not isinstance(row.get("tile"), list) or len(row["tile"]) != 2:
+    if not isinstance(row, dict):
+        raise ValueError("invalid tile operation")
+    engine = design.numerics["tile_functions"].get(row.get("function"))
+    if engine == FEATURE_MUL and set(row) == {"function", "instructions"}:
+        if operands is None:
+            return
+        if len(operands) != 2 or not all(hasattr(v.type, "get_shape") for v in operands):
+            raise ValueError("feature product requires two tensors")
+        first = len(operands[0].type.get_shape()) == 1
+        shape = operands[1 if first else 0].type.get_shape()
+        if len(shape) < 2 or min(shape) <= 0:
+            raise ValueError("feature product requires static rows")
+        bf = f"tensor<{'x'.join(map(str, shape))}xbf16>"
+        inputs = [bf, f"tensor<{shape[-1]}xbf16>"]
+        return inputs[::-1] if first else inputs, [bf], False
+    if not isinstance(row.get("tile"), list) or len(row["tile"]) != 2:
         raise ValueError("a tile operation requires two extents")
     m, n = row["tile"]
     if any(type(d) is not int or d <= 0 for d in (m, n)):
         raise ValueError("tile extents must be positive integers")
-    engine = design.numerics["tile_functions"].get(row.get("function"))
     bf = f"tensor<{m}x{n}xbf16>"
     codes = f"tensor<{m}x{n}xi8>"
     fields = {"function", "tile", "instructions"}
@@ -34,6 +49,8 @@ def evaluate(design, mapping, arrays, exponent):
     row = design.software["tile_operations"][mapping]
     engine = design.numerics["tile_functions"][row["function"]]
     x = arrays[0]
+    if engine == FEATURE_MUL:
+        return [(x.astype(np.float32) * arrays[1].astype(np.float32)).astype(x.dtype)]
     if engine == CLAMP:
         return [(x.view(np.uint16) * ((x.view(np.uint16) >> 15) == 0)).view(x.dtype)]
     if engine == PACK:

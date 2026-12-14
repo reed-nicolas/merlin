@@ -150,7 +150,7 @@ def verify_tile(op, design):
         refuse(forbidden(design), row["instructions"], what=f"tile {mapping}")
         if "product" in row:
             refuse(forbidden(design), instruction_uses(design, row["product"]), what=f"tile {mapping}")
-        inputs, results, fixed = signature(design, mapping)
+        inputs, results, fixed = signature(design, mapping, op.operands)
         exponent = op.attributes.get("exponent")
         if ((fixed and (not isinstance(exponent, builtin.IntegerAttr) or exponent.type != builtin.i32
                         or not -127 <= exponent.value.data <= 127)) or (not fixed and exponent is not None)):
@@ -172,7 +172,7 @@ def tile_op(design, mapping, operands, *, exponent=None, source=False):
         from merlin.contracts.numerics.tile_functions import signature
         from xdsl.parser import Parser
 
-        outputs = [Parser(ir.context(), t).parse_type() for t in signature(design, mapping)[1]]
+        outputs = [Parser(ir.context(), t).parse_type() for t in signature(design, mapping, operands)[1]]
     else:
         outputs = [_types(design, mapping, len(operands) == 3)[1]]
     if exponent is not None:
@@ -335,7 +335,8 @@ def materialize_tiles(module, designs, recipe):
     for op, design, attrs in list(source_tiles(module, designs, recipe)):
         replacement = ir.context().get_op(ROW if ir.op_name(op) == ROW_SOURCE else TILE).create(
             operands=op.operands, result_types=[r.type for r in op.results],
-            attributes={k: v for k, v in op.attributes.items() if k in PINS or k in ("axis", "exponent") or k.startswith("prov.")},
+            attributes={k: v for k, v in op.attributes.items() if k in PINS
+                        or k in ("axis", "exponent") or k.startswith("prov.")},
         )
         Rewriter.replace_op(op, replacement)
         bound.append(attrs)
@@ -369,15 +370,18 @@ def verify_chain(dispatch, inner, digest, designs):
     design = next((d for d in designs or () if d.name == unit), None)
     *tiles, terminator = inner
     sites = dispatch.attributes["sites"]
+    yielded = tuple(terminator.operands)
+    selected = set(yielded)
+    ordered = tuple(v for tile in tiles for v in tile.results if v in selected)
     if (len(tiles) < 2 or len(sites) != len(tiles) or len(set(sites)) != len(tiles)
             or terminator.regions or terminator.successors or terminator.results
-            or tuple(terminator.operands) != tuple(tiles[-1].results)
-            or len(dispatch.results) != 1 or "retain" in dispatch.attributes):
-        raise InterfaceError("a tile chain must yield the final tile's single result")
+            or not yielded or yielded != ordered or yielded[-1:] != tuple(tiles[-1].results)
+            or "retain" in dispatch.attributes):
+        raise InterfaceError("a tile chain must yield its live results in definition order")
     available = set(dispatch.regions[0].block.args)
     bound = {}
     for i, tile in enumerate(tiles):
-        if (ir.op_name(tile) != TILE or tile.regions or tile.successors or not tile.results
+        if (ir.op_name(tile) not in (TILE, ROW) or tile.regions or tile.successors or not tile.results
                 or not available.issuperset(tile.operands)
                 or tile.attributes.get("unit") != dispatch.attributes["unit"]
                 or not all(isinstance(tile.attributes.get(k), builtin.StringAttr) for k in PINS)):
@@ -385,8 +389,10 @@ def verify_chain(dispatch, inner, digest, designs):
         if (tile.attributes["design_sha256"].data != digest or not is_sha256(digest)
                 or not is_sha256(tile.attributes["contract_sha256"].data)):
             raise InterfaceError("invalid tile digest in chain")
-        if i and not all(v.has_one_use() and next(iter(v.uses)).operation is tile for v in tiles[i - 1].results):
+        if i and not all(v in tile.operands for v in tiles[i - 1].results):
             raise InterfaceError("disconnected tile chain")
+        if ir.op_name(tile) == ROW and design is None:
+            raise InterfaceError("bound reduction requires its selected design")
         if design is not None:
             verify_tile(tile, design)
         bound[i] = {k: tile.attributes[k].data for k in PINS}
@@ -397,5 +403,7 @@ def verify_chain(dispatch, inner, digest, designs):
             r["ops"] == list(range(len(tiles))) for r in tile_chains(design, tiles, bound))):
         raise InterfaceError("undeclared or disconnected tile chain")
     operations = design.software.get("tile_operations", {}) if design else {}
-    count = sum(row["mapping"] not in operations or "product" in operations[row["mapping"]] for row in bound.values())
+    count = sum(ir.op_name(tile) == TILE and
+                (row["mapping"] not in operations or "product" in operations[row["mapping"]])
+                for tile, row in zip(tiles, bound.values(), strict=True))
     return {"unit": unit, "matmuls": count}

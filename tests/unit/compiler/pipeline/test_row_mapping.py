@@ -109,3 +109,56 @@ def test_row_requires_ordered_reduction_and_implemented_stages():
     design.software["mappings"]["rms_norm"]["stages"][0]["instruction"] = "missing"
     with pytest.raises(ValueError):
         design.validate()
+
+
+@pytest.mark.parametrize("mapping", ["rms_norm", "softmax", "softmax_rne"])
+@pytest.mark.parametrize("keep", [False, True])
+def test_chained_row_and_feature_product(mapping, keep):
+    from merlin.compiler.interface.tiles import tile_op
+
+    design, _, _ = example()
+    shape = (1, 5, 64)
+    x = builtin.TensorType(builtin.f32 if mapping == "softmax_rne" else builtin.bf16, shape)
+    w = builtin.TensorType(builtin.bf16, shape[-1:])
+    block = Block(arg_types=[x, w])
+    row = reduction_op(design, mapping, block.args[0])
+    args = [row.results[0], block.args[1]]
+    product = tile_op(design, "feature_mul", args[::-1] if keep else args, source=True)
+    outputs = [row.results[0], product.results[0]] if keep else [product.results[0]]
+    block.add_ops([row, product, func.ReturnOp(*outputs)])
+    module = builtin.ModuleOp([func.FuncOp("forward", ([x, w], [v.type for v in outputs]), Region(block))])
+    prepared = FrontendProgram.from_prepared_ir("forward", ir.print_generic(module))
+    recipes = [reference_recipe(design, name) for name in (mapping, "feature_mul")]
+
+    def lower(**options):
+        plan = {"schema": "merlin.plan", "placement": {"automatic": options}}
+        return lower_prepared(prepared, [design], plan, tile_recipe=recipes)
+
+    before = lower()
+    assert before.placement["dispatches"] == 2
+    result = lower(fusion={"prefer": ["chain"]})
+    assert result.placement["dispatches"] == 1
+    search = result.dispatch_search
+    assert search["selected_edges"] == before.dispatch_search["selected_edges"]
+    assert lower(selections={search["program_key"]: search["selected"]}).text == result.text
+    form, = forms_of(result.text)
+    assert form["mappings"] == [mapping, "feature_mul"]
+    placed = ir.parse(result.text)
+    with pytest.raises(InterfaceError):
+        verify(placed)
+    assert not any(verify(placed, [design])["contractions"].values())
+    dispatch, ret = ir.entry_function(placed).body.block.ops
+    assert tuple(ret.operands) == tuple(dispatch.results) and len(dispatch.results) == len(outputs)
+    row, product, end = dispatch.regions[0].block.ops
+    assert product.operands[int(keep)] is row.results[0]
+    if keep:
+        end.operands = tuple(reversed(end.operands))
+        with pytest.raises(InterfaceError):
+            verify(placed, [design])
+    else:
+        row.attributes["axis"] = builtin.StringAttr("0")
+        with pytest.raises(InterfaceError):
+            verify(placed, [design])
+    recipes[0] = dict(recipes[0], precision_authorization="raw_virtual_tile")
+    with pytest.raises(InterfaceError):
+        lower()

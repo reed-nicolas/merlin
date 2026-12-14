@@ -54,7 +54,7 @@ def _evaluate(designs, signatures, tables, op, env):
     if mapping in design.software.get("tile_operations", {}):
         from merlin.contracts.numerics.tile_functions import evaluate, signature
 
-        inputs, results, fixed = signature(design, mapping)
+        inputs, results, fixed = signature(design, mapping, op.operands)
         if [str(v.type) for v in op.operands] != inputs or [str(v.type) for v in op.results] != results:
             raise ReferenceError("bound operation does not match its declared signature")
         arrays = [np.asarray(env[id(v)]) for v in op.operands]

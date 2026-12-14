@@ -1,4 +1,4 @@
-"""Single-exit schedules over verified bound tile sites."""
+"""Schedules over verified bound tile sites with declared observable results."""
 
 
 def tile_chains(design, ops, bound):
@@ -15,12 +15,14 @@ def tile_chains(design, ops, bound):
             mapping = current["mapping"]
             if mapping not in rules["next"].get(mappings[-1], ()):
                 break
-            if not all(value.has_one_use() and next(iter(value.uses)).operation is ops[end]
+            observable = mappings[-1] in rules.get("side_results", ())
+            if not all(value in ops[end].operands and (observable or value.has_one_use())
                        for value in ops[end - 1].results):
                 break
             mappings.append(mapping)
             if mapping in rules["exits"] and len(ops[end].results) == 1:
                 indices = list(range(start, end + 1))
                 yield {"ops": indices, "mapping": first, "exit": None,
+                       "whole_program": start == 0 and end == len(ops) - 2 and ops[-1].name == "func.return",
                        "parameters": {"chain": list(mappings)},
                        "derivation": {"constituent_roots": indices}}

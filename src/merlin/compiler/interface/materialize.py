@@ -63,7 +63,10 @@ def _computation(ops: list[Any], region: dict[str, Any]) -> tuple[list[list[Any]
     members = [ops[i] for i in region["ops"]]
     parameters = region["parameters"]
     if "chain" in parameters:
-        return [], list(members[-1].results), members
+        inside = set(members)
+        outputs = [v for member in members for v in member.results
+                   if any(use.operation not in inside for use in v.uses)]
+        return [], outputs, members
     if "products" in region:
         entries = [_computation(ops, product) for product in region["products"]]
         return [entry[0][0] for entry in entries], [entry[1][0] for entry in entries], members
@@ -197,7 +200,7 @@ def outline(function: Any, placed: list[tuple[str, dict[str, Any], list[str]]], 
         products, outputs, members = _computation(ops, region)
         point = InsertPoint.before(max(members, key=lambda m: position[id(m)]))
         if "chain" in region["parameters"]:
-            dispatch = _chain(unit, sites, members, kinds)
+            dispatch = _chain(unit, sites, members, outputs, kinds)
             Rewriter.insert_op(dispatch, point)
             results = dispatch.results
         elif region["parameters"].keys() & PACKING:
@@ -237,13 +240,13 @@ def stamp(module: Any, program: str, units: dict[str, str]) -> None:
 __all__ = ["OutlineError", "outline", "stamp"]
 
 
-def _chain(unit, sites, members, kinds):
+def _chain(unit, sites, members, outputs, kinds):
     operands = list(dict.fromkeys(v for op in members for v in op.operands if v.owner not in members))
     block = Block(arg_types=[v.type for v in operands])
     values = dict(zip(operands, block.args, strict=True))
     for op in members:
         block.add_op(op.clone(values))
-    outputs = [values[v] for v in members[-1].results]
+    outputs = [values[v] for v in outputs]
     block.add_op(_op(YIELD, operands=outputs))
     stored = [i for i, v in enumerate(operands) if kinds.get(_argument_index(v)) in STORED]
     return _op(DISPATCH, operands=operands, result_types=[v.type for v in outputs], regions=[Region(block)],

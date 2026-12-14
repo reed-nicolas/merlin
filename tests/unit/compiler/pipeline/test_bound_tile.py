@@ -252,13 +252,11 @@ def test_chain_preserves_reuse_and_pinned_edges(mapping):
     assert exact_words(run(after.text), run(lower().text))
 
 
-def test_two_result_quantizer_in_a_bound_chain():
-    import numpy as np
+@pytest.fixture
+def packed_product():
     from xdsl.dialects import builtin, func
     from xdsl.ir import Block, Region
     from merlin.compiler.interface.tiles import tile_op
-    from merlin.verification import reference
-    from merlin.verification.tile import evaluator, exact_words
 
     design = load_design(Path(__file__).resolve().parents[4] / "examples/designs/atlas/spec")
     bf = builtin.TensorType(builtin.bf16, (32, 32))
@@ -272,13 +270,22 @@ def test_two_result_quantizer_in_a_bound_chain():
     module = builtin.ModuleOp([func.FuncOp("forward", (types, [bf]), Region(block))])
     recipes = [reference_recipe(design, op.attributes["mapping"].data) for op in (q, linear, relu)]
     text = ir.print_generic(module).replace(TILE, SOURCE)
+    return design, text, recipes
+
+
+def test_two_result_quantizer_in_a_bound_chain(packed_product):
+    import numpy as np
+    from merlin.verification import reference
+    from merlin.verification.tile import evaluator, exact_words
+
+    design, text, recipes = packed_product
     plan = {"schema": "merlin.plan", "placement": {"automatic": {"fusion": {"prefer": ["chain"]}}}}
     prepared = FrontendProgram.from_prepared_ir("forward", text)
     with pytest.raises(InterfaceError, match="recipe"):
         lower_prepared(prepared, [design], plan, tile_recipe=recipes[1:])
     from types import SimpleNamespace
     from merlin.oot.repository.forms import supports_region
-    manifest = SimpleNamespace(accepts=("dispatch_tile",), dispatch_schedules=("chain",),
+    manifest = SimpleNamespace(accepts=("dispatch_tile",), dispatch_schedules=("chain",), chain_scope="region",
                                chain_mappings=("mxu1_scaled_bias", "vpu_relu"))
 
     def compile():
@@ -314,3 +321,49 @@ def test_bound_pack_and_sign_clamp_special_words():
     assert exponent.dtype == np.int32 and exponent.item() == -127
     out, = evaluate(design, "vpu_relu", [x], None)
     assert out.view(np.uint16).tolist() == [1, 0, 0x7f80, 0, 0x7fc1, 0, 0x3f80]
+
+
+def test_escaping_exponent_disallows_chain(packed_product):
+    from xdsl.dialects import func
+    from merlin.compiler.placement import place
+
+    design, text, recipes = packed_product
+    function = ir.entry_function(ir.parse(text))
+    block = function.body.block
+    pack, _, relu, ret = block.ops
+    block.erase_op(ret)
+    block.add_op(func.ReturnOp(relu.results[0], pack.results[1]))
+    function.update_function_type()
+    placement = place(ir.print_generic(function.parent_op()), [design],
+                      {"automatic": {"fusion": {"prefer": ["chain"]}}}, tile_recipe=recipes)
+    assert not placement.regions
+    assert len(placement.search["alternatives"]) == 3
+
+
+@pytest.mark.parametrize("chain", [False, True])
+def test_dispatch_trials_verify_bound_tiles(packed_product, chain, monkeypatch, tmp_path):
+    import numpy as np
+    from types import SimpleNamespace
+    from merlin.compiler.normalize import normalize
+    from merlin.compiler.pipeline import _dispatch_benchmark
+    from merlin.compiler.placement import place
+    from merlin.verification import reference
+    from merlin.verification.tile import evaluator
+
+    design, text, recipes = packed_product
+    prepared = FrontendProgram.from_prepared_ir("forward", text)
+    normalized = normalize(prepared)
+    bf = reference.storage_dtype("bf16")
+    args = [np.ones((32, 32), bf), np.full((32, 32), 0x38, np.int8), np.zeros((32, 1), np.int32), np.full(32, -1, bf)]
+    golden = SimpleNamespace(arguments=args, goldens=[np.full((32, 32), 31, bf)])
+    monkeypatch.setattr("merlin.verification.numerical.load_program", lambda *a, **kw: golden)
+    monkeypatch.setattr("merlin.compiler.normalize.check._arguments", lambda *a: args)
+    runner = SimpleNamespace(budget=2, repeats=1, measure=lambda *args: args[3])
+    measure, _, _ = _dispatch_benchmark(runner, SimpleNamespace(path=tmp_path), prepared, normalized,
+                                        normalized.text, {}, None, designs=[design], tile_recipe=recipes,
+                                        evaluate_bound=evaluator([design]))
+    plan = {"automatic": {"fusion": {"prefer": ["chain"] if chain else []}}}
+    candidate = place(normalized.text, [design], plan, tile_recipe=recipes)
+    trial = measure(candidate)
+    assert trial.count('"merlin_iface.dispatch"') == int(chain)
+    assert trial.count('"merlin_iface.tile"') == 3
