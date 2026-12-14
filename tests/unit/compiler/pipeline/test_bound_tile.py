@@ -417,3 +417,41 @@ def test_reject_edited_chain_body(packed_product, disconnected):
     module.verify()
     with pytest.raises(InterfaceError, match=error):
         verify(module, [design])
+
+
+@pytest.mark.parametrize("outputs", [1, 2])
+def test_chain_yields_every_final_tile_result(packed_product, outputs):
+    import numpy as np
+    from xdsl.dialects import func
+    from merlin.compiler.interface.tiles import tile_op
+    from merlin.verification import reference
+    from merlin.verification.tile import evaluator
+
+    design, text, recipes = packed_product
+    module = ir.parse(text)
+    function = ir.entry_function(module)
+    block = function.body.block
+    _, _, relu, ret = block.ops
+    pack = tile_op(design, "vpu_quantize_static", relu.results, source=True, exponent=-3)
+    block.erase_op(ret)
+    block.add_ops([pack, func.ReturnOp(*pack.results[:outputs])])
+    function.update_function_type()
+    prepared = FrontendProgram.from_prepared_ir("forward", ir.print_generic(module))
+    plan = {"schema": "merlin.plan", "placement": {"automatic": {"fusion": {"prefer": ["chain"]}}}}
+    result = lower_prepared(prepared, [design], plan, tile_recipe=recipes)
+    module = ir.parse(result.text)
+    if outputs == 1:
+        dispatch, separate, ret = ir.entry_function(module).body.block.ops
+        assert ir.op_name(separate) == TILE and len(separate.results) == 2
+        return
+    dispatch, ret = ir.entry_function(module).body.block.ops
+    assert len(dispatch.results) == 2 and tuple(ret.operands) == tuple(dispatch.results)
+    bf = reference.storage_dtype("bf16")
+    args = [np.ones((32, 32), bf), np.full((32, 32), 0x38, np.int8),
+            np.zeros((32, 1), np.int32), np.full(32, -1, bf)]
+    codes, exponent = reference.evaluate(reference.parse(result.text), args, evaluate_bound=evaluator([design]))
+    assert np.all(codes == 0x78) and exponent.item() == -3
+    end = dispatch.regions[0].block.last_op
+    end.operands = [end.operands[0], dispatch.regions[0].block.first_op.results[1]]
+    with pytest.raises(InterfaceError, match="final tile"):
+        verify(module, [design])

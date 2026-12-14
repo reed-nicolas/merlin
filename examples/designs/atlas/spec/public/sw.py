@@ -34,7 +34,7 @@ SOFTWARE = {'schema': 'merlin.design.sw',
               'vpu_quantize_static': ['mxu1_scaled_bias', 'mxu1_scaled_bias_wide'], 'mxu1_scaled_bias': ['vpu_relu'],
               'vpu_relu': ['vpu_quantize_static']},
      'program_only': ['mxu0_matmul', 'mxu1_matmul'],
-     'exits': ['mxu0_matmul', 'mxu1_matmul', 'mxu1_scaled_bias', 'mxu1_scaled_bias_wide', 'vpu_relu']},
+     'exits': ['mxu0_matmul', 'mxu1_matmul', 'vpu_quantize_static', 'mxu1_scaled_bias', 'mxu1_scaled_bias_wide', 'vpu_relu']},
  'mappings': {
      'mxu0_matmul': {
          'operation': 'matmul', 'tile': TILE_MNK, 'reduction': 'fp8_bf16_systolic',

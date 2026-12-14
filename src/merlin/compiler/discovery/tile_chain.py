@@ -1,4 +1,4 @@
-"""Single-exit schedules over verified bound tile sites."""
+"""Schedules with one exit tile over verified bound tile sites."""
 
 
 def tile_chains(design, ops, bound):
@@ -24,7 +24,7 @@ def tile_chains(design, ops, bound):
             mappings.append(mapping)
             if complete and end != len(ops) - 1 - int(ops[-1].name == "func.return"):
                 continue
-            if mapping in rules["exits"] and len(ops[end].results) == 1:
+            if mapping in rules["exits"] and all(v.uses for v in ops[end].results):
                 indices = list(range(start, end + 1))
                 yield {"ops": indices, "mapping": first, "exit": None,
                        "parameters": {"chain": list(mappings)},

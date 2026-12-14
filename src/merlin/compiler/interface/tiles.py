@@ -326,8 +326,8 @@ def verify_chain(dispatch, inner, digest, designs):
     if (len(tiles) < 2 or len(sites) != len(tiles) or len(set(sites)) != len(tiles)
             or terminator.regions or terminator.successors or terminator.results
             or tuple(terminator.operands) != tuple(tiles[-1].results)
-            or len(dispatch.results) != 1 or "retain" in dispatch.attributes):
-        raise InterfaceError("a tile chain must yield the final tile's single result")
+            or "retain" in dispatch.attributes):
+        raise InterfaceError("a tile chain must yield all results of its final tile in order")
     available = set(dispatch.regions[0].block.args)
     bound = {}
     for i, tile in enumerate(tiles):
