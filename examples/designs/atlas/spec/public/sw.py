@@ -49,7 +49,6 @@ SOFTWARE = {'schema': 'merlin.design.sw',
                                'instructions': ['VMUL_BF16', 'VADD_BF16']},
      'vpu_relu': {'function': 'rectify', 'tile': [TILE, TILE], 'instructions': ['VRELU']}},
  'tile_chains': {
-     'shared_input': ['vpu_quantize_static'],
      'side_results': ['rms_norm', 'softmax', 'softmax_rne'],
      'starts': ['rms_norm', 'softmax', 'softmax_rne', 'mxu0_matmul', 'mxu1_matmul', 'vpu_quantize_static'],
      'next': {'rms_norm': ['feature_mul'], 'softmax': ['feature_mul'], 'softmax_rne': ['feature_mul'],

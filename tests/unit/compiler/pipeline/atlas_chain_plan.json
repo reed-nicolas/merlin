@@ -1,0 +1,28 @@
+{
+  "mxu0_matmul": {
+    "selections": {
+      "e1ccf706d127d6cfaef71cb216c5f9b386110e744eb35a730391d90596cb5455": [
+        "74356d5d6015a713881d533b2ea1b8407baa7adec3e71b44f57773486e1d85cc"
+      ]
+    },
+    "tile_reuse": {
+      "e1ccf706d127d6cfaef71cb216c5f9b386110e744eb35a730391d90596cb5455": [
+        "ace457940535b91a123648657b4ca0d545163dc922cdc00b82c81a7da0441ca2",
+        "a9f997fa828423845fdefffeb37f83b1904f586428fafc10b527f5e6b3f26c69"
+      ]
+    }
+  },
+  "mxu1_matmul": {
+    "selections": {
+      "0f3fc2b7b22514884e8f500d58f3148f9c19886da53a6882f129e84289ddf5f4": [
+        "2486817108b61b992897cee6ad4a5bdc709d0ed71a684c2f6c12469edb236cfb"
+      ]
+    },
+    "tile_reuse": {
+      "0f3fc2b7b22514884e8f500d58f3148f9c19886da53a6882f129e84289ddf5f4": [
+        "76f3c3ecc571c847a0ed946961fba220f18abaea86022ceef74bf74f8bed8fd2",
+        "8da9c10dcdd69d410cb62712ca356115b5ef840854101493b6b709cb833c2c0d"
+      ]
+    }
+  }
+}

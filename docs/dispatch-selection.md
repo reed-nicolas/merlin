@@ -95,4 +95,11 @@ Each chain alternative covers consecutive bound sites of one unit. Within a bran
 
 The optional `shared_input` list names unary starts that can repeat after a live, single-result exit. The next branch must start immediately with the same mapping and the same SSA operand as the first. Verification requires the selected design. The branches keep their own bound numerical recipes and return their exits in definition order. The `column_stack` and `batch_products` alternatives combine bare contractions. They cannot represent a branch's bound quantizer and readout contracts.
 
+The default Atlas spec keeps its existing selection and reuse IDs. To try independent projections, export a separate design and pass its directory to Merlin with `--design`. Plans for this example belong to its own design digest.
+
+```sh
+python examples/designs/atlas/experiments/shared_input.py out/shared-input
+merlin design inspect out/shared-input
+```
+
 A selected chain becomes one `merlin_iface.dispatch` with `schedule = "chain"`. Its body contains the ordered bound tiles or row reductions and a yield. The yield returns observable intermediates in definition order followed by the final result. Row reductions require their selected design for verification. Reuse analysis follows the original SSA values through arguments and yields, keeping tile ordinals and candidate IDs stable for the same program. The compiler must acknowledge physical retention separately.

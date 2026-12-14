@@ -32,7 +32,7 @@
       "path": "spec/public/sw.py",
       "source_path": "examples/designs/atlas/spec/sw.py",
       "source_sha256": "c4cc2915b917ff116e825a5bd6d9697492ffb65071257a4652edbaf307b6f360",
-      "sha256": "3f34142e11aded3b6f4e810926307ddddfa552376ef090a467bfad0c2f34856c"
+      "sha256": "915ca419fd5f8c1cfc8314e844e86171a685a1edca7cbd52d4b06427c44cb2ff"
     }
   ],
   "notices": [
@@ -87,10 +87,9 @@
     "authored_word_layouts": 99
   },
   "local_additions": {
-    "design_sha256": "cb9d9c400f8a0ba79a718d4025c89dbc25b368b7336bba1d731af4266e42d9ce",
+    "design_sha256": "cfd08576e30bfc67827d2e23e6fecae142de4f194e923b27094ac7665ef18821",
     "configuration_agreement": "not rerun",
     "changes": [
-      "Declare shared-input branches of bound static quantizers",
       "Bound last-axis reductions, BF16 feature products, and observable row results",
       "Typed static quantization, scaled biased product, sign clamp, and permitted tile chains",
       "spec/public/nums.py: MXU0 operand exponent_range [1, 15], up from [1, 14], admits finite E4M3FN operands up to 448",

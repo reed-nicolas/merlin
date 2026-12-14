@@ -1,3 +1,4 @@
+import json
 from pathlib import Path
 
 import pytest
@@ -244,7 +245,13 @@ def test_chain_preserves_reuse_and_pinned_edges(mapping):
         verify(broken)
     assert search["selected_edges"] == before["selected_edges"]
     assert search["selected_tile_reuse"] == search["tile_reuse_candidates"] == candidates
-    assert lower(selections={key: search["selected"]}, tile_reuse=reuse).text == after.text
+    saved = json.loads(Path(__file__).with_name("atlas_chain_plan.json").read_text())[mapping]
+    replay = lower(**saved)
+    assert replay.dispatch_search["status"] == "replayed"
+    assert saved == {"selections": {key: search["selected"]}, "tile_reuse": reuse}
+    assert replay.text == after.text
+    assert replay.dispatch_search["selected"] == search["selected"]
+    assert replay.dispatch_search["selected_tile_reuse"] == candidates
     data = [np.full((32, 32), 0x38, dtype=np.uint8).view(reference.storage_dtype("f8E4M3FN"))] * 2
 
     def run(text):
@@ -254,11 +261,24 @@ def test_chain_preserves_reuse_and_pinned_edges(mapping):
 
 @pytest.fixture
 def packed_product():
+    return _packed_product(load_design(Path(__file__).resolve().parents[4] / "examples/designs/atlas/spec"))
+
+
+@pytest.fixture
+def projection_product(tmp_path):
+    import subprocess
+    import sys
+
+    export = Path(__file__).resolve().parents[4] / "examples/designs/atlas/experiments/shared_input.py"
+    subprocess.run([sys.executable, export, tmp_path / "spec"], check=True)
+    return _packed_product(load_design(tmp_path / "spec"))
+
+
+def _packed_product(design):
     from xdsl.dialects import builtin, func
     from xdsl.ir import Block, Region
     from merlin.compiler.interface.tiles import tile_op
 
-    design = load_design(Path(__file__).resolve().parents[4] / "examples/designs/atlas/spec")
     bf = builtin.TensorType(builtin.bf16, (32, 32))
     types = [bf, builtin.TensorType(builtin.i8, (32, 32)), builtin.TensorType(builtin.i32, (32, 1)),
              builtin.TensorType(builtin.bf16, (32,))]
@@ -419,11 +439,11 @@ def test_reject_edited_chain_body(packed_product, disconnected):
         verify(module, [design])
 
 
-def test_independent_projections_preserve_exits_and_edges(packed_product):
+def test_independent_projections_preserve_exits_and_edges(projection_product):
     from xdsl.dialects import func
     from merlin.compiler.interface.tiles import tile_op
 
-    design, text, recipes = packed_product
+    design, text, recipes = projection_product
     module = ir.parse(text)
     function = ir.entry_function(module)
     block = function.body.block
@@ -463,12 +483,12 @@ def test_independent_projections_preserve_exits_and_edges(packed_product):
         verify(result, [design])
 
 
-def test_branch_requires_declared_shared_operand(packed_product):
+def test_branch_requires_declared_shared_operand(projection_product):
     from xdsl.dialects import func
     from merlin.compiler.discovery.tile_chain import tile_chains
     from merlin.compiler.interface.tiles import tile_op
 
-    design, text, _ = packed_product
+    design, text, _ = projection_product
     block = ir.entry_function(ir.parse(text)).body.block
     pack, linear, relu, ret = block.ops
     block.erase_op(ret)
