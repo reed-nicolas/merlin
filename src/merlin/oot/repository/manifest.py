@@ -62,7 +62,7 @@ FLAVORS = ("cpp", "xdsl")
 PREPARED, IFACE = "merlin.prepared", "merlin_iface"
 INPUTS = (PREPARED, IFACE)
 KEYS = {"schema", "target", "kind", "flavor", "input", "dialects", "conversions", "global_opt", "compiler", "accepts",
-        "families", "tile_mappings", "dispatch_schedules", "extends", "units", "operations", "kernels", "summary",
+        "families", "tile_mappings", "chain_mappings", "dispatch_schedules", "extends", "units", "operations", "kernels", "summary",
         "target_pipeline"}
 TARGET_PIPELINE = "dialect/transforms/pipeline.json"
 PLACEHOLDERS = {"python", "repo", "input", "out", "context"}
@@ -136,6 +136,7 @@ class Manifest:
     operations: tuple[Operation, ...] = ()
     kernels: tuple[Kernel, ...] = ()
     tile_mappings: tuple[str, ...] = ()
+    chain_mappings: tuple[str, ...] = ()
     dispatch_schedules: tuple[str, ...] = ()
     raw: dict[str, Any] = field(default_factory=dict, compare=False)
 
@@ -226,15 +227,18 @@ def parse(raw: dict[str, Any]) -> Manifest:
         if not isinstance(global_opt, dict) or set(global_opt) != {"pipeline"}:
             raise ManifestError('global_opt is {"pipeline": path}; the other hooks have fixed paths')
         pipeline = str(global_opt["pipeline"])
-    tile_mappings = raw.get("tile_mappings", [])
-    if (not isinstance(tile_mappings, list)
-            or any(not isinstance(m, str) or not _NAME.fullmatch(m) for m in tile_mappings)
-            or len(set(tile_mappings)) != len(tile_mappings)):
-        raise ManifestError("tile_mappings must contain distinct mapping names")
+
+    def mappings(key):
+        names = raw.get(key, [])
+        if (not isinstance(names, list) or any(not isinstance(m, str) or not _NAME.fullmatch(m) for m in names)
+                or len(set(names)) != len(names)):
+            raise ManifestError(f"{key} must contain distinct mapping names")
+        return tuple(names)
+
     schedules = raw.get("dispatch_schedules", [])
-    if (not isinstance(schedules, list) or any(name != "direct_convolution" for name in schedules)
-            or len(schedules) > 1 or (schedules and source != IFACE)):
-        raise ManifestError("dispatch_schedules can declare direct_convolution for interface input")
+    if (not isinstance(schedules, list) or any(name not in ("direct_convolution", "chain") for name in schedules)
+            or len(schedules) != len(set(schedules)) or (schedules and source != IFACE)):
+        raise ManifestError("dispatch_schedules can declare direct_convolution or chain for interface input")
     manifest = Manifest(
         target=str(need(raw, "target", "manifest")),
         flavor=flavor,
@@ -247,13 +251,17 @@ def parse(raw: dict[str, Any]) -> Manifest:
         kind="compiler",
         accepts=_accepts(raw.get("accepts"), source),
         families=_families(raw.get("families", ())),
-        tile_mappings=tuple(tile_mappings),
+        tile_mappings=mappings("tile_mappings"),
+        chain_mappings=mappings("chain_mappings"),
         dispatch_schedules=tuple(schedules),
         extends=_extends(raw.get("extends"), need),
         units=tuple(str(u["name"]) for u in raw.get("units", ())),
         operations=_operations(raw.get("operations", ()), need),
         raw=raw,
     )
+    if (bool(manifest.chain_mappings) != ("chain" in schedules)
+            or manifest.chain_mappings and "dispatch_tile" not in manifest.accepts):
+        raise ManifestError("the chain schedule requires dispatch_tile and chain_mappings")
     if bool(manifest.tile_mappings) != ("dispatch_tile" in manifest.accepts):
         raise ManifestError("dispatch_tile requires the supported tile_mappings")
     _check_chain(manifest)

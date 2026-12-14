@@ -202,3 +202,115 @@ def test_tile_admission_is_limited_to_verified_values(tmp_path):
     op.parent_block().insert_op_before(EmptyOp([], op.results[0].type), op)
     with pytest.raises(FrontendRefusal, match=r"C06 \(received\)"):
         prepare_program(make_program(), "as_authored", verify_tiles=verify_tiles)
+
+
+@pytest.mark.parametrize("mapping", ["mxu0_matmul", "mxu1_matmul"])
+def test_chain_preserves_reuse_and_pinned_edges(mapping):
+    from xdsl.dialects import func
+    from merlin.compiler.interface.tiles import tile_op
+    from merlin.verification import reference
+    from merlin.verification.tile import evaluator, exact_words
+    import numpy as np
+
+    design = load_design(Path(__file__).resolve().parents[4] / "examples/designs/atlas/spec")
+    module = ir.parse(tile_program(design, mapping))
+    block = ir.entry_function(module).body.block
+    first, ret = block.ops
+    second = tile_op(design, mapping, [*block.args, first.results[0]])
+    block.insert_op_before(second, ret)
+    block.erase_op(ret)
+    block.add_op(func.ReturnOp(second.results[0]))
+    prepared = FrontendProgram.from_prepared_ir("forward", ir.print_generic(module).replace(TILE, SOURCE))
+
+    def lower(**options):
+        plan = {"schema": "merlin.plan", "placement": {"automatic": options}}
+        return lower_prepared(prepared, [design], plan, tile_recipe=reference_recipe(design, mapping))
+
+    before = lower().dispatch_search
+    candidates = before["tile_reuse_candidates"]
+    assert [r["kind"] for r in candidates] == ["retain_weight", "retain_rounded_partial"]
+    key = before["program_key"]
+    reuse = {key: [r["id"] for r in candidates]}
+    after = lower(fusion={"prefer": ["chain"]}, tile_reuse=reuse)
+    search = after.dispatch_search
+    assert after.text.count('"merlin_iface.dispatch"') == after.placement["dispatches"] == 1
+    assert after.text.count('"merlin_iface.tile"') == 2 and 'schedule = "chain"' in after.text
+    selected, = (row for row in search["alternatives"] if row["id"] in search["selected"])
+    assert selected["members"] == before["selected"]
+    broken = ir.parse(after.text)
+    tile = next(op for op in broken.walk() if ir.op_name(op) == TILE)
+    tile.attributes["design_sha256"] = StringAttr("0" * 64)
+    with pytest.raises(InterfaceError):
+        verify(broken)
+    assert search["selected_edges"] == before["selected_edges"]
+    assert search["selected_tile_reuse"] == search["tile_reuse_candidates"] == candidates
+    assert lower(selections={key: search["selected"]}, tile_reuse=reuse).text == after.text
+    data = [np.full((32, 32), 0x38, dtype=np.uint8).view(reference.storage_dtype("f8E4M3FN"))] * 2
+
+    def run(text):
+        return reference.evaluate(reference.parse(text), data, evaluate_bound=evaluator([design]))[0]
+    assert exact_words(run(after.text), run(lower().text))
+
+
+def test_two_result_quantizer_in_a_bound_chain():
+    import numpy as np
+    from xdsl.dialects import builtin, func
+    from xdsl.ir import Block, Region
+    from merlin.compiler.interface.tiles import tile_op
+    from merlin.verification import reference
+    from merlin.verification.tile import evaluator, exact_words
+
+    design = load_design(Path(__file__).resolve().parents[4] / "examples/designs/atlas/spec")
+    bf = builtin.TensorType(builtin.bf16, (32, 32))
+    types = [bf, builtin.TensorType(builtin.i8, (32, 32)), builtin.TensorType(builtin.i32, (32, 1)),
+             builtin.TensorType(builtin.bf16, (32,))]
+    block = Block(arg_types=types)
+    q = tile_op(design, "vpu_quantize_static", block.args[:1], exponent=-1)
+    linear = tile_op(design, "mxu1_scaled_bias", [*q.results, *block.args[1:]])
+    relu = tile_op(design, "vpu_relu", linear.results)
+    block.add_ops([q, linear, relu, func.ReturnOp(relu.results[0])])
+    module = builtin.ModuleOp([func.FuncOp("forward", (types, [bf]), Region(block))])
+    recipes = [reference_recipe(design, op.attributes["mapping"].data) for op in (q, linear, relu)]
+    text = ir.print_generic(module).replace(TILE, SOURCE)
+    plan = {"schema": "merlin.plan", "placement": {"automatic": {"fusion": {"prefer": ["chain"]}}}}
+    prepared = FrontendProgram.from_prepared_ir("forward", text)
+    with pytest.raises(InterfaceError, match="recipe"):
+        lower_prepared(prepared, [design], plan, tile_recipe=recipes[1:])
+    from types import SimpleNamespace
+    from merlin.oot.repository.forms import supports_region
+    manifest = SimpleNamespace(accepts=("dispatch_tile",), dispatch_schedules=("chain",),
+                               chain_mappings=("mxu1_scaled_bias", "vpu_relu"))
+
+    def compile():
+        return lower_prepared(prepared, [design], plan, tile_recipe=recipes,
+                              supports_region=lambda region: supports_region(manifest, region))
+
+    assert '"merlin_iface.dispatch"' not in compile().text
+    manifest.chain_mappings += ("vpu_quantize_static",)
+    manifest.dispatch_schedules = ()
+    assert '"merlin_iface.dispatch"' not in compile().text
+    manifest.dispatch_schedules = ("chain",)
+    result = compile()
+    assert result.text.count('"merlin_iface.dispatch"') == 1
+    assert [edge["value"] for edge in result.dispatch_search["selected_edges"]] == ["op:0:0", "op:0:1", "op:1:0"]
+    dtype = reference.storage_dtype("bf16")
+    data = [np.ones((32, 32), dtype), np.full((32, 32), 0x38, np.int8),
+            np.zeros((32, 1), np.int32), np.full(32, -1, dtype)]
+    for program in (text, result.text):
+        out, = reference.evaluate(reference.parse(program), data, evaluate_bound=evaluator([design]))
+        assert exact_words(out, np.full((32, 32), 31, dtype))
+
+
+def test_bound_pack_and_sign_clamp_special_words():
+    import numpy as np
+    from merlin.contracts.numerics.tile_functions import evaluate
+    from merlin.verification import reference
+
+    design = load_design(Path(__file__).resolve().parents[4] / "examples/designs/atlas/spec")
+    words = np.array([1, 0x8000, 0x7f80, 0xff80, 0x7fc1, 0xffc1, 0x3f80], np.uint16)
+    x = words.view(reference.storage_dtype("bf16"))
+    codes, exponent = evaluate(design, "vpu_quantize_static", [x], -127)
+    assert codes.view(np.uint8).tolist() == [0, 0, 126, 254, 0, 0, 126]
+    assert exponent.dtype == np.int32 and exponent.item() == -127
+    out, = evaluate(design, "vpu_relu", [x], None)
+    assert out.view(np.uint16).tolist() == [1, 0, 0x7f80, 0, 0x7fc1, 0, 0x3f80]

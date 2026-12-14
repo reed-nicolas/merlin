@@ -17,6 +17,10 @@ def evaluator(designs):
 
 def _evaluate(designs, signatures, op, env):
     name = op.op_name.data if op.name == "builtin.unregistered" else op.name
+    if name == "merlin_iface.dispatch" and getattr(op.attributes.get("schedule"), "data", None) == "chain":
+        from .interface import evaluate_dispatch
+
+        return evaluate_dispatch(op, env, evaluate_bound=partial(_evaluate, designs, signatures))
     if name not in ("m2m_contract.tile", "merlin_iface.tile"):
         return None
     unit, mapping = (op.attributes[name].data for name in ("unit", "mapping"))
@@ -25,6 +29,18 @@ def _evaluate(designs, signatures, op, env):
         raise ReferenceError(f"no selected design for tile unit {unit}")
     if op.attributes["design_sha256"].data != design.sha256:
         raise ReferenceError(f"{unit}.{mapping} has a different selected design")
+    if mapping in design.software.get("tile_operations", {}):
+        from merlin.contracts.numerics.tile_functions import evaluate, signature
+
+        inputs, results, fixed = signature(design, mapping)
+        if [str(v.type) for v in op.operands] != inputs or [str(v.type) for v in op.results] != results:
+            raise ReferenceError("bound operation does not match its declared signature")
+        arrays = [np.asarray(env[id(v)]) for v in op.operands]
+        for array, v in zip(arrays, op.operands, strict=True):
+            if array.dtype != storage_dtype(str(v.type.element_type)) or array.shape != v.type.get_shape():
+                raise ReferenceError("tile operand differs from the reference ABI")
+        exponent = op.attributes["exponent"].value.data if fixed else None
+        return evaluate(design, mapping, arrays, exponent)
     signature = signatures[unit].get(mapping)
     if signature is None or len(op.operands) not in ((2, 3) if signature.seeded else (2,)) or len(op.results) != 1:
         raise ReferenceError(f"{unit}.{mapping} has no executable reference for this tile form")

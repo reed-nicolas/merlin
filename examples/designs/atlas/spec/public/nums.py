@@ -62,5 +62,10 @@ NUMERICS = {
                                    'mac': None, 'add': None, 'readout': None, 'policy': ANCHORED,
                                    'unsupported': 'Uses the anchored instruction oracle supplied by the backend.'}},
     "policy": POLICY,
+    "tile_functions": {
+        "static_pack": "bf16_to_e4m3_rne_flush_saturate_i32_exponent",
+        "scaled_bias": "bf16_scale_pow2_add_bias_truncate",
+        "rectify": "bf16_clamp_sign_bit",
+    },
     "unresolved": ["Vector numerics and application quality limits are not migrated."],
 }
