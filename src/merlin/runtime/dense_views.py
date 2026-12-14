@@ -163,7 +163,7 @@ def _affine_view(op, strides):
                 mapped[axis] = step
             elif size != 1 or expr != AffineExpr.constant(0):
                 return None
-        return 0, tuple(mapped), (init.owner,)
+        return 0, tuple(mapped), (op.outputs[0].owner,)
     return None
 
 

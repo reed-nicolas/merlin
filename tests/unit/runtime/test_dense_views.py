@@ -238,3 +238,36 @@ def test_affine_subview_needs_all_readers_and_binds_the_first_element():
     types["base"] = Param("base", "i32", (2, 7))
     with pytest.raises(ValueError, match="backing slot"):
         static_driver(graph, inputs=[], returns=["out"], types=types, entries=entries)
+
+
+@pytest.mark.parametrize(("source_shape", "results"), [((1, 4), ("zero", 1)), ((4,), (1,))])
+def test_broadcast_expand_borrows_zero_strides_or_stays_materialized(source_shape, results):
+    from xdsl.dialects.builtin import AffineMapAttr
+    from xdsl.dialects.linalg.attrs import IteratorTypeAttr
+    from xdsl.dialects.linalg.ops import GenericOp, YieldOp
+    from xdsl.ir import Block, Region
+    from xdsl.ir.affine import AffineExpr, AffineMap
+
+    wide = TensorType(i32, (2, 4))
+    origin, init, output = EmptyOp((), TensorType(i32, source_shape)), EmptyOp((), wide), EmptyOp((), wide)
+    body = Block(arg_types=(i32, i32))
+    body.add_op(YieldOp(body.args[0]))
+    exprs = tuple(AffineExpr.constant(0) if axis == "zero" else AffineExpr.dimension(axis) for axis in results)
+    broadcast = GenericOp([origin.tensor], [init.tensor], Region(body),
+                          [AffineMapAttr(AffineMap(2, 0, exprs)), AffineMapAttr(AffineMap.identity(2))],
+                          [IteratorTypeAttr.parallel()] * 2, [wide])
+    broadcast.attributes["prov.aten"] = StringAttr("aten.expand.default")
+    ModuleOp([origin, init, broadcast, output]).verify()
+    commands = [_row("produce", "device", [], ["source"]), _row("empty", "host", [], ["init"]),
+                _row("expand", "host", ["source", "init"], ["view"]),
+                _row("consume", "device", ["view"], ["out"])]
+    values = dict(source=origin.tensor, init=init.tensor, view=broadcast.results[0], out=output.tensor)
+    ops = dict(produce=origin, empty=init, expand=broadcast, consume=output)
+
+    def zero_rows(reader, slot, base, offset, shape, strides):
+        return (slot, base, offset, shape, strides) == ("view", "source", 0, (2, 4), (0, 1))
+
+    placed, aliases = forward_affine_views(commands, ["out"], values, ops, zero_rows)
+    assert [row["key"] for row in placed] == ["produce", "consume"]
+    assert aliases == {"view": {"base": "source", "offset": 0, "strides": [0, 1]}}
+    assert forward_affine_views(commands, ["out"], values, ops, _dense) == (commands, {})
