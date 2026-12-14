@@ -139,11 +139,11 @@ def floating_recipe(design, mapping):
         return None
     policy = design.reduction_policy(mapping)
     low, high = policy["internal_arithmetic"]["operand_domain"]["exponent_range"]
-    # E4M3 carries a sign, a biased four-bit exponent and three fraction bits.
+    # E4M3 carries a sign, a biased four-bit exponent and three fraction bits; FN spends the top code on NaN.
     bias, mantissa_bits = 7, 3
     smallest = 2.0 ** (low - bias)
     step = smallest / (1 << mantissa_bits)
-    maximum = (2.0 - 2.0**-mantissa_bits) * 2.0 ** (high - bias)
+    maximum = (2.0 - (1 + (high == 15)) * 2.0**-mantissa_bits) * 2.0 ** (high - bias)
     return {
         "operand_dtype": signature.element, "accumulator_dtype": signature.result,
         "readout_dtype": signature.result, "rounding": policy["rounding"],
