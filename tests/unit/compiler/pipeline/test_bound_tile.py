@@ -285,15 +285,15 @@ def test_two_result_quantizer_in_a_bound_chain(packed_product):
         lower_prepared(prepared, [design], plan, tile_recipe=recipes[1:])
     from types import SimpleNamespace
     from merlin.oot.repository.forms import supports_region
-    manifest = SimpleNamespace(accepts=("dispatch_tile",), dispatch_schedules=("chain",), chain_scope="region",
-                               chain_mappings=("mxu1_scaled_bias", "vpu_relu"))
+    manifest = SimpleNamespace(accepts=("dispatch_tile",), dispatch_schedules=("chain",),
+                               tile_mappings=("mxu1_scaled_bias", "vpu_relu"))
 
     def compile():
         return lower_prepared(prepared, [design], plan, tile_recipe=recipes,
                               supports_region=lambda region: supports_region(manifest, region))
 
     assert '"merlin_iface.dispatch"' not in compile().text
-    manifest.chain_mappings += ("vpu_quantize_static",)
+    manifest.tile_mappings += ("vpu_quantize_static",)
     manifest.dispatch_schedules = ()
     assert '"merlin_iface.dispatch"' not in compile().text
     manifest.dispatch_schedules = ("chain",)
@@ -367,3 +367,53 @@ def test_dispatch_trials_verify_bound_tiles(packed_product, chain, monkeypatch, 
     trial = measure(candidate)
     assert trial.count('"merlin_iface.dispatch"') == int(chain)
     assert trial.count('"merlin_iface.tile"') == 3
+
+
+@pytest.mark.parametrize("columns", [32, 64])
+def test_chain_can_exit_at_a_scaled_product(packed_product, columns):
+    from xdsl.dialects import builtin, func
+    from xdsl.ir import Block, Region
+    from merlin.compiler.interface.tiles import tile_op
+    from merlin.compiler.placement import place
+
+    design, _, _ = packed_product
+    bf = builtin.TensorType(builtin.bf16, (32, 32))
+    types = [bf, builtin.TensorType(builtin.i8, (columns, 32)), builtin.TensorType(builtin.i32, (columns, 1)),
+             builtin.TensorType(builtin.bf16, (columns,))]
+    block = Block(arg_types=types)
+    mapping = "mxu1_scaled_bias" if columns == 32 else "mxu1_scaled_bias_wide"
+    pack = tile_op(design, "vpu_quantize_static", block.args[:1], exponent=-1, source=True)
+    product = tile_op(design, mapping, [*pack.results, *block.args[1:]], source=True)
+    block.add_ops([pack, product, func.ReturnOp(product.results[0])])
+    module = builtin.ModuleOp([func.FuncOp("forward", (types, [product.results[0].type]), Region(block))])
+    recipes = [reference_recipe(design, key) for key in ("vpu_quantize_static", mapping)]
+    placement = place(ir.print_generic(module), [design], {"automatic": {"fusion": {"prefer": ["chain"]}}},
+                      tile_recipe=recipes)
+    assert len(placement.regions) == 1
+    assert placement.regions[0][1]["parameters"]["chain"] == ["vpu_quantize_static", mapping]
+
+
+@pytest.mark.parametrize("disconnected", [True, False])
+def test_reject_edited_chain_body(packed_product, disconnected):
+    from merlin.compiler.interface.tiles import tile_op
+
+    design, text, recipes = packed_product
+    plan = {"schema": "merlin.plan", "placement": {"automatic": {"fusion": {"prefer": ["chain"]}}}}
+    prepared = FrontendProgram.from_prepared_ir("forward", text)
+    module = ir.parse(lower_prepared(prepared, [design], plan, tile_recipe=recipes).text)
+    dispatch, _ = ir.entry_function(module).body.block.ops
+    body = dispatch.regions[0].block
+    _, linear, relu, end = body.ops
+    if disconnected:
+        relu.operands = [body.args[0]]
+        error = "disconnected tile chain"
+    else:
+        extra = tile_op(design, "vpu_relu", relu.results)
+        body.insert_op_before(extra, end)
+        end.operands = list(extra.results)
+        sites = dispatch.attributes["sites"]
+        dispatch.attributes["sites"] = type(sites)([*sites, StringAttr("extra")])
+        error = "undeclared or disconnected tile chain"
+    module.verify()
+    with pytest.raises(InterfaceError, match=error):
+        verify(module, [design])

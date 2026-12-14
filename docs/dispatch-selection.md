@@ -89,7 +89,7 @@ The design draws on the full-model source pinned in `sources.lock.json`. Its `xd
 
 ## Connected bound tiles
 
-A design can describe legal chains in `sw.tile_chains`. The `starts` and `exits` lists name mappings, and `next` maps each predecessor to its allowed successors. The compiler must advertise `dispatch_tile`, include `chain` in `dispatch_schedules`, and list every supported member in `chain_mappings`. The ordinary `tile_mappings` list describes standalone raw tiles. Set `chain_scope` to `program` if the compiler accepts a chain only as the entire program body before the return. The default `region` scope admits partial covers.
+A design can describe legal chains in `sw.tile_chains`. The `starts` and `exits` lists name mappings, and `next` maps each predecessor to its allowed successors. The compiler must advertise `dispatch_tile`, include `chain` in `dispatch_schedules`, and list raw members in `tile_mappings`. A backend that has authenticated an authored program can instead admit the design's `tile_operations`. The optional `program_only` list in `sw.tile_chains` restricts named starting mappings to chains spanning the entire program body before the return.
 
 Each chain alternative covers consecutive bound sites of one unit. Each intermediate result must feed the next tile. It must have only that use unless its producer mapping appears in the optional `side_results` list. The last tile has one result. The plan can prefer this schedule with `placement.automatic.fusion.prefer = ["chain"]`. The alternative's `members` are the ordered singleton IDs used by `selected_edges`, so two results of one producer remain distinguishable. The usual cover and selection replay checks apply.
 

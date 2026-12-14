@@ -402,6 +402,9 @@ def verify_chain(dispatch, inner, digest, designs):
     if designs is not None and (design is None or not any(
             r["ops"] == list(range(len(tiles))) for r in tile_chains(design, tiles, bound))):
         raise InterfaceError("undeclared or disconnected tile chain")
+    if design and bound[0]["mapping"] in design.software["tile_chains"].get("program_only", ()):
+        if len(dispatch.parent_block().ops) != 2:
+            raise InterfaceError("this tile chain requires a complete program")
     operations = design.software.get("tile_operations", {}) if design else {}
     count = sum(ir.op_name(tile) == TILE and
                 (row["mapping"] not in operations or "product" in operations[row["mapping"]])

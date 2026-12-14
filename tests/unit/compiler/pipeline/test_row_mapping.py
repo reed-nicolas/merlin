@@ -143,6 +143,13 @@ def test_chained_row_and_feature_product(mapping, keep):
     assert lower(selections={search["program_key"]: search["selected"]}).text == result.text
     form, = forms_of(result.text)
     assert form["mappings"] == [mapping, "feature_mul"]
+    from types import SimpleNamespace
+    from merlin.oot.repository.hooks import _accepts_dispatch
+
+    raw = SimpleNamespace(accepts=("dispatch_tile",), dispatch_schedules=("chain",), tile_mappings=(mapping,))
+    assert not _accepts_dispatch(raw, form)
+    raw.tile_mappings += ("feature_mul",)
+    assert _accepts_dispatch(raw, form)
     placed = ir.parse(result.text)
     with pytest.raises(InterfaceError):
         verify(placed)

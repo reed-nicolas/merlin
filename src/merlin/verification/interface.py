@@ -44,7 +44,7 @@ def _name(op: Any) -> str:
     return op.op_name.data if op.name == "builtin.unregistered" else op.name
 
 
-def evaluate_dispatch(op: Any, env: dict[int, Any], observe=None, evaluate_bound=None) -> list[np.ndarray]:
+def evaluate_dispatch(op: Any, env: dict[int, Any], observe=None) -> list[np.ndarray]:
     """The dispatch's results; ``observe(body_op, value)`` sees every commit."""
     block = op.regions[0].blocks[0]
     local = {id(arg): env[id(value)] for arg, value in zip(block.args, op.operands, strict=True)}
@@ -53,10 +53,6 @@ def evaluate_dispatch(op: Any, env: dict[int, Any], observe=None, evaluate_bound
         args = [local[id(v)] for v in inner.operands]
         if name == PREFIX + "yield":
             return args
-        if name in (PREFIX + "tile", PREFIX + "reduction") and evaluate_bound is not None:
-            values = evaluate_bound(inner, local)
-            local.update((id(r), v) for r, v in zip(inner.results, values, strict=True))
-            continue
         if name == PREFIX + "matmul":
             result = matmul(*args)
         elif name == PREFIX + "commit":
