@@ -26,13 +26,13 @@
       "path": "spec/public/nums.py",
       "source_path": "examples/designs/atlas/spec/nums.py",
       "source_sha256": "e687e230e79ab65e8bf19708d3db84fb0423bb98af0db627693bc832f1ce53ad",
-      "sha256": "12559dc0eec2dfbb80c34228b4d785f6f1c58a51b2e36759c55420ea8b8f91cb"
+      "sha256": "35474aac6eaffccd31f84f8f5da26121b030fa267805d1421ae58e99a99a3022"
     },
     {
       "path": "spec/public/sw.py",
       "source_path": "examples/designs/atlas/spec/sw.py",
       "source_sha256": "c4cc2915b917ff116e825a5bd6d9697492ffb65071257a4652edbaf307b6f360",
-      "sha256": "0679c59714a5ac296651dc099fcbe981f89f92ba8d27246e0746a2c5741f3432"
+      "sha256": "7b041f8f1e364f0c306d0b036df34948a72e9521c3dc11ef6204f28adafe23d5"
     }
   ],
   "notices": [
@@ -87,7 +87,7 @@
     "authored_word_layouts": 99
   },
   "local_additions": {
-    "design_sha256": "a8eb2d77ba4140f61bc44afd2799a2283967044ed8b9fa35ec55b19c07c10c11",
+    "design_sha256": "b1a0f318294eb56f94cad3764065b6f22ea7bcd9e33b73847001cb3d055d87cc",
     "configuration_agreement": "not rerun",
     "changes": [
       "Typed static quantization, scaled biased product, sign clamp, and permitted tile chains",

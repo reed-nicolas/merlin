@@ -25,13 +25,16 @@ SOFTWARE = {'schema': 'merlin.design.sw',
      'vpu_quantize_static': {'function': 'static_pack', 'tile': [TILE, TILE], 'instructions': ['VFP8PACK']},
      'mxu1_scaled_bias': {'function': 'scaled_bias', 'tile': [TILE, TILE], 'product': 'mxu1_matmul',
                           'instructions': ['VMUL_BF16', 'VADD_BF16']},
+     'mxu1_scaled_bias_wide': {'function': 'scaled_bias', 'tile': [TILE, 2 * TILE], 'product': 'mxu1_matmul',
+                               'instructions': ['VMUL_BF16', 'VADD_BF16']},
      'vpu_relu': {'function': 'rectify', 'tile': [TILE, TILE], 'instructions': ['VRELU']}},
  'tile_chains': {
      'starts': ['mxu0_matmul', 'mxu1_matmul', 'vpu_quantize_static'],
      'next': {'mxu0_matmul': ['mxu0_matmul'], 'mxu1_matmul': ['mxu1_matmul'],
-              'vpu_quantize_static': ['mxu1_scaled_bias'], 'mxu1_scaled_bias': ['vpu_relu'],
+              'vpu_quantize_static': ['mxu1_scaled_bias', 'mxu1_scaled_bias_wide'], 'mxu1_scaled_bias': ['vpu_relu'],
               'vpu_relu': ['vpu_quantize_static']},
-     'exits': ['mxu0_matmul', 'mxu1_matmul', 'vpu_relu']},
+     'program_only': ['mxu0_matmul', 'mxu1_matmul'],
+     'exits': ['mxu0_matmul', 'mxu1_matmul', 'mxu1_scaled_bias', 'mxu1_scaled_bias_wide', 'vpu_relu']},
  'mappings': {
      'mxu0_matmul': {
          'operation': 'matmul', 'tile': TILE_MNK, 'reduction': 'fp8_bf16_systolic',

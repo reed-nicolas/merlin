@@ -167,7 +167,8 @@ def _run(
 
     def substitute(op, _index, results, env):
         if op.name == "builtin.unregistered" and op.op_name.data == "merlin_iface.dispatch":
-            evaluate_dispatch(op, env, observe=record, evaluate_bound=evaluate_bound)
+            if getattr(op.attributes.get("schedule"), "data", None) != "chain":
+                evaluate_dispatch(op, env, observe=record)
         elif results:
             record(op, results[0])
 

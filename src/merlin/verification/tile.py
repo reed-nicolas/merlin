@@ -18,9 +18,13 @@ def evaluator(designs):
 def _evaluate(designs, signatures, op, env):
     name = op.op_name.data if op.name == "builtin.unregistered" else op.name
     if name == "merlin_iface.dispatch" and getattr(op.attributes.get("schedule"), "data", None) == "chain":
-        from .interface import evaluate_dispatch
-
-        return evaluate_dispatch(op, env, evaluate_bound=partial(_evaluate, designs, signatures))
+        body = op.regions[0].block
+        local = {id(arg): env[id(value)] for arg, value in zip(body.args, op.operands, strict=True)}
+        *members, end = body.ops
+        for tile in members:
+            results = _evaluate(designs, signatures, tile, local)
+            local.update((id(v), result) for v, result in zip(tile.results, results, strict=True))
+        return [local[id(value)] for value in end.operands]
     if name not in ("m2m_contract.tile", "merlin_iface.tile"):
         return None
     unit, mapping = (op.attributes[name].data for name in ("unit", "mapping"))

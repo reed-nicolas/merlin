@@ -64,7 +64,8 @@ NUMERICS = {
     "policy": POLICY,
     "tile_functions": {
         "static_pack": "bf16_to_e4m3_rne_flush_saturate_i32_exponent",
-        "scaled_bias": "bf16_scale_pow2_add_bias_truncate",
+        "scaled_bias": {"algorithm": "bf16_scale_pow2_add_bias_truncate",
+                        "exponent_sums": [-100, 95], "bias_magnitude_limit": 0x7b00},
         "rectify": "bf16_clamp_sign_bit",
     },
     "unresolved": ["Vector numerics and application quality limits are not migrated."],

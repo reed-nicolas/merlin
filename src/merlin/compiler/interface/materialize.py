@@ -234,9 +234,6 @@ def stamp(module: Any, program: str, units: dict[str, str]) -> None:
     module.attributes["merlin_iface.units"] = DictionaryAttr({u: StringAttr(s) for u, s in units.items()})
 
 
-__all__ = ["OutlineError", "outline", "stamp"]
-
-
 def _chain(unit, sites, members, kinds):
     operands = list(dict.fromkeys(v for op in members for v in op.operands if v.owner not in members))
     block = Block(arg_types=[v.type for v in operands])
@@ -251,3 +248,6 @@ def _chain(unit, sites, members, kinds):
                            "schedule": StringAttr("chain"), "sites": _strings(sites),
                            "resident": DenseArrayBase.from_list(i64, stored),
                            "resident_results": DenseArrayBase.from_list(i64, [])})
+
+
+__all__ = ["OutlineError", "outline", "stamp"]

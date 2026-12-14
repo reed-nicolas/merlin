@@ -5,6 +5,17 @@ PRODUCT = "bf16_scale_pow2_add_bias_truncate"
 CLAMP = "bf16_clamp_sign_bit"
 
 
+def readout_domain(design, mapping):
+    row = design.software["tile_operations"][mapping]
+    function = design.numerics["tile_functions"][row["function"]]
+    bounds = function.get("exponent_sums")
+    limit = function.get("bias_magnitude_limit")
+    if (not isinstance(bounds, list) or len(bounds) != 2 or any(type(v) is not int for v in bounds)
+            or not -126 <= bounds[0] <= bounds[1] <= 127 or type(limit) is not int or not 0 < limit <= 0x7f80):
+        raise ValueError("invalid scaled product domain")
+    return *bounds, limit
+
+
 def signature(design, mapping):
     row = design.software["tile_operations"][mapping]
     if not isinstance(row, dict) or not isinstance(row.get("tile"), list) or len(row["tile"]) != 2:
@@ -20,10 +31,13 @@ def signature(design, mapping):
         return [bf], [codes, "tensor<i32>"], True
     if engine == CLAMP and set(row) == fields:
         return [bf], [bf], False
-    if engine == PRODUCT and set(row) == fields | {"product"}:
-        product = design.software["mappings"].get(row["product"], {})
-        if product.get("tile") == [m, n, n] and product["transpose_weights"]:
-            return [codes, "tensor<i32>", f"tensor<{n}x{n}xi8>", f"tensor<{n}x1xi32>", f"tensor<{n}xbf16>"], [bf], False
+    if isinstance(engine, dict) and engine.get("algorithm") == PRODUCT and set(row) == fields | {"product"}:
+        readout_domain(design, mapping)
+        product = design.software["mappings"][row["product"]]
+        rows, columns, k = product["tile"]
+        if rows == m and not n % columns and product["transpose_weights"]:
+            return [f"tensor<{m}x{k}xi8>", "tensor<i32>", f"tensor<{n}x{k}xi8>",
+                    f"tensor<{n}x1xi32>", f"tensor<{n}xbf16>"], [bf], False
     raise ValueError(f"unsupported tile function or geometry for {mapping}")
 
 
@@ -50,14 +64,19 @@ def evaluate(design, mapping, arrays, exponent):
         bits = ((power + 6) << 3) + (fraction * 16 - 8).astype(np.int32)
         codes = np.where(rounded < 2**-6, 0, bits | (np.signbit(scaled).astype(np.int32) << 7))
         return [codes.astype(np.int8), np.asarray(exponent, dtype=np.int32)]
-    if engine != PRODUCT:
+    if not isinstance(engine, dict) or engine.get("algorithm") != PRODUCT:
         raise ValueError("unsupported tile arithmetic")
     _, sx, w, sw, bias = arrays
     sums = sx.astype(np.int64) + sw[:, 0]
-    if np.any((sums < -100) | (sums > 95)) or np.any((bias.view(np.uint16) & 0x7fff) >= 0x7b00):
+    minimum, maximum, limit = readout_domain(design, mapping)
+    if np.any((sums < minimum) | (sums > maximum)) or np.any((bias.view(np.uint16) & 0x7fff) >= limit):
         raise ValueError("power-of-two readout outside the finite normal scale domain")
-    raw = evaluate_virtual_tile(design, row["product"], x.tobytes(), w.tobytes())
-    words = np.frombuffer(raw, dtype=bias.dtype).reshape(row["tile"])
+    rows, columns, _ = design.software["mappings"][row["product"]]["tile"]
+    panels = []
+    for start in range(0, len(w), columns):
+        raw = evaluate_virtual_tile(design, row["product"], x.tobytes(), w[start:start + columns].tobytes())
+        panels.append(np.frombuffer(raw, dtype=bias.dtype).reshape(rows, columns))
+    words = np.concatenate(panels, axis=1)
     restored = np.ldexp(words.astype(np.float32), sums).astype(bias.dtype)
     total = restored.astype(np.float32) + bias.astype(np.float32)
     if not np.isfinite(total).all():

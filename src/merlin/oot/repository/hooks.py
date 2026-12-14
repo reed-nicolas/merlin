@@ -500,11 +500,6 @@ def refused_dispatches(manifest: Manifest, text: str, *, dialects=()) -> list[di
 
 
 def _accepts_dispatch(manifest: Manifest, row: dict) -> bool:
-    if row.get("schedule") == "chain":
-        from .forms import supports_region
-
-        return supports_region(manifest, {"parameters": {"chain": row["mappings"]},
-                                          "whole_program": row["whole_program"]})
     return row["form"] in manifest.accepts and (
         row["form"] != "dispatch_tile" or row["mapping"] in manifest.tile_mappings
     ) and ("schedule" not in row or row["schedule"] in manifest.dispatch_schedules)
