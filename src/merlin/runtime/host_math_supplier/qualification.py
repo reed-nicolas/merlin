@@ -77,11 +77,13 @@ def _receipt(target, archive, policy, policy_sha256):
     return record
 
 
-def qualify_supplier(objects, out, log, *, policy_sha256, vectors_sha256):
+def qualify_supplier(objects, out, log, *, policy_sha256, vectors_sha256, reference_functions=()):
     functions = set()
     for obj in objects:
         undefined = subprocess.check_output([llvm_tool('llvm-nm'), '--undefined-only', obj], text=True)
         functions.update(line.split()[-1] for line in undefined.splitlines() if line.strip())
+    linked = sorted(functions)
+    functions.update(reference_functions)
     if not functions:
         return [], {}
 
@@ -124,4 +126,4 @@ def qualify_supplier(objects, out, log, *, policy_sha256, vectors_sha256):
                     raise ValueError(f'x86 host-math evaluator self-test failed for {name}{tuple(map(hex, words))}: '
                                      f'expected {expected:#x}, got {actual:#x}')
         stream.write(f'host-math self-tests passed for {", ".join(sorted(functions))}\n')
-    return sorted(functions), archives
+    return linked, archives
