@@ -196,3 +196,34 @@ def test_lower_checks_bound_tables_against_golden(tmp_path, monkeypatch):
     assert result.record["check"]["final"]["cpu_golden_bit_exact"] == [True]
     with pytest.raises(reference.ReferenceError, match="table"):
         lower(bundle, [design], tile_recipe=recipe, numerical_tables={})
+
+
+def test_broadcast_chain_preserves_truncation_and_live_product():
+    import ml_dtypes
+    import numpy as np
+    from merlin.compiler.interface.tiles import tile_op
+    from merlin.contracts.numerics.tile_functions import evaluate
+
+    design, _, _ = example()
+    dense = builtin.TensorType(builtin.bf16, (1, 3, 8))
+    feature = builtin.TensorType(builtin.bf16, (1, 1, 8))
+    block = Block(arg_types=[dense, feature, feature])
+    x, scale, bias = block.args
+    product = tile_op(design, "broadcast_mul", [scale, x], source=True)
+    offset = tile_op(design, "broadcast_add", [product.results[0], bias], source=True)
+    block.add_ops([product, offset, func.ReturnOp(product.results[0], offset.results[0])])
+    module = builtin.ModuleOp([func.FuncOp("forward", ([dense, feature, feature], [dense, dense]), Region(block))])
+    prepared = FrontendProgram.from_prepared_ir("forward", ir.print_generic(module))
+    recipes = [reference_recipe(design, name) for name in ("broadcast_mul", "broadcast_add")]
+    plan = {"schema": "merlin.plan", "placement": {"automatic": {"fusion": {"prefer": ["chain"]}}}}
+    selected = lower_prepared(prepared, [design], plan, tile_recipe=recipes)
+    assert selected.placement["dispatches"] == 1
+    dispatch, ret = ir.entry_function(ir.parse(selected.text)).body.block.ops
+    assert len(dispatch.results) == 2 and tuple(ret.operands) == tuple(dispatch.results)
+    with pytest.raises(ValueError, match="feature"):
+        tile_op(design, "broadcast_mul", [x, x])
+    values = np.ones((1, 3, 8), dtype=ml_dtypes.bfloat16)
+    side = values[:, :1]
+    result, = evaluate(design, "broadcast_mul", [side, values], None)
+    shifted, = evaluate(design, "broadcast_add", [result, np.full_like(side, 3 / 512)], None)
+    assert np.array_equal(shifted, values)

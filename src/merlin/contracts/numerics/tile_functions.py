@@ -7,6 +7,8 @@ PACK = "bf16_to_e4m3_rne_flush_saturate_i32_exponent"
 PRODUCT = "bf16_scale_pow2_add_bias_truncate"
 CLAMP = "bf16_clamp_sign_bit"
 MUL = "bf16_mul_rne"
+BROADCAST_MUL = "bf16_broadcast_last_mul_rne"
+BROADCAST_ADD = "bf16_broadcast_last_add_truncate"
 FEATURE_MUL = "bf16_last_axis_mul_rne"
 
 
@@ -26,6 +28,18 @@ def signature(design, mapping, operands=None):
     if not isinstance(row, dict):
         raise ValueError("invalid tile operation")
     engine = design.numerics["tile_functions"].get(row.get("function"))
+    if engine in (BROADCAST_MUL, BROADCAST_ADD) and set(row) == {"function", "instructions"}:
+        if operands is None:
+            return
+        if len(operands) != 2 or not all(hasattr(v.type, "get_shape") for v in operands):
+            raise ValueError("last-axis broadcast requires two tensors")
+        shapes = [v.type.get_shape() for v in operands]
+        for i, shape in enumerate(shapes):
+            feature = (1,) * (len(shape) - 1) + shape[-1:]
+            if len(shape) >= 2 and min(shape) > 0 and shape != feature and shapes[1 - i] == feature:
+                inputs = [f"tensor<{'x'.join(map(str, dims))}xbf16>" for dims in shapes]
+                return inputs, [inputs[i]], False
+        raise ValueError("last-axis broadcast requires a singleton feature tensor")
     if engine == FEATURE_MUL and set(row) == {"function", "instructions"}:
         if operands is None:
             return
@@ -74,6 +88,14 @@ def evaluate(design, mapping, arrays, exponent, *, tables=None):
     row = design.software["tile_operations"][mapping]
     engine = design.numerics["tile_functions"][row["function"]]
     x = arrays[0]
+    if engine in (BROADCAST_MUL, BROADCAST_ADD):
+        left, right = (a.astype(np.float32) for a in arrays)
+        with np.errstate(invalid="ignore", over="ignore"):
+            result = left * right if engine == BROADCAST_MUL else left + right
+        words = result.view(np.uint32)
+        if engine == BROADCAST_MUL:
+            words = words + np.uint32(0x7fff) + ((words >> 16) & 1)
+        return [np.where(np.isnan(result), 0x7fc0, words >> 16).astype(np.uint16).view(x.dtype)]
     if engine in (FEATURE_MUL, MUL):
         return [(x.astype(np.float32) * arrays[1].astype(np.float32)).astype(x.dtype)]
     if isinstance(engine, dict) and engine.get("algorithm") == "bf16_lookup":
