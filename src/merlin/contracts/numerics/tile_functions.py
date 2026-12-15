@@ -1,5 +1,8 @@
 """Portable typed tile operations with explicit rounding and scale conventions."""
 
+from hashlib import sha256
+import re
+
 PACK = "bf16_to_e4m3_rne_flush_saturate_i32_exponent"
 PRODUCT = "bf16_scale_pow2_add_bias_truncate"
 CLAMP = "bf16_clamp_sign_bit"
@@ -44,6 +47,11 @@ def signature(design, mapping, operands=None):
     fields = {"function", "tile", "instructions"}
     if engine == PACK and set(row) == fields:
         return [bf], [codes, "tensor<i32>"], True
+    if isinstance(engine, dict) and engine.get("algorithm") == "bf16_lookup" and set(row) == fields:
+        if (set(engine) != {"algorithm", "sha256"} or not isinstance(engine["sha256"], str)
+                or not re.fullmatch("[0-9a-f]{64}", engine["sha256"])):
+            raise ValueError("invalid BF16 lookup digest")
+        return [bf], [bf], False
     if engine == CLAMP and set(row) == fields:
         return [bf], [bf], False
     if isinstance(engine, dict) and engine.get("algorithm") == PRODUCT and set(row) == fields | {"product"}:
@@ -56,7 +64,7 @@ def signature(design, mapping, operands=None):
     raise ValueError(f"unsupported tile function or geometry for {mapping}")
 
 
-def evaluate(design, mapping, arrays, exponent):
+def evaluate(design, mapping, arrays, exponent, *, tables=None):
     import numpy as np
     from merlin.contracts.dialects.virtual import evaluate_virtual_tile
 
@@ -65,6 +73,12 @@ def evaluate(design, mapping, arrays, exponent):
     x = arrays[0]
     if engine == FEATURE_MUL:
         return [(x.astype(np.float32) * arrays[1].astype(np.float32)).astype(x.dtype)]
+    if isinstance(engine, dict) and engine.get("algorithm") == "bf16_lookup":
+        raw = (tables or {}).get(row["function"], b"")
+        if len(raw) != 2 * 65536 or sha256(raw).hexdigest() != engine["sha256"]:
+            raise ValueError(f"missing or incorrect numerical table for {row['function']}")
+        words = np.frombuffer(raw, dtype="<u2")[x.view(np.uint16)]
+        return [words.astype(np.uint16, copy=False).view(x.dtype)]
     if engine == CLAMP:
         return [(x.view(np.uint16) * ((x.view(np.uint16) >> 15) == 0)).view(x.dtype)]
     if engine == PACK:

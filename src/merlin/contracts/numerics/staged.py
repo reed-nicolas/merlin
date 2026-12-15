@@ -2,14 +2,14 @@
 
 from hashlib import sha256
 
-from merlin.common.digest import canonical_sha256
-
 UNARY = {"exp", "recip", "sqrt", "square"}
 BINARY = {"add", "sub", "mul", "max"}
 REDUCE = {"row_sum", "row_max"}
 
 
 def digest(design, mapping):
+    from merlin.common.digest import canonical_sha256
+
     row = design.software["mappings"][mapping]
     return canonical_sha256({"mapping": row, "reduction": design.numerics["reductions"][row["reduction"]],
                              "formats": design.numerics["formats"], "isa": canonical_sha256(design.isa)})

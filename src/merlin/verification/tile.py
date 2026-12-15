@@ -66,7 +66,7 @@ def _evaluate(designs, signatures, tables, op, env):
             if array.dtype != storage_dtype(str(v.type.element_type)) or array.shape != v.type.get_shape():
                 raise ReferenceError("tile operand differs from the reference ABI")
         exponent = op.attributes["exponent"].value.data if fixed else None
-        return evaluate(design, mapping, arrays, exponent)
+        return evaluate(design, mapping, arrays, exponent, tables=tables)
     signature = signatures[unit].get(mapping)
     if signature is None or len(op.operands) not in ((2, 3) if signature.seeded else (2,)) or len(op.results) != 1:
         raise ReferenceError(f"{unit}.{mapping} has no executable reference for this tile form")

@@ -42,6 +42,10 @@ The emitted scalar record has `name`, `arguments`, `result` and `expression`, th
 
 `load_design(path)` assembles the Gemmini spec shipped with the checkout and parses portable declarations as data. `write_design(design, fresh_path)` exports the public format as a flat directory, including configuration when present. The semantic digest covers all resolved views and configuration data. The file hashes identify the public inputs used by the compiler.
 
+## Unary BF16 tiles
+
+A tile function with `algorithm = "bf16_lookup"` and a lowercase `sha256` digest maps one BF16 tile to another of the same shape. The evaluator requires the table under the function name in `tables`. Each input word indexes one of 65,536 little-endian BF16 words. The digest covers all output bits, including signed zeros and nonfinite encodings.
+
 ## Bound row reductions
 
 A mapping with `operation = "row_reduction"` declares `axis = -1`, a positive `max_width`, a numerical `reduction`, and the ordered instruction `stages`. Each stage has its arithmetic role, instruction ID and empty controls. The input and output are dense tensors of identical positive static shape. See [the instruction bindings](../examples/designs/atlas/spec/public/sw.py) and [the corresponding arithmetic](../examples/designs/atlas/spec/public/nums.py).
