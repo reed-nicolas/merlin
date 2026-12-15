@@ -87,9 +87,9 @@ Branch-and-bound prunes partial placements whose lower bound reaches the incumbe
 
 The design draws on the full-model source pinned in `sources.lock.json`. Its `xdsl_dialects/lowering/output_fusion.py` records exact fusion cuts and refusals, and `perf/global_planner.py` defines evidence-backed whole-program bounds. This implementation operates on the clean branch's legal `merlin_iface` alternatives. Its serial cost adapter is applicable when the target can justify that accounting.
 
-## Window selection
+## Single-exit patterns
 
-A backend can pass verified single-exit groups to `apply_patterns`, which checks that intermediate results stay inside each group and preserves the original exit indices. Add `window` to `placement.automatic.fusion.prefer` to prefer declared window groups over separate operations.
+A backend can pass verified single-exit groups to `apply_patterns`, which checks that intermediate results stay inside each group and preserves the original exit indices. List `window` or `epilogue` in `placement.automatic.fusion.prefer` to prefer verified windows or producer and output-operation groups over separate operations. The backend supplies the corresponding parameter on each legal alternative.
 
 ## Connected bound tiles
 

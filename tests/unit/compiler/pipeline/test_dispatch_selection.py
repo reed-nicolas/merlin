@@ -311,7 +311,8 @@ print(json.dumps(dict(schema="merlin.dispatch_measurement.v1", trial_sha256="0"*
         lower(FIXTURE, [DESIGN], PLAN, dispatch_runner=DispatchRunner(runner, budget=1, repeats=1))
 
 
-def test_private_groups_keep_exit_positions_and_respect_policy():
+@pytest.mark.parametrize("feature", ["window", "epilogue"])
+def test_private_groups_keep_exit_positions_and_respect_policy(feature):
     from merlin.compiler.frontend import ir
     from merlin.compiler.placement.automatic import apply_patterns
 
@@ -324,12 +325,12 @@ def test_private_groups_keep_exit_positions_and_respect_policy():
       }
     }""")
     block = ir.entry_function(module).body.block
-    groups = [{"ops": indices, "parameters": {"window": True}} for indices in ([0, 1], [0, 1, 2])]
-    policy = {"prefer": ["window"]}
+    groups = [{"ops": indices, "parameters": {feature: True}} for indices in ([0, 1], [0, 1, 2])]
+    policy = {"prefer": [feature]}
     indexed, placement = apply_patterns(block, DESIGN, groups, policy)
     assert [i for i, _ in indexed] == [2, 3]
     assert placement.regions == [(DESIGN.name, groups[1], ["op0", "op1", "op2"])]
     indexed, placement = apply_patterns(block, DESIGN, groups, {})
     assert list(indexed) == list(enumerate(block.ops)) and not placement.regions
     with pytest.raises(PlacementError, match="private"):
-        apply_patterns(block, DESIGN, [{"ops": [0, 2], "parameters": {"window": True}}], policy)
+        apply_patterns(block, DESIGN, [{"ops": [0, 2], "parameters": {feature: True}}], policy)
