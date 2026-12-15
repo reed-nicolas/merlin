@@ -34,9 +34,8 @@ def tile_chains(design, ops, bound):
             if branch:
                 branch_exits.append((previous, results[0]))
             mappings.append(mapping)
-            if complete and end != len(ops) - 1 - int(ops[-1].name == "func.return"):
-                continue
-            if mapping in rules["exits"] and len(ops[end].results) == 1:
+            eligible = not complete or end == len(ops) - 1 - int(ops[-1].name == "func.return")
+            if eligible and mapping in rules["exits"] and len(ops[end].results) == 1:
                 indices = list(range(start, end + 1))
                 yield {"ops": indices, "mapping": first, "exit": None,
                        "parameters": {"chain": list(mappings)},

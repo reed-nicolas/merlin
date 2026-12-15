@@ -625,3 +625,59 @@ def test_join_cannot_also_be_an_ordinary_transition(conflict):
             rules["next"]["feature_mul"] = ["vpu_relu"]
     with pytest.raises(ValueError, match="join"):
         design.validate()
+
+
+@pytest.mark.parametrize("interface", [False, True])
+def test_program_only_join_cannot_start_another_projection(tmp_path, interface):
+    import subprocess
+    import sys
+    from xdsl.dialects import func
+    from merlin.compiler.discovery.tile_chain import tile_chains
+    from merlin.compiler.interface.materialize import _chain, stamp
+    from merlin.compiler.interface.tiles import tile_op
+
+    example = Path(__file__).resolve().parents[4] / "examples/designs/atlas/experiments/join.py"
+    subprocess.run([sys.executable, example, tmp_path / "spec"], check=True)
+    design = load_design(tmp_path / "spec")
+    design.software["tile_chains"]["program_only"].append("vpu_quantize_static")
+    design.validate()
+    _, text, _ = _packed_product(design)
+    module = ir.parse(text)
+    function = ir.entry_function(module)
+    block = function.body.block
+    for op in reversed(list(block.ops)):
+        block.erase_op(op)
+
+    def project(exponent):
+        pack = tile_op(design, "vpu_quantize_static", block.args[:1], exponent=exponent)
+        linear = tile_op(design, "mxu1_scaled_bias", [*pack.results, *block.args[1:]])
+        block.add_ops([pack, linear])
+        return linear.results[0]
+
+    left, right = project(-1), project(2)
+    join = tile_op(design, "vpu_mul", [right, left])
+    block.add_op(join)
+    if not interface:
+        def discover():
+            ops = list(block.ops)
+            bound = {i: {k: op.attributes[k].data for k in ("unit", "mapping")} for i, op in enumerate(ops[:-1])}
+            return [row["ops"] for row in tile_chains(design, ops, bound)]
+
+        block.add_op(func.ReturnOp(left, *join.results))
+        assert discover() == [list(range(5))]
+        block.erase_op(block.last_op)
+        block.add_op(func.ReturnOp(left, *join.results, project(0)))
+        assert discover() == []
+        return
+
+    outputs = [left, *join.results, project(0)]
+    members = list(block.ops)
+    dispatch = _chain(design.name, [f"op{i}" for i in range(len(members))], members, outputs, {})
+    for op in reversed(members):
+        block.erase_op(op)
+    block.add_ops([dispatch, func.ReturnOp(*dispatch.results)])
+    function.update_function_type()
+    stamp(module, "forward", {design.name: design.sha256})
+    module.verify()
+    with pytest.raises(InterfaceError, match="undeclared or disconnected tile chain"):
+        verify(module, [design])
