@@ -89,6 +89,8 @@ The design draws on the full-model source pinned in `sources.lock.json`. Its `xd
 
 ## Single-exit patterns
 
+For an epilogue, declare the ordered producer operation classes and their operand ports on the exit, the exit class and required attributes, and the mapping and parameters. Pass these to `compiler.discovery.epilogue_regions` with the block operations including the terminator. Merlin finds consecutive producers, checks each single-use edge and the live exit, and calls the backend's `admit` on the matched operations for arithmetic and physical checks. Only admitted groups receive operation indices.
+
 A backend can pass verified single-exit groups to `apply_patterns`, which checks that intermediate results stay inside each group and preserves the original exit indices. List `window` or `epilogue` in `placement.automatic.fusion.prefer` to prefer verified windows or producer and output-operation groups over separate operations. The backend supplies the corresponding parameter on each legal alternative.
 
 ## Connected bound tiles

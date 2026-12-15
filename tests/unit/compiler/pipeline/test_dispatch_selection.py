@@ -334,3 +334,43 @@ def test_private_groups_keep_exit_positions_and_respect_policy(feature):
     assert list(indexed) == list(enumerate(block.ops)) and not placement.regions
     with pytest.raises(PlacementError, match="private"):
         apply_patterns(block, DESIGN, [{"ops": [0, 2], "parameters": {feature: True}}], policy)
+
+
+def test_epilogue_discovery_requires_private_edges_and_backend_admission():
+    from xdsl.dialects.arith import AddiOp, MuliOp
+    from xdsl.dialects.builtin import StringAttr
+    from merlin.compiler.discovery import epilogue_regions
+    from merlin.compiler.frontend import ir
+    from merlin.compiler.placement.automatic import apply_patterns
+
+    module = ir.parse("""builtin.module {
+      func.func @forward(%x: i32) -> i32 {
+        %a = arith.muli %x, %x : i32
+        %b = arith.muli %x, %x : i32
+        %c = arith.addi %a, %b : i32
+        %d = arith.muli %c, %a : i32
+        %e = arith.muli %x, %x : i32
+        %f = arith.addi %d, %e : i32
+        func.return %f : i32
+      }
+    }""")
+    block = ir.entry_function(module).body.block
+    ops = list(block.ops)
+    for i in (2, 5):
+        ops[i].attributes["kind"] = StringAttr("sum")
+    pattern = dict(producers=((MuliOp, 0), (MuliOp, 1)), exit_op=AddiOp, attributes={"kind": StringAttr("sum")},
+                   mapping="pair", parameters={"epilogue": "sum"})
+    admitted = []
+
+    def admit(*group):
+        admitted.append(group)
+        return True
+
+    groups = list(epilogue_regions(ops, **pattern, admit=admit))
+    assert admitted == [tuple(ops[3:6])]
+    assert groups == [dict(ops=[3, 4, 5], mapping="pair", parameters={"epilogue": "sum"})]
+    indexed, _ = apply_patterns(block, DESIGN, groups, {"prefer": ["epilogue"]})
+    assert [i for i, _ in indexed] == [0, 1, 2, 5, 6]
+    assert not list(epilogue_regions(ops, **pattern, admit=lambda *_: False))
+    for change in (dict(producers=((MuliOp, 1), (MuliOp, 0))), dict(attributes={"kind": StringAttr("other")})):
+        assert not list(epilogue_regions(ops, **(pattern | change), admit=lambda *_: True))

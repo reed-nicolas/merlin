@@ -39,3 +39,22 @@ def discover(design, text, *, limit=256, regions_only=False):
                      if (witness := readout_witness(design, region)) is not None],
     }
     return report
+
+
+def epilogue_regions(ops, *, producers, exit_op, attributes, mapping, parameters, admit):
+    """Find adjacent single-use producers feeding declared operand ports of a live exit."""
+    if not producers or any(type(port) is not int or port < 0 for _, port in producers):
+        raise ValueError("an epilogue needs producers with nonnegative operand indices")
+    for end in range(len(producers), len(ops) - 1):
+        exit_ = ops[end]
+        if (not isinstance(exit_, exit_op) or len(exit_.results) != 1 or not exit_.results[0].uses
+                or any(exit_.attributes.get(k) != v for k, v in attributes.items())):
+            continue
+        start = end - len(producers)
+        inputs = ops[start:end]
+        if any(not isinstance(op, kind) or len(op.results) != 1 or not op.results[0].has_one_use()
+               or port >= len(exit_.operands) or exit_.operands[port] is not op.results[0]
+               for op, (kind, port) in zip(inputs, producers, strict=True)):
+            continue
+        if admit(*inputs, exit_):
+            yield dict(ops=list(range(start, end + 1)), mapping=mapping, parameters=parameters)
