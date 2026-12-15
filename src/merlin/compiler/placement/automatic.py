@@ -178,3 +178,29 @@ def apply_patterns(block, design, regions, fusion):
                        groups, plan, baseline, None, None, [])
     internal = {i for _, region, _ in placement.regions for i in region["ops"][:-1]}
     return [(i, op) for i, op in enumerate(ops) if i not in internal], placement
+
+
+def input_permutations(ops, declarations):
+    """Match transpose structure, private uses, and declared axes at consumer ports.
+
+    The caller must verify the transpose body and the consumer's semantics
+    before submitting the group for placement.
+    """
+    indices = {op: i for i, op in enumerate(ops)}
+    for i, consumer in enumerate(ops):
+        if consumer.name not in declarations:
+            continue
+        port, axes = declarations[consumer.name]
+        if not 0 <= port < len(consumer.operands):
+            continue
+        value = consumer.operands[port]
+        transpose = value.owner
+        if (transpose not in indices or transpose.name != "linalg.transpose" or not value.has_one_use()
+                or tuple(transpose.permutation.iter_values()) != axes):
+            continue
+        dest, = transpose.outputs
+        if (dest.owner not in indices or dest.owner.name != "tensor.empty" or dest.owner.operands
+                or not dest.has_one_use() or not indices[dest.owner] < indices[transpose] < i):
+            continue
+        yield dict(ops=[indices[dest.owner], indices[transpose], i], mapping=consumer.name,
+                   parameters={"input_permutation": {"operand": port, "axes": list(axes)}})

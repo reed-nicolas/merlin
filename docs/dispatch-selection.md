@@ -98,3 +98,7 @@ A design can describe legal chains in `sw.tile_chains`. The `starts` and `exits`
 Each chain alternative covers consecutive bound sites of one unit. Every intermediate result has exactly one use in the next tile. A declared exit requires every result of the last tile to be used and yields all of them in order. The plan can prefer this schedule with `placement.automatic.fusion.prefer = ["chain"]`. The alternative's `members` are the ordered singleton IDs used by `selected_edges`, so two results of one producer remain distinguishable. The usual cover and selection replay checks apply.
 
 A selected chain becomes one `merlin_iface.dispatch` with `schedule = "chain"`. Its body contains the ordered `merlin_iface.tile` operations and a yield. Reuse analysis follows the original SSA values through arguments and yields, keeping tile ordinals and candidate IDs stable for the same program. The compiler must acknowledge physical retention separately.
+
+## Consumer input permutations
+
+A backend can declare a consumer operand index and its accepted permutation axes to `input_permutations`. Discovery requires a fresh static destination and private transpose. Check the typed source, numerical contract, and physical implementation before passing these candidates to `apply_patterns`. Include `input_permutation` in `placement.automatic.fusion.prefer` to select the group at the consumer's original index.
