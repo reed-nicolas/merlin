@@ -609,3 +609,19 @@ def test_projection_join_preserves_edges_and_live_results(tmp_path, live):
     design.software["tile_chains"]["joins"]["vpu_mul"] = "absent"
     with pytest.raises(ValueError, match="tile chains"):
         design.validate()
+
+
+@pytest.mark.parametrize("conflict", ["starts", "successor", "predecessor"])
+def test_join_cannot_also_be_an_ordinary_transition(conflict):
+    design = load_design(Path(__file__).resolve().parents[4] / "examples/designs/atlas/spec")
+    rules = design.software["tile_chains"]
+    rules["joins"] = {"feature_mul": "mxu1_scaled_bias"}
+    if conflict != "successor":
+        for name in ("rms_norm", "softmax", "softmax_rne"):
+            del rules["next"][name]
+        if conflict == "starts":
+            rules["starts"].append("feature_mul")
+        else:
+            rules["next"]["feature_mul"] = ["vpu_relu"]
+    with pytest.raises(ValueError, match="join"):
+        design.validate()

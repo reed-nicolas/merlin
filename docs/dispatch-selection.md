@@ -106,6 +106,6 @@ A selected chain becomes one `merlin_iface.dispatch` with `schedule = "chain"`. 
 
 Run `python examples/designs/atlas/experiments/gelu_chain.py out/gelu` to export a design that permits an adjacent scaled product, BF16 GELU, and static quantizer. Each product consumes both results of its own quantizer. The evaluator takes the verified 65,536-word table under `gelu_tanh`. The ordinary design and its saved plans retain their identities.
 
-An optional `joins` dictionary maps a binary exit to the required exit mapping of both shared-input branches. The two operands must be the distinct branch results, in source order. Either intermediate can also escape. A join ends the chain. Discovery and interface verification check the same rule.
+An optional `joins` dictionary maps a binary exit to the required exit mapping of both shared-input branches. The two operands must be the distinct branch results, in source order. Either intermediate can also escape. A join ends the chain. Its mapping cannot occur in `starts` or on either side of `next`. Discovery and interface verification check the same rule.
 
 Run `python examples/designs/atlas/experiments/join.py out/join` to export the example. Two quantizers read the same input, each feeds a scaled projection, and a dense BF16 multiply joins the projections. The `bf16_mul_rne` tile function multiplies corresponding elements of two BF16 tiles of the same shape and rounds to BF16 with ties to even.

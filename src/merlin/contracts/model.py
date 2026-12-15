@@ -111,6 +111,10 @@ class Design:
                         not isinstance(item, str) or item not in mappings for item in items)
                         for items in (rules["starts"], rules["exits"], *rules["next"].values()))):
                 raise ValueError("tile chains require declared start, transition and exit mappings")
+            joins = rules.get("joins", {}).keys()
+            if (joins & set(rules["starts"]) or joins & rules["next"].keys()
+                    or any(joins & set(items) for items in rules["next"].values())):
+                raise ValueError("tile joins must be terminal and cannot be ordinary transitions")
         if len(targets) != 1:
             raise ValueError("the four views describe different targets")
         if not isinstance(self.software["configuration"], dict) or not self.software["configuration"]:
