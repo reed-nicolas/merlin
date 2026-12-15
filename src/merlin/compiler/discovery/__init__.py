@@ -2,7 +2,7 @@
 
 from merlin.compiler.frontend import ir
 
-from .contraction import dispatch_candidates
+from .contraction import dispatch_candidates, finite_bf16_readouts
 from .convolution_window import direct_regions
 from .dispatch_proof import dispatch_evidence
 from .finite_dot import finite_dot_candidates

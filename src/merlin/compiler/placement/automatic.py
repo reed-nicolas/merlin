@@ -165,8 +165,7 @@ def apply_patterns(block, design, regions, fusion):
                 or members != sorted(set(members))
                 or members[0] < 0 or members[-1] >= len(ops) - 1):
             raise PlacementError("a pattern requires ordered non-terminator operations")
-        inside = {child for i in members for child in ops[i].walk()}
-        if any(use.operation not in inside for i in members[:-1] for v in ops[i].results for use in v.uses):
+        if not ir.private_intermediates([ops[i] for i in members]):
             raise PlacementError("pattern intermediates must be private")
         indices.update(members)
         groups.append((design.name, region))

@@ -98,3 +98,13 @@ A design can describe legal chains in `sw.tile_chains`. The `starts` and `exits`
 Each chain alternative covers consecutive bound sites of one unit. Every intermediate result has exactly one use in the next tile. A declared exit requires every result of the last tile to be used and yields all of them in order. The plan can prefer this schedule with `placement.automatic.fusion.prefer = ["chain"]`. The alternative's `members` are the ordered singleton IDs used by `selected_edges`, so two results of one producer remain distinguishable. The usual cover and selection replay checks apply.
 
 A selected chain becomes one `merlin_iface.dispatch` with `schedule = "chain"`. Its body contains the ordered `merlin_iface.tile` operations and a yield. Reuse analysis follows the original SSA values through arguments and yields, keeping tile ordinals and candidate IDs stable for the same program. The compiler must acknowledge physical retention separately.
+
+## Finite BF16 readouts
+
+A backend can supply admitted producers that check for finite BF16 results before widening and authenticated casts bound to their original source values.
+Declare a `bf16.raw` readout and an `fp32.raw` application result. The design's numerical policy must preserve the BF16 bits in FP32 bits 31 through 16 (`conversion_contract.bf16_readout`).
+Supply each producer as `(prefix, RAW_BF16_WIDEN)`. This contract in `merlin.contracts.numerics.readout` places the original word in the high half and zeros the low half. The two result types alone do not prove this conversion.
+Discovery (`finite_bf16_readouts`) requires a single SSA use by an identity-indexed truncation back to BF16. Every intermediate, including the producer's supplied prefix, must have all its readers inside the group. Only the cast result may escape.
+This round trip preserves every finite word, including signed zeros and subnormals.
+Pass the proved regions to `apply_patterns` and list `readout` in `placement.automatic.fusion.prefer` to select this exit.
+The backend keeps its finite check before the store. A declined alternative leaves the producer and conversion separate.

@@ -6,9 +6,22 @@ import struct
 from .recipes import ACTIVATION_OBSERVERS, recipe  # Published import path.
 
 SCALED = ["convert_f32_rne", "multiply_f32_rne", "round_even", "saturate"]
-
-
 INTEGER_SHIFTS = (["right_shift_rne", "saturate"], ["right_shift_half_up", "saturate"])
+RAW_BF16_WIDEN = "bf16-to-f32-raw-shift-v1"
+
+
+def widens_bf16_exactly(design, mapping):
+    """Require a typed BF16 readout and a bit-preserving numerical policy."""
+    result = design.software["mappings"].get(mapping, {}).get("result", {})
+    contracts = design.numerics.get("policy", {}).get("conversion_contract", {})
+    return (
+        isinstance(result, dict) and isinstance(contracts, dict)
+        and result.get("readout") == {"dtype": "bf16.raw", "bits": 16}
+        and result.get("application") == {"dtype": "fp32.raw", "bits": 32}
+        and contracts.get("bf16_readout") == {
+            "result": "fp32.raw", "rule": "preserve BF16 bits in FP32 bits 31:16"
+        }
+    )
 
 
 def _tolerance(value):

@@ -62,6 +62,12 @@ def entry_function(module: ModuleOp) -> Any:
     return functions[0]
 
 
+def private_intermediates(group):
+    """Only the final operation may have readers outside the group."""
+    inside = {child for op in group for child in op.walk()}
+    return all(use.operation in inside for op in group[:-1] for value in op.results for use in value.uses)
+
+
 def element_type(value_type: Any) -> str | None:
     return str(value_type.element_type) if isinstance(value_type, TensorType) else None
 

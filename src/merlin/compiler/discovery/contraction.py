@@ -5,7 +5,7 @@ from itertools import product
 
 from merlin.compiler.frontend import ir
 from merlin.contracts.numerics.arithmetic import signed_bounds, signed_dot_derivation
-from merlin.contracts.numerics.readout import SCALED
+from merlin.contracts.numerics.readout import RAW_BF16_WIDEN, SCALED, widens_bf16_exactly
 
 
 def _const(value):
@@ -412,3 +412,48 @@ def _report(design, regions, plans, complete, limit, refusals):
         "partition_limit": limit,
         "device_execution": "unverified",
     }
+
+
+def finite_bf16_readouts(design, mapping, ops, producers, casts):
+    """Match checked finite BF16 words widened exactly to FP32 and narrowed once.
+
+    Each producer supplies its prefix and the exact widening contract. Only
+    the final cast may escape. RAW_BF16_WIDEN shifts the raw word left by 16.
+    """
+    from xdsl.dialects.builtin import TensorType, bf16, f32
+    from xdsl.ir.affine import AffineMap
+
+    if not widens_bf16_exactly(design, mapping):
+        return
+    indices = {op: i for i, op in enumerate(ops)}
+    for producer, (members, conversion) in producers.items():
+        if (conversion != RAW_BF16_WIDEN or len(producer.results) != 1
+                or not producer.results[0].has_one_use()):
+            continue
+        value = producer.results[0]
+        cast = next(iter(value.uses)).operation
+        if (casts.get(cast) is not value or cast.name != "linalg.generic" or cast.library_call is not None
+                or tuple(cast.inputs) != (value,) or len(cast.outputs) != 1 or len(cast.results) != 1
+                or not isinstance(value.type, TensorType)):
+            continue
+        shape = value.type.get_shape()
+        identity = AffineMap.identity(len(shape))
+        dest = cast.outputs[0]
+        body = cast.body.block
+        if (value.type != TensorType(f32, shape) or dest.type != TensorType(bf16, shape)
+                or cast.results[0].type != dest.type or not cast.results[0].uses
+                or getattr(dest.owner, "name", None) != "tensor.empty" or not dest.has_one_use()
+                or tuple(m.data for m in cast.indexing_maps) != (identity, identity)
+                or len(cast.iterator_types) != len(shape) or any(i.data.value != "parallel" for i in cast.iterator_types)
+                or tuple(op.name for op in body.ops) != ("arith.truncf", "linalg.yield")
+                or tuple(arg.type for arg in body.args) != (f32, bf16) or body.first_op.results[0].type != bf16
+                or tuple(body.first_op.operands) != (body.args[0],)
+                or tuple(body.last_op.operands) != tuple(body.first_op.results)):
+            continue
+        group = (*members, producer, dest.owner, cast)
+        if (len(set(group)) != len(group) or any(op not in indices for op in group)
+                or any(indices[op] >= indices[cast] for op in group[:-1])
+                or indices[cast] == len(ops) - 1 or not ir.private_intermediates(group)):
+            continue
+        yield {"ops": sorted(indices[op] for op in group), "mapping": mapping,
+               "parameters": {"readout": "finite_bf16"}}
