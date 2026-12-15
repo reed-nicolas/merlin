@@ -103,3 +103,5 @@ merlin design inspect out/shared-input
 ```
 
 A selected chain becomes one `merlin_iface.dispatch` with `schedule = "chain"`. Its body contains the ordered bound tiles or row reductions and a yield. The yield returns observable intermediates in definition order followed by the final result. Row reductions require their selected design for verification. Reuse analysis follows the original SSA values through arguments and yields, keeping tile ordinals and candidate IDs stable for the same program. The compiler must acknowledge physical retention separately.
+
+Run `python examples/designs/atlas/experiments/gelu_chain.py out/gelu` to export a design that permits an adjacent scaled product, BF16 GELU, and static quantizer. Each product consumes both results of its own quantizer. The evaluator takes the verified 65,536-word table under `gelu_tanh`. The ordinary design and its saved plans retain their identities.

@@ -512,3 +512,39 @@ def test_branch_requires_declared_shared_operand(projection_product):
     rules["shared_input"] = ["vpu_relu"]
     with pytest.raises(ValueError, match="tile chains"):
         design.validate()
+
+
+def test_packed_gelu_chain_keeps_both_scale_edges(tmp_path):
+    import subprocess
+    import sys
+    from xdsl.dialects import builtin, func
+    from xdsl.ir import Block, Region
+    from merlin.compiler.interface.tiles import tile_op
+
+    example = Path(__file__).resolve().parents[4] / "examples/designs/atlas/experiments/gelu_chain.py"
+    subprocess.run([sys.executable, example, tmp_path / "spec"], check=True)
+    design = load_design(tmp_path / "spec")
+    bf = builtin.TensorType(builtin.bf16, (32, 32))
+    types = [bf] + [builtin.TensorType(builtin.i8, (32, 32)), builtin.TensorType(builtin.i32, (32, 1)),
+                    builtin.TensorType(builtin.bf16, (32,))] * 2
+    block = Block(arg_types=types)
+    pack, product = "vpu_quantize_static", "mxu1_scaled_bias"
+    names = [pack, product, "vpu_gelu_tanh", pack, product]
+    values = block.args[:1]
+    for name, extra in zip(names, [[], block.args[1:4], [], [], block.args[4:]], strict=True):
+        op = tile_op(design, name, [*values, *extra], exponent=0 if name == pack else None, source=True)
+        block.add_op(op)
+        values = op.results
+    block.add_op(func.ReturnOp(*values))
+    module = builtin.ModuleOp([func.FuncOp("forward", (types, [bf]), Region(block))])
+    plan = {"schema": "merlin.plan", "placement": {"automatic": {"fusion": {"prefer": ["chain"]}}}}
+    prepared = FrontendProgram.from_prepared_ir("forward", ir.print_generic(module))
+    recipes = [reference_recipe(design, key) for key in dict.fromkeys(names)]
+    result = lower_prepared(prepared, [design], plan, tile_recipe=recipes)
+    assert result.text.count('"merlin_iface.dispatch"') == 1
+    assert [e["value"] for e in result.dispatch_search["selected_edges"]] == [
+        "op:0:0", "op:0:1", "op:1:0", "op:2:0", "op:3:0", "op:3:1"]
+    dispatch, _ = ir.entry_function(ir.parse(result.text)).body.block.ops
+    *members, end = dispatch.regions[0].block.ops
+    assert [m.attributes["mapping"].data for m in members] == names
+    assert tuple(end.operands) == tuple(members[-1].results)
