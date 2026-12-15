@@ -548,3 +548,64 @@ def test_packed_gelu_chain_keeps_both_scale_edges(tmp_path):
     *members, end = dispatch.regions[0].block.ops
     assert [m.attributes["mapping"].data for m in members] == names
     assert tuple(end.operands) == tuple(members[-1].results)
+
+
+@pytest.mark.parametrize("live", [False, True])
+def test_projection_join_preserves_edges_and_live_results(tmp_path, live):
+    import subprocess
+    import sys
+    from xdsl.dialects import func
+    import numpy as np
+    from merlin.compiler.interface.tiles import tile_op
+    from merlin.verification import reference
+    from merlin.verification.tile import evaluator, exact_words
+
+    example = Path(__file__).resolve().parents[4] / "examples/designs/atlas/experiments/join.py"
+    subprocess.run([sys.executable, example, tmp_path / "spec"], check=True)
+    design, text, recipes = _packed_product(load_design(tmp_path / "spec"))
+    module = ir.parse(text)
+    function = ir.entry_function(module)
+    block = function.body.block
+    pack, left, relu, ret = block.ops
+    block.erase_op(ret)
+    block.erase_op(relu)
+    second = tile_op(design, "vpu_quantize_static", pack.operands, exponent=2, source=True)
+    right = tile_op(design, "mxu1_scaled_bias", [*second.results, *block.args[1:]], source=True)
+    join = tile_op(design, "vpu_mul", [*right.results, *left.results], source=True)
+    block.add_ops([second, right, join, func.ReturnOp(*join.results, *(left.results if live else []))])
+    function.update_function_type()
+    recipes.append(reference_recipe(design, "vpu_mul"))
+    prepared = FrontendProgram.from_prepared_ir("forward", ir.print_generic(module))
+
+    def lower(supports=None, **options):
+        plan = {"schema": "merlin.plan", "placement": {"automatic": options}}
+        return lower_prepared(prepared, [design], plan, tile_recipe=recipes, supports_region=supports)
+
+    placed = lower(fusion={"prefer": ["chain"]})
+    search = placed.dispatch_search
+    assert len(search["selected"]) == 1
+    assert [e["value"] for e in search["selected_edges"]] == [
+        "op:0:0", "op:0:1", "op:2:0", "op:2:1", "op:3:0", "op:1:0"]
+    assert lower(selections={search["program_key"]: search["selected"]}).text == placed.text
+    split = lower(lambda r: len(r["ops"]) < 5, fusion={"prefer": ["chain"]})
+    assert len(split.dispatch_search["selected"]) == 2
+    assert len(split.dispatch_search["selected_edges"]) == 6
+    result = ir.parse(placed.text)
+    dispatch, ret = ir.entry_function(result).body.block.ops
+    assert tuple(ret.operands) == tuple(reversed(dispatch.results))
+    assert verify(result, [design])["dispatches"] == {design.name: 1}
+    _, a, _, b, mul, end = dispatch.regions[0].block.ops
+    assert list(end.operands) == ([*a.results, *mul.results] if live else list(mul.results))
+    dtype = reference.storage_dtype("bf16")
+    data = [np.full((32, 32), 1 / 32, dtype), np.full((32, 32), 0x38, np.int8),
+            np.zeros((32, 1), np.int32), np.full(32, 2, dtype)]
+    outputs = reference.evaluate(reference.parse(placed.text), data, evaluate_bound=evaluator([design]))
+    for out, expected in zip(outputs, [6, 3] if live else [6], strict=True):
+        assert exact_words(out, np.full((32, 32), expected, dtype))
+    assert tuple(mul.operands) == (*b.results, *a.results)
+    mul.operands = [*b.results, *b.results]
+    with pytest.raises(InterfaceError, match="disconnected"):
+        verify(result, [design])
+    design.software["tile_chains"]["joins"]["vpu_mul"] = "absent"
+    with pytest.raises(ValueError, match="tile chains"):
+        design.validate()
