@@ -377,6 +377,9 @@ def verify_chain(dispatch, inner, digest, designs):
             or not yielded or yielded != ordered or yielded[-1:] != tuple(tiles[-1].results)
             or "retain" in dispatch.attributes):
         raise InterfaceError("a tile chain must yield its live results in definition order")
+    joins = design.software.get("tile_chains", {}).get("joins", {}) if design else {}
+    if getattr(tiles[-1].attributes.get("mapping"), "data", None) in joins:
+        selected.update(tiles[-1].operands)
     available = set(dispatch.regions[0].block.args)
     bound = {}
     for i, tile in enumerate(tiles):

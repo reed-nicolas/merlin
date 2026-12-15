@@ -6,6 +6,7 @@ import re
 PACK = "bf16_to_e4m3_rne_flush_saturate_i32_exponent"
 PRODUCT = "bf16_scale_pow2_add_bias_truncate"
 CLAMP = "bf16_clamp_sign_bit"
+MUL = "bf16_mul_rne"
 FEATURE_MUL = "bf16_last_axis_mul_rne"
 
 
@@ -52,6 +53,8 @@ def signature(design, mapping, operands=None):
                 or not re.fullmatch("[0-9a-f]{64}", engine["sha256"])):
             raise ValueError("invalid BF16 lookup digest")
         return [bf], [bf], False
+    if engine == MUL and set(row) == fields:
+        return [bf, bf], [bf], False
     if engine == CLAMP and set(row) == fields:
         return [bf], [bf], False
     if isinstance(engine, dict) and engine.get("algorithm") == PRODUCT and set(row) == fields | {"product"}:
@@ -71,7 +74,7 @@ def evaluate(design, mapping, arrays, exponent, *, tables=None):
     row = design.software["tile_operations"][mapping]
     engine = design.numerics["tile_functions"][row["function"]]
     x = arrays[0]
-    if engine == FEATURE_MUL:
+    if engine in (FEATURE_MUL, MUL):
         return [(x.astype(np.float32) * arrays[1].astype(np.float32)).astype(x.dtype)]
     if isinstance(engine, dict) and engine.get("algorithm") == "bf16_lookup":
         raw = (tables or {}).get(row["function"], b"")

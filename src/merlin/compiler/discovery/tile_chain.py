@@ -11,6 +11,7 @@ def tile_chains(design, ops, bound):
         if complete and start:
             continue
         mappings = [first]
+        branch_exits = []
         for end in range(start + 1, len(ops)):
             current = bound.get(end)
             if not current or current["unit"] != design.name:
@@ -24,8 +25,14 @@ def tile_chains(design, ops, bound):
             branch = (mapping == first and first in rules.get("shared_input", ())
                       and previous in rules["exits"] and len(results) == 1 and results[0].uses
                       and len(ops[end].operands) == 1 and tuple(ops[end].operands) == tuple(ops[start].operands))
-            if not (follows or branch):
+            required = rules.get("joins", {}).get(mapping)
+            joins = (required == previous and len(branch_exits) == 1 and branch_exits[0][0] == required
+                     and len(results) == 1 and len(ops[end].operands) == 2
+                     and set(ops[end].operands) == {branch_exits[0][1], results[0]})
+            if not (follows or branch or joins):
                 break
+            if branch:
+                branch_exits.append((previous, results[0]))
             mappings.append(mapping)
             if complete and end != len(ops) - 1 - int(ops[-1].name == "func.return"):
                 continue
@@ -34,3 +41,5 @@ def tile_chains(design, ops, bound):
                 yield {"ops": indices, "mapping": first, "exit": None,
                        "parameters": {"chain": list(mappings)},
                        "derivation": {"constituent_roots": indices}}
+            if joins:
+                break
