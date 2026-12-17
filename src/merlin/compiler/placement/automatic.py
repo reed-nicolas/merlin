@@ -150,7 +150,7 @@ def _replace_covers(components, requested):
             for item in component["options"][requested.get(site, component["baseline"])]]
 
 
-def apply_patterns(block, design, regions, fusion):
+def apply_patterns(block, design, regions, fusion, *, skip_shared=False):
     """Place proved single-exit alternatives and retain the original indices at their exits."""
     from merlin.compiler.frontend import ir
 
@@ -167,6 +167,8 @@ def apply_patterns(block, design, regions, fusion):
             raise PlacementError("a pattern requires ordered non-terminator operations")
         inside = {child for i in members for child in ops[i].walk()}
         if any(use.operation not in inside for i in members[:-1] for v in ops[i].results for use in v.uses):
+            if skip_shared:
+                continue
             raise PlacementError("pattern intermediates must be private")
         indices.update(members)
         groups.append((design.name, region))
