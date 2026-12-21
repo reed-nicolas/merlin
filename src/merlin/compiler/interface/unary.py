@@ -14,10 +14,11 @@ from merlin.common.digest import sha256_bytes
 from merlin.compiler.frontend import ir
 from merlin.compiler.interface import InterfaceError
 from merlin.compiler.lower.quant.anchored import Scalar
-from merlin.contracts.numerics.elementwise import BROADCAST, PREDICATES, ROWS, UNARY, table_operation
+from merlin.contracts.numerics.elementwise import BROADCAST, EXACT, PREDICATES, ROWS, UNARY, table_operation
 
 
-RESULTS = {"clear_negative_bf16": bf16, "scaled_e4m3_rne": Float8E4M3FNType()}
+RESULTS = {"clear_negative_bf16": bf16, "scaled_e4m3_rne": Float8E4M3FNType(),
+           "exponent_scaled_e4m3_rne": Float8E4M3FNType()}
 
 
 @dataclass(frozen=True)
@@ -56,7 +57,7 @@ def _pack(b, lane, scale):
     q = e(arith.AddiOp, q, e(arith.AndIOp, guard, tie))
     carry = e(arith.ExtUIOp, e(arith.CmpiOp, q, c(16), "eq"), i32)
     mantissa = e(arith.AndIOp, q, c(7))
-    adjusted = e(arith.AddiOp, e(arith.SubiOp, exponent, c(scale)), carry)
+    adjusted = e(arith.AddiOp, e(arith.SubiOp, exponent, c(scale) if type(scale) is int else scale), carry)
     magnitude = e(arith.OrIOp, e(arith.ShLIOp, e(arith.AddiOp, adjusted, c(7)), c(3)), mantissa)
     magnitude = e(arith.MinSIOp, magnitude, c(126))
     special = e(arith.CmpiOp, exponent, c(255), "eq")
@@ -67,6 +68,27 @@ def _pack(b, lane, scale):
                   e(arith.CmpiOp, adjusted, c(-6), "slt"))
     code = e(arith.SelectOp, e(arith.OrIOp, invalid, underflow), c(0), e(arith.OrIOp, sign, magnitude))
     return e(arith.BitcastOp, e(arith.TruncIOp, code, i8), RESULTS["scaled_e4m3_rne"])
+
+
+def _peak_exponent(source):
+    """Reduce a tile to floor(log2) of its largest finite magnitude, or the least i32 if it has none."""
+    result = TensorType(i32, (1, 1))
+    least = arith.ConstantOp(builtin.DenseIntOrFPElementsAttr(result, builtin.BytesAttr(b"\0\0\0\x80")))
+    block = Block(arg_types=[bf16, i32])
+    b = Scalar(block)
+    c, e = b.constant, b.emit
+    magnitude = e(arith.AndIOp, e(arith.ExtUIOp, e(arith.BitcastOp, block.args[0], i16), i32), c(0x7fff))
+    field = e(arith.ShRUIOp, magnitude, c(7))
+    # A subnormal has its leading one below bit 7.
+    leading = reduce(lambda x, k: e(arith.AddiOp, x, e(arith.ExtUIOp, e(
+        arith.CmpiOp, magnitude, c(1 << k), "uge"), i32)), range(1, 7), c(-133))
+    value = e(arith.SelectOp, e(arith.CmpiOp, field, c(0), "eq"), leading, e(arith.SubiOp, field, c(127)))
+    absent = e(arith.OrIOp, e(arith.CmpiOp, field, c(255), "eq"), e(arith.CmpiOp, magnitude, c(0), "eq"))
+    value = e(arith.SelectOp, absent, c(-1 << 31), value)
+    block.add_op(YieldOp(e(arith.MaxSIOp, block.args[1], value)))
+    maps = [AffineMapAttr(AffineMap.identity(2)), AffineMapAttr(AffineMap.from_callable(lambda i, j: (0, 0)))]
+    return least, GenericOp([source], [least.result], Region(block), maps,
+                            [IteratorTypeAttr.reduction()] * 2, [result])
 
 
 def _row(source, operation):
@@ -105,7 +127,7 @@ def _row(source, operation):
                             [IteratorTypeAttr.parallel()] * 2, [result])
 
 
-def emit(source, operation, *, scale_code=None, table=None):
+def emit(source, operation, *, scale_code=None, table=None, exponent=None):
     """Build the admitted lane body with no target instructions."""
     if not isinstance(source.type, TensorType) or source.type.element_type != bf16:
         raise InterfaceError("unary mapping requires a BF16 tensor input")
@@ -130,35 +152,50 @@ def emit(source, operation, *, scale_code=None, table=None):
         raise InterfaceError("unexpected unary table")
     if (operation in ROWS or operation in BROADCAST) and scale_code is None:
         return _row(source, operation)
+    if operation == "finite_peak_exponent" and scale_code is None:
+        return _peak_exponent(source)
+    live = operation == "exponent_scaled_e4m3_rne"
     if operation == "scaled_e4m3_rne":
         if type(scale_code) is not int or not 0 <= scale_code <= 255:
             raise InterfaceError("scaled E4M3 conversion requires an explicit E8M0 byte")
+    elif live:
+        if scale_code is not None or exponent is None or exponent.type != TensorType(i32, (1, 1)):
+            raise InterfaceError("live E4M3 conversion requires one signed tile exponent")
     elif operation != "clear_negative_bf16" or scale_code is not None:
         raise InterfaceError("invalid unary operation or scale parameter")
     element = RESULTS[operation]
     result = TensorType(element, shape)
     empty = tensor.EmptyOp([], result)
-    block = Block(arg_types=[bf16, element])
+    block = Block(arg_types=[bf16, *[i32] * live, element])
     builder = Scalar(block)
-    value = (_clear_negative(builder, block.args[0]) if scale_code is None
-             else _pack(builder, block.args[0], min(scale_code, 254)))
+    if live:
+        # The E8M0 byte saturates. The exponent operand itself is not changed.
+        clamped = builder.emit(arith.MinSIOp, builder.emit(arith.MaxSIOp, block.args[1], builder.constant(-127)),
+                               builder.constant(127))
+        value = _pack(builder, block.args[0], builder.emit(arith.AddiOp, clamped, builder.constant(127)))
+    else:
+        value = (_clear_negative(builder, block.args[0]) if scale_code is None
+                 else _pack(builder, block.args[0], min(scale_code, 254)))
     block.add_op(YieldOp(value))
-    generic = GenericOp([source], [empty.tensor], Region(block),
-                        [AffineMapAttr(AffineMap.identity(2))] * 2,
+    identity = AffineMapAttr(AffineMap.identity(2))
+    origin = AffineMapAttr(AffineMap.from_callable(lambda i, j: (0, 0)))
+    generic = GenericOp([source, *[exponent] * live], [empty.tensor], Region(block),
+                        [identity, *[origin] * live, identity],
                         [IteratorTypeAttr.parallel()] * 2, [result])
     return empty, generic
 
 
-def _body(argument, operation, scale, table=None):
-    block = Block(arg_types=[argument.type])
-    empty, op = emit(block.args[0], operation, scale_code=scale, table=table)
+def _body(types, operation, scale, table=None):
+    block = Block(arg_types=types)
+    exponent = block.args[1] if len(block.args) > 1 else None
+    empty, op = emit(block.args[0], operation, scale_code=scale, table=table, exponent=exponent)
     block.add_ops((empty, op, func.ReturnOp(op.results[0])))
     return block
 
 
 def match(block, operation):
     """Check the complete typed computation, allowing only provenance differences."""
-    if (len(block.args) != 1 or not isinstance(block.last_op, func.ReturnOp)
+    if (len(block.args) != 1 + (operation == "exponent_scaled_e4m3_rne") or not isinstance(block.last_op, func.ReturnOp)
             or len(block.last_op.operands) != 1):
         raise InterfaceError("expected a single-input single-result unary body")
     from merlin.compiler.interface.elementwise import lane_graph
@@ -171,7 +208,7 @@ def match(block, operation):
     if table_operation(operation):
         tables = [op.value.data.data for op in graph.walk() if isinstance(op, arith.ConstantOp)
                   and isinstance(op.value, builtin.DenseIntOrFPElementsAttr)]
-        if len(tables) == 1 and ir.same_typed_graph(_body(block.args[0], operation, None, tables[0]), graph):
+        if len(tables) == 1 and ir.same_typed_graph(_body(block.arg_types, operation, None, tables[0]), graph):
             return TableUnary(operation, block.args[0].type.get_shape(), sha256_bytes(tables[0]))
         raise InterfaceError("body differs from the named unary operation")
     if operation == "scaled_e4m3_rne":
@@ -183,10 +220,10 @@ def match(block, operation):
     for scale in dict.fromkeys(candidates):
         if scale is not None and not 0 <= scale <= 254:
             continue
-        expected = _body(block.args[0], operation, scale)
+        expected = _body(block.arg_types, operation, scale)
         if ir.same_typed_graph(expected, graph):
             return Unary(operation, block.args[0].type.get_shape(), scale,
-                         "exact" if BROADCAST.get(operation, operation) == "row_max_total" else "nearest_even")
+                         "exact" if operation in EXACT else "nearest_even")
     raise InterfaceError("unary body differs from its declared arithmetic")
 
 

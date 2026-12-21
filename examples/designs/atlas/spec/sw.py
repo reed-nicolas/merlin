@@ -47,6 +47,7 @@ class AtlasTarget:
                     MatrixCapability("MXU1", "anchored_dot", seeded=True))       # rounds once per instruction
         self.rows = {"row_sum": "VREDSUM_ROW_BF16", "row_max": "VREDMAX_ROW_BF16"}
         self.vector = {"relu": "VRELU", "pack_fp8": "VFP8PACK",
+                       "peak_exponent": "VREDMAX_BF16", "pack_scaled": "VFP8PACK",
                        "peak": self.rows["row_max"], "sum": self.rows["row_sum"],
                        "maximum": "VMAX_BF16", "subtract": "VSUB_BF16",
                        "scale": "VMUL_BF16", "bias": "VADD_BF16",
@@ -91,6 +92,10 @@ class AtlasTarget:
             "programming": {
                 "image_capacity": self.image_capacity(),
                 "independent_dispatches": True,
+                # A lane with a port of one of these types runs as one generated program, so its runs share no image.
+                "separate_port_types": ["i32"],
+                # A pack scaled at run time subtracts the exponent of the largest E4M3 binade from its peak exponent.
+                "scaled_pack_headroom": 8,
                 "ingress": "host_run_csr", "issue_order": "in_order", "hazard_policy": "software_scheduled",
                 "retirement": "scalar_issue_with_asynchronous_engine_completion",
                 "wait_instructions": list(self.wait_instructions),
