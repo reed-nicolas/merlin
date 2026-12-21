@@ -68,12 +68,77 @@ def test_direct_scalar_instruction_binds_one_operation_and_a_full_tile(spec):
     design = direct(["multiply"], "VPU_EXEC")
     source = witness(design, "vpu_scalar", "multiply", 64)
     assert PlacedProgram(source, design).contracts()[0]["elementwise"]["immediate_bits"] == 0x3f90
+    add = direct(["add"], "VPU_EXEC")
+    dispatch, = outlined.dispatches(ir.parse(witness(add, "vpu_scalar", "add", 64)))
+    assert len(dispatch.block.args) == 1 and dispatch.elementwise().immediate_bits == 0x3f90
     with pytest.raises(ValueError, match="complete declared tile"):
         witness(design, "vpu_scalar", "multiply", 63)
     with pytest.raises(ValueError, match="one operation"):
         direct(["add", "multiply"], "VPU_EXEC")
     with pytest.raises(ValueError, match="explicit instruction"):
         direct(["multiply"], "missing")
+
+
+@pytest.fixture
+def binary_spec(spec):
+    semantics = {"format": "bf16", "rounding": "truncate", "operations": ["add"]}
+    mapping = {"semantics": "sum", "columns": 8, "max_rows": 2, "instruction": {"id": "VPU_EXEC"}}
+    return replace(spec, numerics=spec.numerics | {"elementwise": {"sum": semantics}},
+                   software=spec.software | {"elementwise_mappings": {"sum": mapping}})
+
+
+@pytest.mark.parametrize("broadcast", [True, False])
+def test_truncating_add_preserves_both_inputs_and_rounds_in_f32(binary_spec, broadcast):
+    from merlin.compiler.interface.elementwise import emit_add
+
+    tile = builtin.TensorType(builtin.bf16, (2, 8))
+    rhs = builtin.TensorType(builtin.bf16, (8,)) if broadcast else tile
+    body = func.FuncOp("forward", ([tile, rhs], [tile]))
+    empty, add = emit_add(*body.args, rounding="truncate")
+    body.body.block.add_ops([empty, add, func.ReturnOp(*add.results)])
+    source = FrontendProgram.from_prepared_ir("sum", ir.print_generic(builtin.ModuleOp([body])))
+    plan = {"schema": "merlin.plan", "placement": {"automatic": {}}}
+    placed = lower_prepared(source, [binary_spec], plan, outlined=True)
+    module = ir.parse(placed.text)
+    dispatch, = outlined.dispatches(module)
+    assert tuple(dispatch.call.operand_types) == (tile, rhs)
+    assert dispatch.elementwise().rounding == "truncate"
+
+    # 1 - 2^-30 rounds back to 1 in f32. 1 + 3/512 distinguishes truncation from BF16 RNE.
+    x = [0x3f80, 0x3f80, 0x8000, 0x8000, 0x7f80, 0xff80, 0xffc1, 0x0001]
+    y = [0xb080, 0x3bc0, 0x8000, 0x0000, 0xff80, 0x3f80, 0x0000, 0x0001]
+    expected = [0x3f80, 0x3f80, 0x8000, 0x0000, 0x7fc0, 0xff80, 0x7fc0, 0x0002]
+    left = np.array([x, [0] * 8], dtype=np.uint16)
+    right = np.array(y if broadcast else [y, x], dtype=np.uint16)
+    inputs = [a.view(storage_dtype("bf16")) for a in (left, right)]
+    actual, = evaluate(module, inputs)
+    second = [0xb080, 0x3bc0, 0, 0, 0xff80, 0x3f80, 0, 1] if broadcast else [
+        0x3f80, 0x3f80, 0, 0, 0x7f80, 0xff80, 0x7fc0, 1]
+    np.testing.assert_array_equal(actual.view(np.uint16), [expected, second])
+
+
+def test_truncating_add_checks_the_rounding_and_row(binary_spec):
+    from merlin.compiler.interface.elementwise import emit_add
+
+    module = ir.parse(witness(binary_spec, "sum", "add", 2))
+    dispatch, = outlined.dispatches(module)
+    shift = next(op for op in dispatch.block.walk() if isinstance(op, arith.ShRUIOp))
+    shift.rhs.owner.properties["value"] = builtin.IntegerAttr(15, builtin.i32)
+    with pytest.raises(ValueError, match="declared arithmetic"):
+        outlined.verify(module, [binary_spec])
+    inner = next(op for op in dispatch.block.ops if isinstance(op, GenericOp)).body.block
+    for op in reversed(tuple(inner.ops)):
+        inner.erase_op(op)
+    plain = arith.AddfOp(*inner.args[:2])
+    inner.add_ops([plain, YieldOp(plain.result)])
+    with pytest.raises(ValueError, match="declared arithmetic"):
+        outlined.verify(module, [binary_spec])
+    wrong = Block(arg_types=[dispatch.block.args[0].type, builtin.TensorType(builtin.bf16, (2,))])
+    with pytest.raises(ValueError, match="matching tile or row"):
+        emit_add(*wrong.args, rounding="truncate")
+    with pytest.raises(ValueError, match="rounding"):
+        replace(binary_spec, numerics=binary_spec.numerics | {"elementwise": {
+            "sum": binary_spec.numerics["elementwise"]["sum"] | {"operations": ["multiply"]}}})
 
 
 def test_unary_dispatch_checks_the_lane_equation_and_instruction_policy():

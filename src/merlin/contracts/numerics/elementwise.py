@@ -20,7 +20,8 @@ def validate_elementwise(design, instructions):
         fmt = formats.get(row["format"], {}) if isinstance(row["format"], str) else {}
         operations = row["operations"]
         if ((fmt.get("name"), fmt.get("bits"), fmt.get("kind")) != ("bf16.raw", 16, "floating")
-                or row["rounding"] != "nearest_even"
+                or not (row["rounding"] == "nearest_even"
+                        or row["rounding"] == "truncate" and operations == ["add"])
                 or not isinstance(operations, list) or not operations
                 or any(not isinstance(op, str) or op not in PREDICATES.keys() | UNARY for op in operations)
                 or len(set(operations)) != len(operations)):
@@ -33,7 +34,8 @@ def validate_elementwise(design, instructions):
         if (not isinstance(mapping["semantics"], str) or mapping["semantics"] not in semantics
                 or any(type(mapping[key]) is not int or mapping[key] <= 0 for key in ("columns", "max_rows"))):
             raise ValueError(f"{name}: an elementwise mapping requires semantics and positive row limits")
-        operations = semantics[mapping["semantics"]]["operations"]
+        arithmetic = semantics[mapping["semantics"]]
+        operations = arithmetic["operations"]
         binding = mapping["instruction"]
         if set(operations) <= UNARY or isinstance(binding, dict) and set(binding) == {"id"}:
             if (len(operations) != 1 or not isinstance(binding, dict) or set(binding) != {"id"}
@@ -43,6 +45,8 @@ def validate_elementwise(design, instructions):
         else:
             if set(operations) & UNARY:
                 raise ValueError(f"{name}: cannot mix unary and scalar-immediate operations")
+            if arithmetic["rounding"] != "nearest_even":
+                raise ValueError(f"{name}: scalar-immediate instructions require nearest-even rounding")
             _validate_instruction(name, mapping["instruction"], instructions, operations,
                                   mapping["max_rows"], forbidden(design))
 

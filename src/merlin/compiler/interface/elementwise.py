@@ -6,7 +6,7 @@ import struct
 from xdsl.dialects import arith, func, tensor
 from xdsl.dialects.builtin import FloatAttr, NoneAttr, TensorType, bf16, f32
 from xdsl.dialects.linalg.ops import GenericOp, YieldOp
-from xdsl.ir import Operation
+from xdsl.ir import Block, Operation, Region
 from xdsl.ir.affine import AffineMap
 
 from merlin.compiler.interface import InterfaceError
@@ -147,6 +147,63 @@ def scalar(block):
     return Scalar(operation, bits >> 16, shape)
 
 
+@dataclass(frozen=True)
+class Binary:
+    operation: str
+    shape: tuple[int, int]
+    rounding: str
+
+
+def lane_graph(block):
+    """Compare exact lane bodies independently of source provenance."""
+    if len(tuple(block.walk())) > 80:
+        raise InterfaceError("lane body exceeds the scalar proof budget")
+    graph = Block(arg_types=block.arg_types)
+    values = dict(zip(block.args, graph.args, strict=True))
+    graph.add_ops(op.clone(values) for op in block.ops)
+    for op in graph.walk():
+        op.attributes = {key: attr for key, attr in op.attributes.items() if not key.startswith("prov.")}
+    return graph
+
+
+def emit_add(lhs, rhs, *, rounding):
+    """Add BF16 lanes in f32, then truncate to BF16 with a canonical NaN."""
+    from xdsl.dialects.builtin import AffineMapAttr, i16, i32
+    from xdsl.dialects.linalg.attrs import IteratorTypeAttr
+
+    from merlin.compiler.lower.quant.anchored import Scalar as Builder
+
+    _require(rounding == "truncate", "unsupported two-input add rounding")
+    _require(all(isinstance(t, TensorType) and t.element_type == bf16 and isinstance(t.encoding, NoneAttr)
+                 for t in (lhs.type, rhs.type)), "lane add requires dense BF16 inputs")
+    shape = lhs.type.get_shape()
+    _require(len(shape) == 2 and min(shape) > 0 and rhs.type.get_shape() in (shape, shape[1:]),
+             "lane add requires a tile and a matching tile or row")
+    identity = AffineMapAttr(AffineMap.identity(2))
+    right = identity if rhs.type == lhs.type else AffineMapAttr(AffineMap.from_callable(lambda i, j: (j,)))
+    empty = tensor.EmptyOp([], lhs.type)
+    block = Block(arg_types=[bf16] * 3)
+    b = Builder(block)
+    x, y, _ = block.args
+    total = b.emit(arith.AddfOp, b.emit(arith.ExtFOp, x, f32), b.emit(arith.ExtFOp, y, f32))
+    nan = b.emit(arith.CmpfOp, total, total, "uno")
+    high = b.emit(arith.ShRUIOp, b.emit(arith.BitcastOp, total, i32), b.constant(16))
+    bits = b.emit(arith.SelectOp, nan, b.constant(0x7fc0), high)
+    block.add_op(YieldOp(b.emit(arith.BitcastOp, b.emit(arith.TruncIOp, bits, i16), bf16)))
+    return empty, GenericOp([lhs, rhs], [empty.tensor], Region(block), [identity, right, identity],
+                            [IteratorTypeAttr.parallel()] * 2, [lhs.type])
+
+
+def _binary(block):
+    from merlin.compiler.frontend import ir
+
+    expected = Block(arg_types=block.arg_types)
+    empty, op = emit_add(*expected.args, rounding="truncate")
+    expected.add_ops([empty, op, func.ReturnOp(*op.results)])
+    _require(ir.same_typed_graph(expected, lane_graph(block)), "lane add differs from its declared arithmetic")
+    return Binary("add", block.args[0].type.get_shape(), "truncate")
+
+
 def mapping(design, name, result):
     """Bind the observed computation to a declaration, never to source labels."""
     declared = design.software.get("elementwise_mappings", {}).get(name)
@@ -166,6 +223,8 @@ def recognize(block, operations=None):
     """Recognize strict numerical semantics from the isolated computation."""
     if operations is None:
         operations = (*PREDICATES, *sorted(UNARY))
+    if len(block.args) == 2 and "add" in operations:
+        return _binary(block)
     rejection = None
     if set(operations) & PREDICATES.keys():
         try:
@@ -196,21 +255,31 @@ def witness(design, name, operation, rows):
     declared = design.software.get("elementwise_mappings", {}).get(name)
     _require(declared is not None and operation in PREDICATES.keys() | UNARY,
              "unknown elementwise probe mapping or operation")
-    if operation in UNARY:
+    if operation in UNARY or operation == "add" and set(declared["instruction"]) == {"id"}:
         from xdsl.dialects import builtin
-        from xdsl.ir import Block, Region
 
         from merlin.compiler.interface.unary import emit
 
         typ = TensorType(bf16, (rows, declared["columns"]))
-        block = Block(arg_types=[typ])
-        empty, compute = emit(block.args[0], operation, scale_code=127 if operation == "scaled_e4m3_rne" else None)
+        inputs = [typ] if operation in UNARY else [typ, TensorType(bf16, (declared["columns"],))]
+        block = Block(arg_types=inputs)
+        if len(block.args) == 2:
+            empty, compute = emit_add(*block.args, rounding="truncate")
+        else:
+            empty, compute = emit(block.args[0], operation, scale_code=127 if operation == "scaled_e4m3_rne" else None)
         result = compute.results[0]
         block.add_ops([empty, compute, func.ReturnOp(result)])
+        if len(block.args) == 2:
+            # A direct add may instead bind a scalar immediate.
+            decoded = recognize(block)
+            try:
+                mapping(design, name, decoded)
+            except InterfaceError:
+                return _scalar_witness(design, name, operation, rows, declared)
         module = builtin.ModuleOp([], {outlined.UNITS: builtin.DictionaryAttr({
             design.name: builtin.StringAttr(design.sha256),
         })})
-        entry = func.FuncOp("forward", ([typ], [result.type]))
+        entry = func.FuncOp("forward", (block.arg_types, [result.type]))
         module.body.block.add_op(entry)
         attributes = {key: builtin.StringAttr(value) for key, value in
                       {"unit": design.name, "mapping": name, "kind": "elementwise"}.items()}
@@ -221,6 +290,13 @@ def witness(design, name, operation, rows):
         entry.body.block.add_ops((call, func.ReturnOp(*call.results)))
         outlined.verify(module, [design])
         return ir.print_generic(module)
+    return _scalar_witness(design, name, operation, rows, declared)
+
+
+def _scalar_witness(design, name, operation, rows, declared):
+    from merlin.compiler.frontend import ir
+    from merlin.compiler.placement import outlined
+
     shape = f"tensor<{rows}x{declared['columns']}xbf16>"
     alu = PREDICATES[operation]
     direct_body = f"""
