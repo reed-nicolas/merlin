@@ -122,3 +122,29 @@ def _validate_instruction(name, binding, instructions, operations, max_rows, pol
                    for value in opcodes.values()) or len(set(opcodes.values())) != len(opcodes)):
         raise ValueError(f"{name}: elementwise selector or immediate disagrees with the declared ISA")
     refuse(policy, [binding["id"]], f"elementwise mapping {name}")
+
+
+def validate_row_programs(design, instructions):
+    """Stages name an ISA instruction and read inputs, earlier results, or literal lane words."""
+    programs = design.software.get("row_programs", {})
+    if not isinstance(programs, dict):
+        raise ValueError("expected named row programs")
+    for name, program in programs.items():
+        if (not isinstance(name, str) or not name.isidentifier()
+                or not isinstance(program, dict) or set(program) != {"inputs", "stages"}):
+            raise ValueError("invalid row program")
+        inputs, stages = program["inputs"], program["stages"]
+        if (not isinstance(inputs, list) or not inputs
+                or any(not isinstance(v, str) or not v.isidentifier() for v in inputs)
+                or len(set(inputs)) != len(inputs) or not isinstance(stages, list) or not stages):
+            raise ValueError(f"{name}: invalid row inputs or stages")
+        values = set(inputs)
+        for stage in stages:
+            if (not isinstance(stage, list) or len(stage) not in (3, 4)
+                    or not isinstance(stage[0], str) or not stage[0].isidentifier() or stage[0] in values
+                    or not isinstance(stage[1], str) or stage[1] not in instructions
+                    or not all(v in values if isinstance(v, str) else type(v) is int and 0 <= v <= 65535
+                               for v in stage[2:])):
+                raise ValueError(f"{name}: invalid row stage or undefined operand")
+            values.add(stage[0])
+        refuse(forbidden(design), [stage[1] for stage in stages], f"row program {name}")
