@@ -21,7 +21,7 @@ SPEC = Path(__file__).resolve().parents[3] / "examples/designs/atlas/spec"
 
 
 @pytest.mark.parametrize("name,instruction", [
-    ("tanh", "VTANH"),
+    ("tanh", "VTANH"), ("sin", "VSIN"), ("cos", "VCOS"),
     ("exp", "VEXP"), ("reciprocal", "VRECIP_BF16"), ("square", "VSQUARE_BF16"), ("sqrt", "VSQRT"),
 ])
 def test_named_unary(name, instruction):
@@ -136,3 +136,28 @@ def test_gelu_uses_rounded_products_and_the_tanh_gate():
 
     x = np.array([2.078125, 2.09375, -3.0625, -0., np.inf, -np.inf], dtype=np.float32)
     assert evaluate_row("gelu_tanh", x).tolist() == [0x4002, 0x4003, 0x8000, 0x8000, 0x7f80, 0x7fc0]
+
+
+def test_live_phase_rounds_before_both_trig_instructions():
+    from examples.designs.atlas.spec.rows import evaluate as evaluate_row
+
+    steps = np.array([[97], [80]], dtype=np.float32)
+    freq = np.array([[0.7481966614723206, 0.8649836182594299, 0.6471778154373169]], dtype=np.float32)
+    angle = evaluate_row("phase", steps, frequencies=freq)
+    assert angle[0, :2].tolist() == [0x4292, 0x42a7]  # 73, 83.5
+    assert angle[1, 2] == 0x4250  # 52
+    assert evaluate_row("sin", angle)[0, 0] == 0xbf2f
+    assert evaluate_row("cos", angle)[0, 1] == 0xbe83
+    assert evaluate_row("cos", angle)[1, 2] == 0xbe2f
+    assert evaluate_row("sin", steps * freq)[0, 0] != 0xbf2f
+    np.testing.assert_array_equal(evaluate_row("phase", steps.T, frequencies=freq.T), angle.T)
+    with pytest.raises(ValueError, match="expects inputs"):
+        evaluate_row("phase", steps)
+
+
+def test_large_angles_use_penguin_words():
+    from examples.designs.atlas.spec.rows import evaluate as evaluate_row
+
+    x = np.array([65536.], dtype=np.float32)
+    assert evaluate_row("sin", x).tolist() == [0x8000]
+    assert evaluate_row("cos", x).tolist() == [0xbf80]
