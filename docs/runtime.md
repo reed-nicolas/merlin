@@ -160,6 +160,15 @@ requires the declaration and compiled entry to have exactly the same
 argument and result types. Host declarations can be bound when the graph
 is loaded.
 
+`PlacedProgram.image_graph(selection)` builds such a graph from placed MLIR.
+The selection maps each dispatch, alone or in a connected group, to an image
+symbol. Each slice is placed MLIR with its call's tensor types and port order,
+so the OOT compiler builds one image per slice. Each host span between calls
+becomes an `outline_host` region. `link_runtime_calls` checks each binding on
+its own, so it accepts two same-typed images bound in swapped order. After
+linking, `verify_image_graph` rebuilds the canonical graph and refuses a call,
+receipt, or return that differs from it. [Image graph tests](../tests/unit/oot/test_image_graph.py)
+
 `image_binder` reads `runtime/device-image.json` from the OOT repository. Its `adapter` is a repo-relative Python file defining `bind_image(image, signature, *, design, **options)`. The adapter checks the typed signature against the generated buffer layout and returns a synchronous call accepting live argument bytes and a runtime context.
 
 `link_image_calls` accepts a straight-line MLIR graph of calls to external
