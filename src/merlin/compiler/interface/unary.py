@@ -1,9 +1,10 @@
 """Exact unary lane contracts carried as standard parallel Linalg."""
 
 from dataclasses import dataclass
+from functools import reduce
 
 from xdsl.dialects import arith, builtin, func, tensor
-from xdsl.dialects.builtin import AffineMapAttr, Float8E4M3FNType, TensorType, bf16, i8, i16, i32
+from xdsl.dialects.builtin import AffineMapAttr, Float8E4M3FNType, TensorType, bf16, f32, i8, i16, i32
 from xdsl.dialects.linalg.attrs import IteratorTypeAttr
 from xdsl.dialects.linalg.ops import GenericOp, YieldOp
 from xdsl.ir import Block, Region
@@ -12,6 +13,7 @@ from xdsl.ir.affine import AffineMap
 from merlin.compiler.frontend import ir
 from merlin.compiler.interface import InterfaceError
 from merlin.compiler.lower.quant.anchored import Scalar
+from merlin.contracts.numerics.elementwise import ROWS
 
 
 RESULTS = {"clear_negative_bf16": bf16, "scaled_e4m3_rne": Float8E4M3FNType()}
@@ -58,6 +60,41 @@ def _pack(b, lane, scale):
     return e(arith.BitcastOp, e(arith.TruncIOp, code, i8), RESULTS["scaled_e4m3_rne"])
 
 
+def _row(source, operation):
+    rows, width = source.type.get_shape()
+    if width < 2 or width > 32 or width & (width - 1):
+        raise InterfaceError("expected a power-of-two row width from 2 to 32")
+    result = TensorType(bf16, (rows, 1))
+    empty = tensor.EmptyOp([], result)
+    block = Block(arg_types=[bf16] * (width + 1))
+    b = Scalar(block)
+    e = b.emit
+    if operation == "row_sum_f32_tree":
+        level = [e(arith.ExtFOp, x, f32) for x in block.args[:-1]]
+        while len(level) > 1:
+            level = [e(arith.AddfOp, x, y) for x, y in zip(level[::2], level[1::2], strict=True)]
+        total, = level
+        nan = e(arith.CmpfOp, total, total, "uno")
+        value = e(arith.SelectOp, nan, e(arith.BitcastOp, b.constant(0x7fc0, i16), bf16),
+                  e(arith.TruncFOp, total, bf16))
+    else:
+        shift, mask = b.constant(15, i16), b.constant(0x7fff, i16)
+
+        def ordered(bits):
+            # Flip the low 15 bits of negatives. This is its own inverse.
+            sign = e(arith.ShRSIOp, bits, shift)
+            return e(arith.XOrIOp, bits, e(arith.AndIOp, sign, mask))
+
+        keys = [ordered(e(arith.BitcastOp, x, i16)) for x in block.args[:-1]]
+        peak = reduce(lambda x, y: e(arith.MaxSIOp, x, y), keys)
+        value = e(arith.BitcastOp, ordered(peak), bf16)
+    block.add_op(YieldOp(value))
+    maps = [AffineMapAttr(AffineMap.from_callable(lambda i, j: (i, k))) for k in range(width)]
+    return empty, GenericOp([source] * width, [empty.tensor], Region(block),
+                            [*maps, AffineMapAttr(AffineMap.identity(2))],
+                            [IteratorTypeAttr.parallel()] * 2, [result])
+
+
 def emit(source, operation, *, scale_code=None):
     """Build the admitted lane body with no target instructions."""
     if not isinstance(source.type, TensorType) or source.type.element_type != bf16:
@@ -65,6 +102,8 @@ def emit(source, operation, *, scale_code=None):
     shape = source.type.get_shape()
     if len(shape) != 2 or min(shape) <= 0 or not isinstance(source.type.encoding, builtin.NoneAttr):
         raise InterfaceError("unary mapping requires a static rank-two tile")
+    if operation in ROWS and scale_code is None:
+        return _row(source, operation)
     if operation == "scaled_e4m3_rne":
         if type(scale_code) is not int or not 0 <= scale_code <= 255:
             raise InterfaceError("scaled E4M3 conversion requires an explicit E8M0 byte")
@@ -98,7 +137,11 @@ def match(block, operation):
         raise InterfaceError("expected a single-input single-result unary body")
     from merlin.compiler.interface.elementwise import lane_graph
 
-    graph = lane_graph(block)
+    if operation in ROWS:
+        typ = block.args[0].type
+        if not isinstance(typ, TensorType) or block.last_op.operands[0].type != TensorType(bf16, (*typ.get_shape()[:-1], 1)):
+            raise InterfaceError("row result must retain the reduced axis")
+    graph = lane_graph(block, budget=180 if operation in ROWS else 80)
     if operation == "scaled_e4m3_rne":
         candidates = [op.rhs.owner.value.value.data for op in graph.walk()
                       if isinstance(op, arith.SubiOp) and isinstance(op.rhs.owner, arith.ConstantOp)
@@ -110,7 +153,8 @@ def match(block, operation):
             continue
         expected = _body(block.args[0], operation, scale)
         if ir.same_typed_graph(expected, graph):
-            return Unary(operation, block.args[0].type.get_shape(), scale)
+            return Unary(operation, block.args[0].type.get_shape(), scale,
+                         "exact" if operation == "row_max_total" else "nearest_even")
     raise InterfaceError("unary body differs from its declared arithmetic")
 
 

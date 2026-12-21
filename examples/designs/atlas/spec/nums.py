@@ -104,6 +104,8 @@ VPU_BF16_RESULT = scalar("vpu_bf16_result", [("word", 16, False)], (16, False),
 
 # Portable names for the lane equations of relu_bf16 and VFP8PACK.
 ELEMENTWISE = {
+    "row_max": {"format": "result", "rounding": "exact", "operations": ["row_max_total"]},
+    "row_sum": {"format": "result", "rounding": "nearest_even", "operations": ["row_sum_f32_tree"]},
     "scale": {"format": "result", "rounding": "nearest_even", "operations": ["multiply"]},
     "bias": {"format": "result", "rounding": "truncate", "operations": ["add"]},
     "relu": {"format": "result", "rounding": "nearest_even", "operations": ["clear_negative_bf16"]},

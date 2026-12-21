@@ -16,6 +16,8 @@ Address units carry byte sizes. Gemmini local rows contain 16 operand bytes or 6
 
 `SOFTWARE.storage_resources` optionally declares physical storage controlled by hardware, such as MX-Gemmini's scale memory. Each record gives `bytes`, `banks`, `row_bytes`, and the exact `rtl_fact` identifier in the CIRCT extraction. When RTL is supplied, Merlin requires the named storage fact and compares capacity, bank count, row width and bank depth. The schedule machine records the comparison in its provenance. These resources are outside the allocatable memories used for tile placement. Logical windows, banking conflicts and timing require their own checks.
 
+A row reduction in `SOFTWARE.elementwise_mappings` declares `result_shape` as `[max_rows, 1]`. The input tile has `max_rows` rows and a power-of-two `columns` count from 2 through 32. The result retains the reduced axis. Other elementwise mappings omit `result_shape`.
+
 The enclosing schema is `merlin.design`. Each view carries its own schema (`merlin.design.sw`, `merlin.design.nums`, `merlin.design.isa`, `merlin.design.app`, and `merlin.design.config` for `config.py`) and the same target identity. `merlin.contracts.Design.validate()` checks the cross-references, instruction fields, controls, memory geometry, numerical signatures and test mappings. This is description validation, not a proof of correspondence with RTL.
 
 ## Bundled design packages
