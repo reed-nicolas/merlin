@@ -30,6 +30,7 @@ from __future__ import annotations
 import math
 from collections import ChainMap
 from collections.abc import Callable, Mapping, Sequence
+from functools import lru_cache
 from typing import Any
 
 import numpy as np
@@ -76,8 +77,12 @@ def _contiguous(x, dtype=None) -> np.ndarray:
     return array if array.ndim == 0 else np.ascontiguousarray(array)
 
 
+#: The printed name of an element type. Attributes are immutable and compare by value.
+_element_name = lru_cache(maxsize=None)(str)
+
+
 def _elem(t) -> str:
-    return str(getattr(t, "element_type", t))
+    return _element_name(getattr(t, "element_type", t))
 
 
 def storage_dtype(element: str):
