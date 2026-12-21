@@ -192,17 +192,20 @@ def group_candidates(schedule: ProgramSchedule, *, max_members=8, limit=64) -> d
     return {"groups": candidates, "limit_reached": False, "max_members": max_members}
 
 
-def group(schedule: ProgramSchedule, indices: Sequence[int]) -> DispatchGroup:
-    """Derive the ABI of a contiguous, connected same-target group.
+def group(schedule: ProgramSchedule, indices: Sequence[int], *, independent=False) -> DispatchGroup:
+    """Derive the ABI of a contiguous same-target group.
+
+    Typed images may opt into independent chains with one port per external
+    SSA value. Ordinary groups require connectivity and keep operand occurrences.
 
     Keep every externally observed result in producer/port order. Unused
     results retain their ABI slots so grouping does not erase a declared result.
     """
     plan = schedule.record()
-    return _group(plan, tuple(dispatch_steps(plan)), indices)
+    return _group(plan, tuple(dispatch_steps(plan)), indices, independent=independent)
 
 
-def _group(plan, dispatches, indices, *, graph=None):
+def _group(plan, dispatches, indices, *, graph=None, independent=False):
     indices = tuple(indices)
     if (len(indices) < 2 or any(type(i) is not int for i in indices)
             or indices != tuple(range(indices[0], indices[0] + len(indices)))):
@@ -240,7 +243,7 @@ def _group(plan, dispatches, indices, *, graph=None):
         new = adjacent[pending.pop()] - reachable
         reachable.update(new)
         pending.extend(new)
-    if len(reachable) != len(members):
+    if not independent and len(reachable) != len(members):
         raise ValueError("a dispatch group must follow connected SSA dependencies")
     selected_set = set(selected)
     private, exported = [], []
@@ -253,12 +256,14 @@ def _group(plan, dispatches, indices, *, graph=None):
             else:
                 exported.append(value)
     inputs = tuple(value for step in members for value in step["inputs"] if value not in producers)
+    if independent:
+        inputs = tuple(dict.fromkeys(inputs))
     return DispatchGroup(indices, unit, inputs, tuple(exported), tuple(private), path)
 
 
-def group_ports(schedule: ProgramSchedule, selection: DispatchGroup) -> dict:
+def group_ports(schedule: ProgramSchedule, selection: DispatchGroup, *, independent=False) -> dict:
     """Inspect group edge ownership and the required visibility of its SSA values."""
-    if group(schedule, selection.indices) != selection:
+    if group(schedule, selection.indices, independent=independent) != selection:
         raise ValueError("group ports require a canonical selection")
     graph = _branch_scope(schedule.record(), selection.path)
     values = graph["values"]

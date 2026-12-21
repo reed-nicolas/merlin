@@ -170,6 +170,54 @@ def test_image_graph_slices_groups_and_singletons_and_outlines_host_spans(progra
             placed.image_graph(selection)
 
 
+@pytest.mark.parametrize("shared", [True, False])
+def test_independent_image_keeps_ssa_identity_and_return_order(program, shared, tmp_path):
+    from merlin.compiler.schedule import program as schedule
+
+    design, source = program
+    module = ir.parse(source)
+    entry = ir.entry_function(module)
+    block = entry.body.block
+    first, second, _, _, ret = block.ops
+    arg = block.args[0]
+    second.operands = [arg if shared else block.insert_arg(arg.type, 1)]
+    ret.operands = [ret.operands[0], first.results[0]]
+    entry.update_function_type()
+    source = ir.print_generic(module)
+    placed = PlacedProgram(source, design)
+    with raises(ValueError, contains="connected SSA"):
+        placed.image_graph(SELECTION)
+    with raises(ValueError, contains="connected SSA"):
+        placed.bind_group((0, 1), "pair")
+    with raises(ValueError, contains="cannot cross a host operation"):
+        placed.image_graph({(0, 1, 2): "all"}, independent=True)
+
+    group = schedule.group(placed.schedule, (0, 1), independent=True)
+    assert group.inputs == ((0,) if shared else (0, 1))
+    ports = schedule.group_ports(placed.schedule, group, independent=True)
+    assert [v["value"] for v in ports["borrowed_inputs"]] == list(group.inputs)
+    graph, slices, _ = placed.image_graph(SELECTION, independent=True)
+    pair = ir.parse(slices["pair"])
+    outlined.verify(pair, [design])
+    block = ir.entry_function(pair).body.block
+    a, b, end = block.ops
+    assert len(block.args) == len(group.inputs)
+    assert a.operands[0] is block.args[0] and b.operands[0] is block.args[-1]
+    assert list(end.operands) == [a.results[0], b.results[0]]
+
+    images = {name: compile_slice(tmp_path, name, text, design, b"x") for name, text in slices.items()}
+    path = tmp_path / "linked.mlir"
+    link_runtime_calls(ir.parse(graph), images, path, design=design)
+    verify_image_graph(source, SELECTION, path, design=design, independent=True)
+    linked = ir.parse(path.read_text())
+    pair, host, single, ret = ir.entry_function(linked).body.block.ops
+    assert host.operands[0] is pair.results[1] and ret.operands[1] is pair.results[0]
+    ret.operands = [single.results[0], pair.results[1]]
+    path.write_text(ir.print_generic(linked))
+    with raises(ValueError, contains="disagrees with the canonical"):
+        verify_image_graph(source, SELECTION, path, design=design, independent=True)
+
+
 def test_image_graph_refuses_a_dispatch_inside_an_scf_scope():
     design = load_design(ATLAS)
     module = ir.parse(witness(design, "relu", "clear_negative_bf16", 32))

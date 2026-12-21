@@ -71,12 +71,14 @@ class PlacedProgram:
         self._bound.update(checked.indices)
         return checked
 
-    def image_graph(self, selection: Mapping[tuple[int, ...], str]) -> tuple[str, dict[str, str], dict[str, str]]:
+    def image_graph(self, selection: Mapping[tuple[int, ...], str], *,
+                    independent=False) -> tuple[str, dict[str, str], dict[str, str]]:
         """Return a typed call graph, its placed image slices, and its outlined host regions.
 
-        The selection maps each dispatch, alone or in a connected group, to one image
-        symbol. A slice keeps its call's tensor types and port order, so its compiled
-        image links with ``link_runtime_calls``. Each host span keeps its graph ABI.
+        By default each symbol covers one dispatch or a connected group.
+        With independent=True adjacent chains can share an image and repeated
+        inputs share one port. Slices keep the call's tensor types and port
+        order for ``link_runtime_calls``. Host spans keep their graph ABI.
         """
         if self._bound or self.module.attributes.get(outlined.REUSE, builtin.ArrayAttr([])).data:
             raise ValueError("an image graph requires an unbound program with materialized residency")
@@ -87,7 +89,7 @@ class PlacedProgram:
             raise ValueError("an image graph requires distinct symbols covering each dispatch once")
         for indices, _ in ordered:
             if len(indices) > 1:
-                program.group(self.schedule, indices)
+                program.group(self.schedule, indices, independent=independent)
         module = self.module.clone()
         entry = ir.entry_function(module)
         block = entry.body.block
@@ -109,7 +111,7 @@ class PlacedProgram:
 
         for indices, symbol in ordered:
             members = [rows[index] for index in indices]
-            text, inputs, outputs = _typed_slice(module, members, entry.sym_name.data)
+            text, inputs, outputs = _typed_slice(module, members, entry.sym_name.data, independent=independent)
             slices[symbol] = text
             calls = {row.call for row in members}
             devices.add(site := call(symbol, inputs, outputs, members[-1].call))
@@ -176,16 +178,24 @@ class PlacedProgram:
         return row
 
 
-def _typed_slice(module, rows, entry):
-    """Return one dispatch or connected group as placed MLIR with its call's ports."""
+def image_ports(rows, *, independent=False):
+    """Return external operands and escaping results in image ABI order."""
     calls = {row.call for row in rows}
     produced = [value for row in rows for value in row.call.results]
     local = set(produced)
     inputs = [value for row in rows for value in row.call.operands if value not in local]
     outputs = [value for value in produced if not value.uses or any(use.operation not in calls for use in value.uses)]
+    if independent:
+        inputs = list(dict.fromkeys(inputs))
+    return inputs, outputs
+
+
+def _typed_slice(module, rows, entry, *, independent):
+    """Return one dispatch or group as placed MLIR with its call's ports."""
+    inputs, outputs = image_ports(rows, independent=independent)
     block = Block(arg_types=[value.type for value in inputs])
     arguments = iter(block.args)
-    mapped = {}
+    mapped = dict(zip(inputs, block.args, strict=True)) if independent else {}
     for row in rows:
         operands = [mapped[value] if value in mapped else next(arguments) for value in row.call.operands]
         clone = func.CallOp(row.call.callee, operands, row.call.result_types)
