@@ -34,11 +34,11 @@ def validate_elementwise(design, instructions):
                 or any(type(mapping[key]) is not int or mapping[key] <= 0 for key in ("columns", "max_rows"))):
             raise ValueError(f"{name}: an elementwise mapping requires semantics and positive row limits")
         operations = semantics[mapping["semantics"]]["operations"]
-        if set(operations) <= UNARY:
-            binding = mapping["instruction"]
+        binding = mapping["instruction"]
+        if set(operations) <= UNARY or isinstance(binding, dict) and set(binding) == {"id"}:
             if (len(operations) != 1 or not isinstance(binding, dict) or set(binding) != {"id"}
                     or not isinstance(binding["id"], str) or binding["id"] not in instructions):
-                raise ValueError(f"{name}: a unary lane mapping requires one explicit instruction")
+                raise ValueError(f"{name}: a direct lane mapping requires one operation and one explicit instruction")
             refuse(forbidden(design), [binding["id"]], f"elementwise mapping {name}")
         else:
             if set(operations) & UNARY:
