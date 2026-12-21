@@ -35,8 +35,41 @@ def test_only_bound_source_tiles_can_dispatch():
 
 def test_seeding_requires_an_instruction_for_loading_the_partial():
     design = load_design(Path(__file__).resolve().parents[4] / "examples/designs/atlas/spec")
+    assert tile_program(design, "mxu0_matmul", seeded=True)
+    stages = design.software["mappings"]["mxu0_matmul"]["stages"]
+    stages[:] = [stage for stage in stages if stage["role"] != "load_seed"]
     with raises(InterfaceError, contains="instruction bindings"):
         tile_program(design, "mxu0_matmul", seeded=True)
+
+
+def test_seeded_source_keeps_its_authorized_mapping():
+    from merlin.compiler.interface.tiles import source_tiles
+
+    design = load_design(Path(__file__).resolve().parents[4] / "examples/designs/atlas/spec")
+    mapping, other = "mxu0_matmul", "mxu1_matmul"
+    source = ir.parse(tile_program(design, mapping, seeded=True).replace(TILE, SOURCE))
+    selected, alternative = (reference_recipe(design, name) for name in (mapping, other))
+    both = {"schema": RECIPE_SET, "contracts": [alternative, selected]}
+    for recipe in (None, alternative):
+        with raises(InterfaceError, contains="bound numerical recipe"):
+            list(source_tiles(source, [design], recipe))
+    with raises(InterfaceError, contains="unavailable"):
+        list(source_tiles(source, [design], both, mappings=[other]))
+    for recipe in (selected, both):
+        (_, _, pins), = source_tiles(source, [design], recipe, mappings=[mapping])
+        assert pins["mapping"] == mapping and pins["contract_sha256"] == selected["contract_sha256"]
+
+    def prepare(name):
+        text = tile_program(design, name, seeded=True).replace(TILE, SOURCE)
+        return FrontendProgram.from_prepared_ir("forward", text)
+
+    plan = {"schema": "merlin.plan", "placement": {"automatic": {}}}
+    lowered = lower_prepared(prepare(mapping), [design], plan, tile_recipe=both)
+    assert lowered.placement["bound_tiles"][0]["mapping"] == mapping
+    search = lowered.dispatch_search
+    plan["placement"]["automatic"]["selections"] = {search["program_key"]: search["selected"]}
+    with raises(PlacementError, contains="matching pinned program"):
+        lower_prepared(prepare(other), [design], plan, tile_recipe=both)
 
 
 def test_multiple_bound_tile_contracts_keep_distinct_placement_and_admission():
@@ -123,16 +156,17 @@ def test_bound_tile_defaults_to_device_and_can_replay_verified_host(target, mapp
             == selected.text)
 
 
-def test_reuse_needs_a_live_ssa_edge_and_an_unobserved_partial():
+@pytest.mark.parametrize("mapping", ["mxu0_matmul", "mxu1_matmul"])
+def test_reuse_needs_a_live_ssa_edge_and_an_unobserved_partial(mapping):
     from xdsl.dialects import func
     from merlin.compiler.interface.tiles import reuse_candidates, tile_op
 
     design = load_design(Path(__file__).resolve().parents[4] / "examples/designs/atlas/spec")
-    module = ir.parse(tile_program(design, "mxu1_matmul"))
+    module = ir.parse(tile_program(design, mapping))
     function = ir.entry_function(module)
     block = function.body.block
     first, ret = block.ops
-    second = tile_op(design, "mxu1_matmul", [*block.args, first.results[0]])
+    second = tile_op(design, mapping, [*block.args, first.results[0]])
     block.insert_op_before(second, ret)
     block.erase_op(ret)
     block.add_op(func.ReturnOp(second.results[0]))
@@ -140,7 +174,7 @@ def test_reuse_needs_a_live_ssa_edge_and_an_unobserved_partial():
     source = ir.print_generic(module).replace(TILE, SOURCE)
     prepared = FrontendProgram.from_prepared_ir("forward", source)
     lowered = lower_prepared(prepared, [design], {"schema": "merlin.plan", "placement": {"automatic": {}}},
-                            tile_recipe=reference_recipe(design, "mxu1_matmul"))
+                            tile_recipe=reference_recipe(design, mapping))
     search = lowered.dispatch_search
     producer, consumer = search["selected"]
     assert search["selected_edges"] == [
@@ -186,7 +220,8 @@ def test_reusable_residency_policy_uses_legal_choices_and_exposes_host_fallback(
 
 
 
-def test_mixed_bound_tile_routes_use_the_same_live_partial():
+@pytest.mark.parametrize("mapping", ["mxu0_matmul", "mxu1_matmul"])
+def test_mixed_bound_tile_routes_use_the_same_live_partial(mapping):
     import numpy as np
     from xdsl.dialects import func
 
@@ -195,7 +230,6 @@ def test_mixed_bound_tile_routes_use_the_same_live_partial():
     from merlin.verification.tile import evaluator, exact_words
 
     design = load_design(Path(__file__).resolve().parents[4] / "examples/designs/atlas/spec")
-    mapping = "mxu1_matmul"
     module = ir.parse(tile_program(design, mapping))
     block = ir.entry_function(module).body.block
     first, ret = block.ops

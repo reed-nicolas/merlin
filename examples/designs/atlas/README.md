@@ -4,6 +4,8 @@ Merlin reads the compiler views in `spec/` directly. [isa.py](spec/isa.py) descr
 
 The virtual tile dialect models MXU0's ordered FP8-to-BF16 multiply-add and MXU1's anchored reduction. Their numerical contracts specify where rounding happens and when a continuation consumes a BF16 partial. The machine dialect describes encoded instructions and operand constraints. A backend supplies tile allocation, scheduling and executable code generation.
 
+Both matrix mappings accept a third operand with the previous K32 tile's BF16 result. MXU0 rounds after each product addition. A zero product preserves the partial, including negative zero, while exact cancellation produces positive zero (atlas-torchao `eea3fae`, `src/mxu/accum_torch.py`, `sa_prod_add_bf16`). Run `python -m pytest tests/unit/contracts/test_atlas_stages.py` from the Merlin checkout for a seeded example and a replay of the stored K256 chain.
+
 ## Generate and verify the dialects
 
 From the Merlin checkout:
