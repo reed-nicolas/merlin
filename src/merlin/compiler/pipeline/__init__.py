@@ -420,7 +420,7 @@ def _lower_programs(programs, bundle, designs, plan, *, intake_s, check_level, k
         stages: dict[str, str] = {}
         units = plan["placement"].get("units", [design.name for design in designs])
         elementwise_designs = [design for design in designs if outlined and design.name in units]
-        normalized = normalize(prepared, elementwise_designs=elementwise_designs,
+        normalized = normalize(prepared, trace_origins=outlined, elementwise_designs=elementwise_designs,
                                supports_region=supports_region)
         lap("normalize")
         if keep_stages:
@@ -468,7 +468,8 @@ def _lower_programs(programs, bundle, designs, plan, *, intake_s, check_level, k
                     raise ValueError(f"{prepared.name}: {name} changed a value: {report}")
         lap("transform")
         function = ir.entry_function(module)
-        cleanup = {"canonicalize": canonicalize(function), "eliminate-common": eliminate_common(function),
+        cleanup = {"canonicalize": canonicalize(function),
+                   "eliminate-common": eliminate_common(function, trace_origins=outlined),
                    "eliminate-dead": eliminate_dead(function)}
         text = ir.print_generic(module)
         lap("cleanup")

@@ -125,6 +125,23 @@ def test_pointwise_chains_fuse_except_a_contraction_exit():
     assert _same_values(prepared, normalized, [x])
 
 
+def test_outlined_pipeline_keeps_fused_and_duplicate_host_sites():
+    from merlin.compiler.frontend.prepare import FrontendProgram
+    from merlin.compiler.pipeline import lower_prepared
+
+    body = (
+        "\n  %e = tensor.empty() : tensor<4x4xf32>"
+        + _pointwise("%a", "%x", "arith.negf", "neg")
+        + _pointwise("%b", "%a", "math.exp", "first")
+        + _pointwise("%c", "%a", "math.exp", "second")
+        + "\n  return %b, %c : tensor<4x4xf32>, tensor<4x4xf32>"
+    )
+    source = _program(body, "%x: tensor<4x4xf32>", "tensor<4x4xf32>, tensor<4x4xf32>", ["input"])
+    lowered = lower_prepared(FrontendProgram.from_prepared_ir("main", source.prepared_text), [], outlined=True)
+    fused, = (op for op in ir.parse(lowered.text).walk() if op.name == "linalg.generic")
+    assert [site.data for site in fused.attributes["prov.original_sites"]] == ["neg", "first", "second"]
+
+
 def test_pointwise_fusion_keeps_broadcast_producers_materialized():
     body = """
     %rows = tensor.empty() : tensor<4xf32>
