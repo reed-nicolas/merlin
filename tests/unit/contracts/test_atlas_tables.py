@@ -12,6 +12,7 @@ from merlin.compiler.frontend import ir
 from merlin.compiler.interface.elementwise import witness
 from merlin.compiler.placement import outlined
 from merlin.contracts import load_design
+from merlin.contracts.isa.policy import instruction_uses
 from merlin.contracts.numerics.elementwise import reference_table
 from merlin.verification.reference import evaluate, storage_dtype
 
@@ -56,3 +57,42 @@ def test_design_names_its_unary_table():
         row["operations"] = [invalid]
         with pytest.raises(ValueError, match="unary table operation"):
             design.validate()
+
+
+def test_row_program_binds_instructions_and_operands():
+    design = load_design(SPEC)
+    stages = design.software["row_programs"]["softmax"]["stages"]
+    assert instruction_uses(design, "softmax")["VEXP"] == ["software.row_programs.softmax.stages[3]"]
+    assert stages[2:4] == [["clamped", "VMAX_BF16", "shifted", 0xc300], ["exp", "VEXP", "clamped"]]
+    stages[2], stages[3] = stages[3], stages[2]
+    with pytest.raises(ValueError, match="undefined operand"):
+        design.validate()
+    stages[2], stages[3] = stages[3], stages[2]
+    stages[1][1] = "missing"
+    with pytest.raises(ValueError, match="invalid row stage"):
+        design.validate()
+
+
+def test_row_program_declares_its_own_operands_and_result():
+    design = load_design(SPEC)
+    program = {"inputs": ["source"], "stages": [["probability", "VEXP", "source"]]}
+    design.software["row_programs"]["example"] = program
+    design.validate()
+    program["inputs"] = ["other"]
+    with pytest.raises(ValueError, match="undefined operand"):
+        design.validate()
+    program["inputs"] = ["source", "source"]
+    with pytest.raises(ValueError, match="invalid row inputs"):
+        design.validate()
+
+
+def test_clamp_precedes_exp_and_preserves_ordered_special_values():
+    from examples.designs.atlas.spec.rows import evaluate as evaluate_row
+
+    # Penguin rtl-math 6184baa. -1000 wraps through VEXP without the floor.
+    x = np.array([[0, 0x8000, 0xc47a, 0xff80], [0xff80] * 4, [0xff7f] * 4,
+                  [0x7fc1, 0, 0, 0], [0xffc1, 0, 0, 0], [0x3f80, 0x4000, 0x4040, 0xff80]],
+                 dtype=np.uint16)
+    words = evaluate_row("softmax", x)
+    assert words.tolist() == [[0x3f00, 0x3f00, 0, 0], [0x7fc0] * 4, [0x3e80] * 4,
+                              [0x7fc0] * 4, [0x7fc0, 0, 0, 0], [0x3db9, 0x3e7a, 0x3f2a, 0]]

@@ -6,6 +6,8 @@ and register-use rules.
 
 from dataclasses import dataclass
 
+from .rows import PROGRAMS
+
 WEIGHT = {"field": "weight_slot", "selector": "weight_slot"}
 ACC = {"field": "accumulator", "selector": "accumulator"}
 RESULT = {"readout": {"dtype": "bf16.raw", "bits": 16},
@@ -61,6 +63,7 @@ class AtlasTarget:
                                "scalar": {"unit": "byte", "bytes_per_unit": 1},
                                "vmem_word": {"unit": "word", "bytes_per_unit": 4},
                                "vector": {"unit": "line", "bytes_per_unit": cfg.vmem_line_bytes}},
+            "row_programs": PROGRAMS,
             "elementwise_mappings": {
                 name: {"semantics": name, "columns": cfg.tile, "max_rows": cfg.tile, "instruction": {"id": mnemonic}}
                 | ({"result_shape": [cfg.tile, 1]} if name in self.rows else {})
