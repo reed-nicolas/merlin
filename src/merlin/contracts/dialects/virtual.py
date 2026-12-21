@@ -4,6 +4,7 @@ from dataclasses import dataclass, replace
 import inspect
 
 from ..numerics.arithmetic import bounded_signed_dot
+from ..numerics.recipes import PROVED_EXPONENT_RANGES
 from ..numerics import anchored, mx_block
 
 
@@ -22,11 +23,13 @@ def integer_tile_product(activation, weight, m, n, k, transposed):
     return bytes(out)
 
 
-def _fp8_units(bits):
+def _fp8_units(bits, high):
     """Decode E4M3 into integer multiples of 2^-9 on the finite-normal-or-zero domain."""
     exponent = (bits >> 3) & 15
-    if exponent == 15:
-        raise ValueError("FP8 exponent 15 is outside the selected operand domain")
+    if exponent > high:
+        raise ValueError(f"FP8 exponent {exponent} is outside the selected operand domain")
+    if bits & 127 == 127:
+        raise ValueError("FP8 NaN is outside the selected operand domain")
     if exponent == 0:
         return 0
     magnitude = (8 + (bits & 7)) << (exponent - 1)
@@ -53,14 +56,14 @@ def _bf16_word(units):
     return ((units < 0) << 15) | ((top - 18 + 127) << 7) | (((magnitude << 7) >> top) & 127)
 
 
-def tile_product(activation, weight, m, n, k, transposed):
+def tile_product(activation, weight, m, n, k, transposed, high):
     """Raw FP8 input bytes to row-major little-endian BF16 output bytes."""
     if not isinstance(activation, bytes) or not isinstance(weight, bytes):
         raise ValueError("expected raw FP8 bytes for both operands")
     if len(activation) != m * k or len(weight) != k * n:
         raise ValueError("operand byte counts differ from the declared tiles")
-    lhs = [_fp8_units(x) for x in activation]
-    rhs = [_fp8_units(x) for x in weight]
+    lhs = [_fp8_units(x, high) for x in activation]
+    rhs = [_fp8_units(x, high) for x in weight]
     result = bytearray()
     for row in range(m):
         for col in range(n):
@@ -83,6 +86,7 @@ class VirtualTileSignature:
     lane_precision: tuple[tuple[int, int], ...] = ()
     packed_format: str = ""
     seeded: bool = False
+    max_exponent: int = 0
 
     @property
     def shapes(self):
@@ -247,10 +251,11 @@ def _dense_tile_signature(design, name, mapping):
     """Admit signed integer and ordered finite FP8/BF16 tensor products."""
     policy = design.reduction_policy(name)
     integer = policy.get("model") == {"engine": "integer_reference"}
+    finite = [{"operand_domain": {"exponent_range": domain, "signed_zero": True},
+               "addend_domain": "finite_normal_or_zero", "output_overflow": "finite_bf16_clamp"}
+              for domain in PROVED_EXPONENT_RANGES]
     if not integer and (policy.get("model") != {"engine": "finite_binary_reference"}
-            or policy.get("internal_arithmetic") != {
-                "operand_domain": {"exponent_range": [1, 14], "signed_zero": True},
-                "addend_domain": "finite_normal_or_zero", "output_overflow": "finite_bf16_clamp"}
+            or policy.get("internal_arithmetic") not in finite
             or policy.get("subnormal_operand_flush") is not True
             or [policy.get(key) for key in ("operand_dtype", "accumulator_dtype", "readout_dtype", "product_rounding",
                                             "rounding", "reduction_order", "reduction_cadence")]
@@ -270,7 +275,9 @@ def _dense_tile_signature(design, name, mapping):
           or [s["role"] for s in mapping["stages"]] !=
              ["load_weights", "first_product", "next_product", "readout"]):
         return None
-    return VirtualTileSignature(tuple(mapping["tile"]), mapping["transpose_weights"], element, result)
+    high = 0 if integer else policy["internal_arithmetic"]["operand_domain"]["exponent_range"][1]
+    return VirtualTileSignature(tuple(mapping["tile"]), mapping["transpose_weights"], element, result,
+                                max_exponent=high)
 
 
 def _implementation(signature):
@@ -279,8 +286,9 @@ def _implementation(signature):
         return mx_block.mx_packed_block_product, (m, n, signature.lane_precision, signature.packed_format, k)
     if signature.lane_precision:
         return mx_block.mx_fp8_block_product, (m, n, signature.lane_precision)
-    function = integer_tile_product if signature.element == "i8" else tile_product
-    return function, (m, n, k, signature.transposed)
+    if signature.element == "i8":
+        return integer_tile_product, (m, n, k, signature.transposed)
+    return tile_product, (m, n, k, signature.transposed, signature.max_exponent)
 
 
 def evaluate_virtual_tile(design, mapping, left: bytes, right: bytes, *seed: bytes) -> bytes:
