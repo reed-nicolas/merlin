@@ -79,10 +79,7 @@ def function_names(module):
 
 
 def insert(module, operands, result_types, region, attributes, *, names=None):
-    """Define the private computation and return its detached call site.
-
-    A caller that inserts many passes one ``names`` set, which this keeps current.
-    """
+    """Define the private computation, named outside ``names``, and return its detached call site."""
     names = function_names(module) if names is None else names
     index = len(names)
     while (name := f"__merlin_dispatch_{index}") in names:
@@ -102,19 +99,28 @@ def tile_region(design, mapping, types, *, host=False):
     return Region(body)
 
 
-def insert_tile(module, design, mapping, operands, output, pins, *, names=None):
+def insert_tile(module, design, mapping, operands, output, pins, *, names=None, shared=None):
+    """Place one bound tile. ``shared`` maps pins and types to the definition an equal earlier tile made."""
+    key = (*pins.items(), *(value.type for value in operands), output)
+    if shared is not None and key in shared:
+        return func.CallOp(shared[key], operands, [output])
     attrs = dict(pins, kind=builtin.StringAttr("tile"), sites=builtin.ArrayAttr([]),
                  resident=builtin.DenseArrayBase.from_list(builtin.i64, []),
                  resident_results=builtin.DenseArrayBase.from_list(builtin.i64, []))
     region = tile_region(design, mapping, [value.type for value in operands])
-    return insert(module, operands, [output], region, attrs, names=names)
+    call = insert(module, operands, [output], region, attrs, names=names)
+    if shared is not None:
+        shared[key] = call.callee
+    return call
 
 
 def materialize_tiles(module, designs, recipe, *, host=()):
     from merlin.compiler.interface.tiles import materialize_tiles
 
-    return materialize_tiles(module, designs, recipe, host=host,
-                             device=partial(insert_tile, names=function_names(module)))
+    # Later placement can add calls inside control flow, where each definition keeps one call.
+    straight = not host and not any(isinstance(op, (scf.IfOp, scf.ForOp)) for op in ir.entry_function(module).walk())
+    return materialize_tiles(module, designs, recipe, host=host, device=partial(
+        insert_tile, names=function_names(module), shared={} if straight else None))
 
 
 def stamp(module, units, tiles=()):
@@ -136,8 +142,16 @@ def _symbol_references(attribute):
             yield from _symbol_references(value)
 
 
+def _shareable(function):
+    """A bound tile without source sites or residency can serve several calls of a straight-line entry."""
+    attrs, empty = function.attributes[PLACEMENT], builtin.DenseArrayBase.from_list(builtin.i64, [])
+    return (isinstance(attrs, builtin.DictionaryAttr) and attrs.data.get("kind") == builtin.StringAttr("tile")
+            and attrs.data.get("sites") == builtin.ArrayAttr([])
+            and all(attrs.data.get(key) == empty for key in ("resident", "resident_results")))
+
+
 def dispatches(module):
-    """Resolve unique placed calls in the entry and its checked SCF scopes."""
+    """Resolve placed calls in lexical order from the entry and its checked SCF scopes."""
     entry = ir.entry_function(module)
     if len(entry.body.blocks) != 1:
         raise InterfaceError("placed MLIR requires a single entry block")
@@ -155,10 +169,13 @@ def dispatches(module):
                 if name not in definitions:
                     continue
                 if (not isinstance(op, func.CallOp) or not supports_device_scope(op, block)
-                        or attr is not op.callee or ref.nested_references or name in bound):
+                        or attr is not op.callee or ref.nested_references
+                        or name in bound and not _shareable(definitions[name])):
                     raise InterfaceError("a placed computation requires one direct entry-block call site or checked SCF scope")
                 calls.append(Dispatch(op, definitions[name]))
                 bound.add(name)
+    if len(calls) > len(bound) and any(row.call.parent is not block for row in calls):
+        raise InterfaceError("a repeated placed tile requires one direct entry-block call site for each call")
     if bound != definitions.keys():
         raise InterfaceError("placed computations must have a call in the entry or a checked SCF scope")
     return calls
@@ -248,7 +265,7 @@ def verify(module, designs=None):
         raise InterfaceError("placed MLIR design table does not match the selected designs")
     calls = dispatches(module)
     by_call = {dispatch.call: dispatch for dispatch in calls}
-    counts, contractions, pins = {}, {}, {}
+    counts, contractions, pins, checked = {}, {}, {}, {}
     for dispatch in calls:
         owner = dispatch.call.parent_op()
         while not isinstance(owner, (func.FuncOp, scf.ForOp)):
@@ -291,13 +308,16 @@ def verify(module, designs=None):
                                      or by_call[use.operation].attributes.get("unit") != attrs["unit"]
                                      for use in result.uses):
                 raise InterfaceError("resident result must have only consumers on the same unit")
+        counts[unit] = counts.get(unit, 0) + 1
+        if function in checked:
+            contractions[unit] += checked[function]
+            continue
         is_tile = attrs.get("kind") == builtin.StringAttr("tile")
         _check_tensor_body(dispatch.block, allow_scalar_loops=is_tile)
         try:
-            count = _verify_dispatch(dispatch, selected[unit] if designs is not None else None, pins)
+            count = checked[function] = _verify_dispatch(dispatch, selected[unit] if designs is not None else None, pins)
         except ValueError as exc:
             raise InterfaceError(str(exc)) from exc
-        counts[unit] = counts.get(unit, 0) + 1
         contractions[unit] = contractions.get(unit, 0) + count
     from merlin.compiler.interface.tiles import verify_reuse
 
