@@ -98,9 +98,11 @@ class AtlasMath:
         }
 
 
-# Raw little-endian BF16 words indexed by the input encoding. Generated with
-# atlas-torchao eea3fae chip.chip_ops.unary_table, checked against Penguin 6184baa.
+# Raw little-endian BF16 words indexed by the input encoding, from Penguin
+# 6184baa rtl-math. check_tables.py compares each against atlas-torchao eea3fae.
 TABLES = {
+    "sin": ("sin", "4d79d2af9d2cf5fe6f843356e3fd35dd76414dbd6990c2666c2ddda4b1e9e925"),
+    "cos": ("cos", "0e3fd07a75e0c0dd99727787e388a956fb74b2493da2dc5a47116796692e754d"),
     "tanh": ("tanh", "b3aa936ac8b5591f3cf38ded8b7d383b9c6729a3ab304d0b53f029af55accbc6"),
     "square": ("square", "6f08614d1fe61cbfd7b4f4275808cf1b5e79c4da403194fb08b9a98965ddba17"),
     "sqrt": ("sqrt", "7bd5222d1e3af2b82b6a5fc56c3c763fc8d1aa231bd8104790368c663148eed9"),

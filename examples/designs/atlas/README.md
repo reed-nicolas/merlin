@@ -58,7 +58,13 @@ Pass the exported `epsilon` for `layer_norm` and `rms_norm`.
 Both GELU approximations use `gelu_tanh`, with two multiplies for the cube.
 For `sigmoid` and `silu`, subtract the input from zero, floor at -128, apply VEXP, add one, and take the reciprocal.
 SiLU multiplies this gate by the original input.
+For a sinusoidal embedding, compute `angle = evaluate("phase", steps, frequencies=freq)` once.
+VMUL rounds both operands before multiplication.
+Pass the BF16 words to the unary tables with `evaluate("sin", angle)` and `evaluate("cos", angle)`.
 The software view lists each program's inputs and ordered instructions in `row_programs`.
 Each reduction produces one BF16 word per register pair before reducing the partials.
 The unary references contain every little-endian BF16 output in input word order, compressed with XZ.
 With the pinned reference submodules of atlas-torchao `eea3fae` initialized and its `src` on `PYTHONPATH`, run `python examples/designs/atlas/check_tables.py` to compare all words.
+VSIN and VCOS use Penguin `6184baa` RTL words.
+Atlas-torchao differs on 1,024 encodings per table starting at magnitude 65,536.
+The check pins the exact differences across all inputs.

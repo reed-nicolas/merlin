@@ -22,6 +22,7 @@ _SIGMOID = [
 ]
 
 PROGRAMS = {
+    "phase": {"inputs": ["x", "frequencies"], "stages": [["angle", "VMUL_BF16", "x", "frequencies"]]},
     "sigmoid": {"inputs": ["x"], "stages": _SIGMOID},
     "silu": {
         "inputs": ["x"],
@@ -134,14 +135,26 @@ def _operand(name, value):
     return _bits(value) if value.dtype == np.float32 else value
 
 
-def evaluate(program, data, **operands):
-    """Execute the declared stages on CPU FP32 or raw BF16 rows."""
+def _lookup(op, words):
     import numpy as np
 
     from merlin.contracts.numerics.elementwise import reference_table
-    from .isa import atlas
     from .nums import ELEMENTWISE
 
+    return np.frombuffer(reference_table(ELEMENTWISE[op]), dtype="<u2")[words]
+
+
+def evaluate(program, data, **operands):
+    """Execute a row program or unary table on CPU FP32 or raw BF16 rows."""
+    import numpy as np
+
+    from .isa import atlas
+    from .nums import TABLES
+
+    if program in TABLES:
+        if operands:
+            raise ValueError(f"{program} expects one input")
+        return _lookup(program, _operand("x", data))
     spec = PROGRAMS[program]
     first, *rest = spec["inputs"]
     expected = set(rest) - {"inv_n"}
@@ -164,7 +177,6 @@ def evaluate(program, data, **operands):
                 fn = {"add": np.add, "sub": np.subtract, "mul": np.multiply}[op]
                 value = _bits(fn(_wide(a), _wide(rhs[0])), truncate=op != "mul")
             else:
-                table = reference_table(ELEMENTWISE[op])
-                value = np.frombuffer(table, dtype="<u2")[a]
+                value = _lookup(op, a)
             values[name] = value
     return value
