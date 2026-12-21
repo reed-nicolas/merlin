@@ -58,7 +58,8 @@ def computation(root, positions):
     return sources, tuple(sorted(members, key=positions.__getitem__)), Region(block)
 
 
-def regions(design, ops, *, limit=256):
+def regions(design, ops, *, limit=None):
+    """Return matching regions in operation order, up to the optional limit."""
     mappings = design.software.get("elementwise_mappings", {})
     if not mappings:
         return []

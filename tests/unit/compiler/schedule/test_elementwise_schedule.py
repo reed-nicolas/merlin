@@ -13,7 +13,7 @@ from xdsl.rewriter import Rewriter
 
 from merlin.compiler.discovery import discover
 from merlin.compiler.frontend import FrontendProgram, ir
-from merlin.compiler.placement import outlined
+from merlin.compiler.placement import PlacementError, outlined, place
 from merlin.compiler.interface.elementwise import witness
 from merlin.compiler.interface.unary import emit
 from merlin.compiler.pipeline import lower_prepared
@@ -183,13 +183,12 @@ def test_atlas_scale_and_bias_canonicalize_negative_nan():
         assert words == expected * 128
 
 
-def test_elementwise_discovery_reports_only_omitted_matches():
-    design = load_design(ATLAS)
+def _relu_chain(count):
     tile = builtin.TensorType(builtin.bf16, (32, 32))
     entry = func.FuncOp("forward", ([tile], [tile]))
     module = builtin.ModuleOp([entry])
     value = entry.args[0]
-    sites = [f"site{i}" for i in range(257)]
+    sites = [f"site{i}" for i in range(count)]
     for site in sites:
         empty, op = emit(value, "clear_negative_bf16")
         op.attributes["prov.region_id"] = builtin.StringAttr(site)
@@ -197,6 +196,21 @@ def test_elementwise_discovery_reports_only_omitted_matches():
         value = op.results[0]
     entry.body.block.add_op(func.ReturnOp(value))
 
+    return module, sites
+
+
+def test_placement_never_silently_truncates_elementwise_matches():
+    design = load_design(ATLAS)
+    module, sites = _relu_chain(257)
+    text = ir.print_generic(module)
+    assert [s.site for s in place(text, [design], elementwise=True).sites] == sites
+    with pytest.raises(PlacementError, match="elementwise discovery limit of 256 "):
+        place(text, [design], elementwise=True, discovery_limit=256)
+
+
+def test_elementwise_discovery_reports_only_omitted_matches():
+    design = load_design(ATLAS)
+    module, sites = _relu_chain(257)
     bounded = discover(design, module, regions_only=True)
     assert bounded["elementwise_limit_reached"] is True
     assert [row["original_sites"] for row in bounded["elementwise"]] == [[site] for site in sites[:-1]]
