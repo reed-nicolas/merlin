@@ -3,14 +3,15 @@ from pathlib import Path
 import pytest
 
 from tests.assertions import raises
-from xdsl.dialects.builtin import StringAttr
+from xdsl.dialects.builtin import DictionaryAttr, StringAttr
+from xdsl.dialects.func import FuncOp
 
 from merlin.compiler.frontend import ir
 from merlin.compiler.frontend.prepare import FrontendProgram
 from merlin.compiler.interface import InterfaceError, verify
-from merlin.compiler.interface.tiles import RECIPE_SET, SOURCE, TILE, materialize_tiles, reference_recipe, tile_program
+from merlin.compiler.interface.tiles import PINS, RECIPE_SET, SOURCE, TILE, materialize_tiles, reference_recipe, tile_program
 from merlin.compiler.pipeline import lower_prepared
-from merlin.compiler.placement import PlacementError
+from merlin.compiler.placement import PlacementError, outlined
 from merlin.contracts import load_design
 from merlin.oot.repository.forms import forms_of
 
@@ -403,3 +404,68 @@ def test_tile_admission_is_limited_to_verified_values(tmp_path):
     op.parent_block().insert_op_before(EmptyOp([], op.results[0].type), op)
     with raises(FrontendRefusal, contains="C06 (received)"):
         prepare_program(make_program(), "as_authored", verify_tiles=verify_tiles)
+
+
+def two_outlined_tiles(design, mapping="mxu1_matmul", body=None):
+    module = ir.parse(tile_program(design, mapping, outlined=True))
+    block = ir.entry_function(module).body.block
+    first, ret = block.ops
+    attributes = {key: value for key, value in outlined.dispatches(module)[0].attributes.items()}
+    region = outlined.tile_region(design, body or mapping, [value.type for value in block.args])
+    second = outlined.insert(module, block.args, [first.results[0].type], region, attributes)
+    block.insert_op_before(second, ret)
+    ret.operands = second.results
+    return module
+
+
+def test_each_tile_is_checked_after_an_equal_one_passed():
+    design = load_design(Path(__file__).resolve().parents[4] / "examples/designs/atlas/spec")
+    module = two_outlined_tiles(design)
+    assert outlined.verify(module, [design])["dispatches"] == {"atlas": 2}
+    with raises(InterfaceError, contains="body disagrees"):
+        outlined.verify(two_outlined_tiles(design, body="mxu0_matmul"), [design])
+    second = outlined.dispatches(module)[1]
+    placement = second.function.attributes[outlined.PLACEMENT]
+    for pin in ("contract_sha256", "mapping"):
+        value = StringAttr("0" * 64 if pin == "contract_sha256" else "mxu0_matmul")
+        second.function.attributes[outlined.PLACEMENT] = DictionaryAttr({**placement.data, pin: value})
+        with raises(InterfaceError, contains="contract digest"):
+            outlined.verify(module, [design])
+    second.function.attributes[outlined.PLACEMENT] = placement
+    callee, second.call.callee = second.call.callee, outlined.dispatches(module)[0].call.callee
+    with raises(InterfaceError, contains="one direct entry-block call site"):
+        outlined.verify(module, [design])
+    second.call.callee = callee
+    module.body.block.add_op(FuncOp.external("forward", [], []))
+    with raises(InterfaceError, contains="invalid standard MLIR"):
+        outlined.verify(module, [design])
+
+
+def test_tile_pins_follow_a_design_changed_between_passes():
+    design = load_design(Path(__file__).resolve().parents[4] / "examples/designs/atlas/spec")
+    module = two_outlined_tiles(design)
+    outlined.verify(module, [design])
+    design.software["programming"]["independent_dispatches"] = "changed"
+    with raises(InterfaceError, contains="design table does not match"):
+        outlined.verify(module, [design])
+    module.attributes[outlined.UNITS] = DictionaryAttr({design.name: StringAttr(design.sha256)})
+    with raises(InterfaceError, contains="differs from the module's unit pin"):
+        outlined.verify(module, [design])
+
+
+def test_names_reserved_once_match_names_found_by_scanning():
+    design = load_design(Path(__file__).resolve().parents[4] / "examples/designs/atlas/spec")
+    mapping = "mxu1_matmul"
+
+    def placed(names):
+        module = ir.parse(tile_program(design, mapping, outlined=True))
+        block = ir.entry_function(module).body.block
+        pins = {key: outlined.dispatches(module)[0].attributes[key] for key in PINS}
+        shared = outlined.function_names(module) if names else None
+        for _ in range(3):
+            block.insert_op_before(outlined.insert_tile(module, design, mapping, block.args, block.first_op.results[0].type,
+                                                        pins, names=shared), block.last_op)
+        assert shared is None or shared == outlined.function_names(module)
+        return ir.print_generic(module)
+
+    assert placed(True) == placed(False)
