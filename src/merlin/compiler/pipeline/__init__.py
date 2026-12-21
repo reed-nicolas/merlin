@@ -285,12 +285,12 @@ def _dispatch_benchmark(runner, bundle, prepared, normalized, text, kinds, refer
 
                 materialize_tiles(trial, designs, tile_recipe, host=candidate.host_tiles)
             stamp(trial, prepared.name, candidate.units)
-        trial.verify()
         if outlined:
             from merlin.compiler.placement.outlined import verify as verify_outlined
 
-            verify_outlined(trial, designs)
+            verify_outlined(trial, designs)  # also runs the standard MLIR verifier
         else:
+            trial.verify()
             verify(trial)
         trial_text = ir.print_generic(trial)
         pin = hashlib.sha256(trial_text.encode()).hexdigest()
@@ -563,14 +563,15 @@ def _lower_programs(programs, bundle, designs, plan, *, intake_s, check_level, k
                 placement.search["tile_reuse_candidates"] = options
                 placement.search["selected_tile_reuse"] = selected_reuse
                 placement.search["tile_reuse_search"] = study
-        module.verify()
+        if not outlined:
+            module.verify()
         lap("materialize")
         schedule = None
         if outlined:
             from merlin.compiler.placement.outlined import verify as verify_outlined
             from merlin.compiler.schedule import program as program_schedule
 
-            census = verify_outlined(module, designs)
+            census = verify_outlined(module, designs)  # also runs the standard MLIR verifier
             schedule = program_schedule.build(module, verified=True)
         else:
             census = verify_interface(module, designs)
