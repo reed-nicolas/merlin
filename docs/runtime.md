@@ -162,8 +162,9 @@ is loaded.
 
 `PlacedProgram.image_graph(selection)` builds such a graph from placed MLIR.
 The selection maps each dispatch, alone or in a connected group, to an image
-symbol. A backend that supports adjacent independent chains in one image
-can pass `independent=True` to both `image_graph` and `verify_image_graph`.
+symbol. A design can declare `independent_dispatches: true` in its software
+`programming` section to allow adjacent independent chains in one image.
+Both `image_graph` and `verify_image_graph` use this declaration.
 Each external SSA value then gets one input port in first-use order.
 The backend must check physical capacity. The default and bare-pointer
 groups still require connectivity and preserve repeated operands.

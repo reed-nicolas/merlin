@@ -27,6 +27,8 @@ class PlacedProgram:
         self.module = ir.parse(source, dialects=dialects)
         designs = [design] if isinstance(design, Design) else design
         outlined.verify(self.module, designs)
+        self._independent_units = {d.name for d in designs
+                                   if d.software["programming"].get("independent_dispatches") is True}
         self.schedule = (program.build(self.module, verified=True) if schedule is None
                          else program.read(schedule, self.module, verified=True))
         dispatches = {row.function.sym_name.data: row for row in outlined.dispatches(self.module)}
@@ -71,13 +73,16 @@ class PlacedProgram:
         self._bound.update(checked.indices)
         return checked
 
-    def image_graph(self, selection: Mapping[tuple[int, ...], str], *,
-                    independent=False) -> tuple[str, dict[str, str], dict[str, str]]:
+    def image_ports(self, rows):
+        """Return external operands and escaping results in the unit's image ABI order."""
+        return _image_ports(rows, independent=rows[0].unit in self._independent_units)
+
+    def image_graph(self, selection: Mapping[tuple[int, ...], str]) -> tuple[str, dict[str, str], dict[str, str]]:
         """Return a typed call graph, its placed image slices, and its outlined host regions.
 
         By default each symbol covers one dispatch or a connected group.
-        With independent=True adjacent chains can share an image and repeated
-        inputs share one port. Slices keep the call's tensor types and port
+        Units declaring independent_dispatches can share an image across
+        chains and use one port per input. Slices keep the tensor types and port
         order for ``link_runtime_calls``. Host spans keep their graph ABI.
         """
         if self._bound or self.module.attributes.get(outlined.REUSE, builtin.ArrayAttr([])).data:
@@ -89,7 +94,8 @@ class PlacedProgram:
             raise ValueError("an image graph requires distinct symbols covering each dispatch once")
         for indices, _ in ordered:
             if len(indices) > 1:
-                program.group(self.schedule, indices, independent=independent)
+                unit = self.dispatches[indices[0]].unit
+                program.group(self.schedule, indices, independent=unit in self._independent_units)
         module = self.module.clone()
         entry = ir.entry_function(module)
         block = entry.body.block
@@ -111,6 +117,7 @@ class PlacedProgram:
 
         for indices, symbol in ordered:
             members = [rows[index] for index in indices]
+            independent = members[0].unit in self._independent_units
             text, inputs, outputs = _typed_slice(module, members, entry.sym_name.data, independent=independent)
             slices[symbol] = text
             calls = {row.call for row in members}
@@ -178,7 +185,7 @@ class PlacedProgram:
         return row
 
 
-def image_ports(rows, *, independent=False):
+def _image_ports(rows, *, independent):
     """Return external operands and escaping results in image ABI order."""
     calls = {row.call for row in rows}
     produced = [value for row in rows for value in row.call.results]
@@ -192,7 +199,7 @@ def image_ports(rows, *, independent=False):
 
 def _typed_slice(module, rows, entry, *, independent):
     """Return one dispatch or group as placed MLIR with its call's ports."""
-    inputs, outputs = image_ports(rows, independent=independent)
+    inputs, outputs = _image_ports(rows, independent=independent)
     block = Block(arg_types=[value.type for value in inputs])
     arguments = iter(block.args)
     mapped = dict(zip(inputs, block.args, strict=True)) if independent else {}
