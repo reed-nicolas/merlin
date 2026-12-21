@@ -1,11 +1,32 @@
 """Portable declarations for strict BF16 elementwise mappings."""
 
+from base64 import b64decode
+from hashlib import sha256
+import lzma
+
 from merlin.contracts.isa.policy import forbidden, refuse
 
 
 PREDICATES = {"add": "arith.addf", "multiply": "arith.mulf"}
 ROWS = frozenset({"row_sum_f32_tree", "row_max_total"})
 UNARY = ROWS | frozenset({"clear_negative_bf16", "scaled_e4m3_rne"})
+
+
+def table_operation(op):
+    """Designs name their own unary tables without redefining built-in operations."""
+    return isinstance(op, str) and op.isidentifier() and op not in PREDICATES and op not in UNARY
+
+
+def reference_table(row):
+    """Recover and check one complete little-endian BF16 unary reference."""
+    try:
+        decoder = lzma.LZMADecompressor(format=lzma.FORMAT_XZ, memlimit=32 << 20)
+        words = decoder.decompress(b64decode(row["words_xz"], validate=True), max_length=131073)
+    except (lzma.LZMAError, TypeError, ValueError) as error:
+        raise ValueError("invalid compressed unary table") from error
+    if not decoder.eof or decoder.unused_data or len(words) != 131072 or sha256(words).hexdigest() != row["sha256"]:
+        raise ValueError("unary table length or digest mismatch")
+    return words
 
 
 def validate_elementwise(design, instructions):
@@ -15,19 +36,27 @@ def validate_elementwise(design, instructions):
         raise ValueError("elementwise semantics and mappings must be dictionaries")
     formats = design.numerics["formats"]
     for name, row in semantics.items():
+        fields = {"format", "rounding", "operations"}
+        table = isinstance(row, dict) and row.get("rounding") == "table"
+        if table:
+            fields.update({"sha256", "words_xz"})
         if (not isinstance(name, str) or not name.isidentifier()
-                or not isinstance(row, dict) or set(row) != {"format", "rounding", "operations"}):
+                or not isinstance(row, dict) or set(row) != fields):
             raise ValueError("invalid elementwise numerical semantics")
         fmt = formats.get(row["format"], {}) if isinstance(row["format"], str) else {}
         operations = row["operations"]
         if ((fmt.get("name"), fmt.get("bits"), fmt.get("kind")) != ("bf16.raw", 16, "floating")
-                or not (row["rounding"] == "nearest_even" and operations != ["row_max_total"]
+                or not (table or row["rounding"] == "nearest_even" and operations != ["row_max_total"]
                         or row["rounding"] == "exact" and operations == ["row_max_total"]
                         or row["rounding"] == "truncate" and operations == ["add"])
                 or not isinstance(operations, list) or not operations
-                or any(not isinstance(op, str) or op not in PREDICATES.keys() | UNARY for op in operations)
+                or any(not isinstance(op, str) or not table and op not in PREDICATES.keys() | UNARY for op in operations)
                 or len(set(operations)) != len(operations)):
             raise ValueError(f"{name}: expected supported BF16 lane operations and their rounding")
+        if table:
+            if len(operations) != 1 or not table_operation(operations[0]):
+                raise ValueError(f"{name}: expected one distinct unary table operation")
+            reference_table(row)
 
     for name, mapping in mappings.items():
         if (not isinstance(name, str) or not name.isidentifier() or name in design.software["mappings"]
@@ -47,7 +76,8 @@ def validate_elementwise(design, instructions):
         elif "result_shape" in mapping:
             raise ValueError(f"{name}: only row reductions declare a result shape")
         binding = mapping["instruction"]
-        if set(operations) <= UNARY or isinstance(binding, dict) and set(binding) == {"id"}:
+        if (arithmetic["rounding"] == "table" or set(operations) <= UNARY
+                or isinstance(binding, dict) and set(binding) == {"id"}):
             if (len(operations) != 1 or not isinstance(binding, dict) or set(binding) != {"id"}
                     or not isinstance(binding["id"], str) or binding["id"] not in instructions):
                 raise ValueError(f"{name}: a direct lane mapping requires one operation and one explicit instruction")

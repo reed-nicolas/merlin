@@ -1,6 +1,8 @@
 """Atlas lane equations for FP8 conversion and BF16 matrix accumulation."""
 
+from base64 import b64encode
 from dataclasses import dataclass
+from pathlib import Path
 
 from merlin.contracts import floating, scalar
 
@@ -94,6 +96,21 @@ class AtlasMath:
         }
 
 
+# Raw little-endian BF16 words indexed by the input encoding. Generated with
+# atlas-torchao eea3fae chip.chip_ops.unary_table, checked against Penguin 6184baa.
+TABLES = {
+    "exp": ("exp", "2a7c2926e33679d733be4da69c15e9bdd790c9399dcefdbfaa4bc5059a34b59c"),
+    "reciprocal": ("rcp", "c61286dc1754fcd6be2cb578042df5162395050ae300f064206863060e2c0109"),
+}
+
+
+def _reference(name):
+    file, digest = TABLES[name]
+    compressed = (Path(__spec__.origin).parent / "tables" / f"{file}.bin.xz").read_bytes()
+    return {"format": "result", "rounding": "table", "operations": [name],
+            "sha256": digest, "words_xz": b64encode(compressed).decode("ascii")}
+
+
 # VMUL_BF16 restores the scale after the last readout. VADD_BF16 adds bias
 # in f32 after the output cast, then keeps bits 31:16. Both canonicalize
 # every NaN result, including negative NaNs, and preserve signed zeros.
@@ -102,6 +119,7 @@ VPU_BF16_RESULT = scalar("vpu_bf16_result", [("word", 16, False)], (16, False),
 
 # Portable names for the lane equations of relu_bf16 and VFP8PACK.
 ELEMENTWISE = {
+    **{name: _reference(name) for name in TABLES},
     "row_max": {"format": "result", "rounding": "exact", "operations": ["row_max_total"]},
     "row_sum": {"format": "result", "rounding": "nearest_even", "operations": ["row_sum_f32_tree"]},
     "scale": {"format": "result", "rounding": "nearest_even", "operations": ["multiply"]},

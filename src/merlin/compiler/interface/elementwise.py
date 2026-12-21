@@ -10,7 +10,7 @@ from xdsl.ir import Block, Operation, Region
 from xdsl.ir.affine import AffineMap
 
 from merlin.compiler.interface import InterfaceError
-from merlin.contracts.numerics.elementwise import PREDICATES, UNARY
+from merlin.contracts.numerics.elementwise import PREDICATES, UNARY, reference_table, table_operation
 
 
 @dataclass(frozen=True)
@@ -212,7 +212,8 @@ def mapping(design, name, result):
     rows, columns = result.shape
     _require(columns == declared["columns"] and rows <= declared["max_rows"]
              and result.operation in arithmetic["operations"]
-             and result.rounding == arithmetic["rounding"],
+             and result.rounding == arithmetic["rounding"]
+             and getattr(result, "sha256", None) == arithmetic.get("sha256"),
              "elementwise body exceeds the mapping's shape or numerical limits")
     if set(declared["instruction"]) == {"id"}:
         _require(rows == declared["max_rows"], "direct mapping requires the complete declared tile")
@@ -223,6 +224,10 @@ def recognize(block, operations=None):
     """Recognize strict numerical semantics from the isolated computation."""
     if operations is None:
         operations = (*PREDICATES, *sorted(UNARY))
+        # Without a selected mapping the body suggests a name. Match still checks the full graph.
+        body = block.last_op.prev_op if isinstance(block.last_op, func.ReturnOp) else None
+        if isinstance(body, GenericOp) and body.doc is not None and table_operation(body.doc.data):
+            operations = (body.doc.data,)
     if len(block.args) == 2 and "add" in operations:
         return _binary(block)
     rejection = None
@@ -233,11 +238,11 @@ def recognize(block, operations=None):
                 return result
         except InterfaceError as error:
             rejection = error
-    if set(operations) & UNARY:
+    if set(operations) - PREDICATES.keys():
         from merlin.compiler.interface.unary import match
 
         for operation in operations:
-            if operation in UNARY:
+            if operation not in PREDICATES:
                 try:
                     return match(block, operation)
                 except InterfaceError:
@@ -253,20 +258,23 @@ def witness(design, name, operation, rows):
     from merlin.compiler.placement import outlined
 
     declared = design.software.get("elementwise_mappings", {}).get(name)
-    _require(declared is not None and operation in PREDICATES.keys() | UNARY,
+    _require(declared is not None and operation in design.numerics["elementwise"][declared["semantics"]]["operations"],
              "unknown elementwise probe mapping or operation")
-    if operation in UNARY or operation == "add" and set(declared["instruction"]) == {"id"}:
+    if operation not in PREDICATES or operation == "add" and set(declared["instruction"]) == {"id"}:
         from xdsl.dialects import builtin
 
         from merlin.compiler.interface.unary import emit
 
         typ = TensorType(bf16, (rows, declared["columns"]))
-        inputs = [typ] if operation in UNARY else [typ, TensorType(bf16, (declared["columns"],))]
+        inputs = [typ] if operation not in PREDICATES else [typ, TensorType(bf16, (declared["columns"],))]
         block = Block(arg_types=inputs)
         if len(block.args) == 2:
             empty, compute = emit_add(*block.args, rounding="truncate")
         else:
-            empty, compute = emit(block.args[0], operation, scale_code=127 if operation == "scaled_e4m3_rne" else None)
+            arithmetic = design.numerics["elementwise"][declared["semantics"]]
+            table = reference_table(arithmetic) if arithmetic["rounding"] == "table" else None
+            empty, compute = emit(block.args[0], operation, table=table,
+                                  scale_code=127 if operation == "scaled_e4m3_rne" else None)
         result = compute.results[0]
         block.add_ops([empty, compute, func.ReturnOp(result)])
         if len(block.args) == 2:
