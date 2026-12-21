@@ -4,13 +4,13 @@ from dataclasses import dataclass
 import struct
 
 from xdsl.dialects import arith, func, tensor
-from xdsl.dialects.builtin import FloatAttr, NoneAttr, TensorType, bf16, f32
+from xdsl.dialects.builtin import FloatAttr, IntegerAttr, NoneAttr, TensorType, bf16, f32, i16
 from xdsl.dialects.linalg.ops import GenericOp, YieldOp
 from xdsl.ir import Block, Operation, Region
 from xdsl.ir.affine import AffineMap
 
 from merlin.compiler.interface import InterfaceError
-from merlin.contracts.numerics.elementwise import PREDICATES, UNARY, reference_table, table_operation
+from merlin.contracts.numerics.elementwise import BINARY, PREDICATES, UNARY, reference_table, table_operation
 
 
 @dataclass(frozen=True)
@@ -152,6 +152,8 @@ class Binary:
     operation: str
     shape: tuple[int, int]
     rounding: str
+    immediate_bits: int | None = None
+    immediate_index: int | None = None
 
 
 def lane_graph(block, *, budget=80):
@@ -168,40 +170,85 @@ def lane_graph(block, *, budget=80):
 
 def emit_add(lhs, rhs, *, rounding):
     """Add BF16 lanes in f32, then truncate to BF16 with a canonical NaN."""
-    from xdsl.dialects.builtin import AffineMapAttr, i16, i32
+    _require(rounding == "truncate", "unsupported two-input add rounding")
+    return emit_binary("add", lhs, rhs)
+
+
+def emit_binary(operation, lhs, rhs):
+    """Build an exact BF16 lane equation with a tile, row, or raw BF16 literal."""
+    from xdsl.dialects.builtin import AffineMapAttr, StringAttr, i32
     from xdsl.dialects.linalg.attrs import IteratorTypeAttr
 
     from merlin.compiler.lower.quant.anchored import Scalar as Builder
 
-    _require(rounding == "truncate", "unsupported two-input add rounding")
-    _require(all(isinstance(t, TensorType) and t.element_type == bf16 and isinstance(t.encoding, NoneAttr)
-                 for t in (lhs.type, rhs.type)), "lane add requires dense BF16 inputs")
-    shape = lhs.type.get_shape()
-    _require(len(shape) == 2 and min(shape) > 0 and rhs.type.get_shape() in (shape, shape[1:]),
-             "lane add requires a tile and a matching tile or row")
+    _require(all(0 <= v <= 65535 for v in (lhs, rhs) if type(v) is int), "invalid BF16 literal")
+    inputs = [v for v in (lhs, rhs) if type(v) is not int]
+    _require(operation in BINARY and inputs and all(isinstance(v.type, TensorType)
+             and v.type.element_type == bf16 and isinstance(v.type.encoding, NoneAttr) for v in inputs),
+             "binary mapping requires dense BF16 inputs")
+    typ = inputs[0].type
+    shape = typ.get_shape()
+    _require(len(shape) == 2 and min(shape) > 0 and (inputs[-1].type == typ or
+             operation == "add" and inputs[-1].type.get_shape() == shape[1:]),
+             "expected a tile and a matching tile or row")
     identity = AffineMapAttr(AffineMap.identity(2))
-    right = identity if rhs.type == lhs.type else AffineMapAttr(AffineMap.from_callable(lambda i, j: (j,)))
-    empty = tensor.EmptyOp([], lhs.type)
-    block = Block(arg_types=[bf16] * 3)
+    maps = [identity if v.type == typ else AffineMapAttr(AffineMap.from_callable(lambda i, j: (j,)))
+            for v in inputs]
+    empty = tensor.EmptyOp([], typ)
+    block = Block(arg_types=[bf16] * (len(inputs) + 1))
     b = Builder(block)
-    x, y, _ = block.args
-    total = b.emit(arith.AddfOp, b.emit(arith.ExtFOp, x, f32), b.emit(arith.ExtFOp, y, f32))
-    nan = b.emit(arith.CmpfOp, total, total, "uno")
-    high = b.emit(arith.ShRUIOp, b.emit(arith.BitcastOp, total, i32), b.constant(16))
-    bits = b.emit(arith.SelectOp, nan, b.constant(0x7fc0), high)
-    block.add_op(YieldOp(b.emit(arith.BitcastOp, b.emit(arith.TruncIOp, bits, i16), bf16)))
-    return empty, GenericOp([lhs, rhs], [empty.tensor], Region(block), [identity, right, identity],
-                            [IteratorTypeAttr.parallel()] * 2, [lhs.type])
+    e = b.emit
+    args = iter(block.args)
+    x, y = [e(arith.BitcastOp, b.constant(v, i16), bf16) if type(v) is int else next(args)
+            for v in (lhs, rhs)]
+    if operation == "maximum":
+        def key(value):
+            bits = e(arith.BitcastOp, value, i16)
+            sign = e(arith.ShRSIOp, bits, b.constant(15, i16))
+            return e(arith.XOrIOp, bits, e(arith.AndIOp, sign, b.constant(0x7fff, i16)))
+
+        result = e(arith.SelectOp, e(arith.CmpiOp, key(x), key(y), "sgt"), x, y)
+    else:
+        op = {"add": arith.AddfOp, "subtract": arith.SubfOp, "multiply": arith.MulfOp}[operation]
+        total = e(op, e(arith.ExtFOp, x, f32), e(arith.ExtFOp, y, f32))
+        nan = e(arith.CmpfOp, total, total, "uno")
+        if BINARY[operation] == "nearest_even":
+            result = e(arith.SelectOp, nan, e(arith.BitcastOp, b.constant(0x7fc0, i16), bf16),
+                       e(arith.TruncFOp, total, bf16))
+        else:
+            high = e(arith.ShRUIOp, e(arith.BitcastOp, total, i32), b.constant(16))
+            bits = e(arith.SelectOp, nan, b.constant(0x7fc0), high)
+            result = e(arith.BitcastOp, e(arith.TruncIOp, bits, i16), bf16)
+    block.add_op(YieldOp(result))
+    doc = None if operation == "add" and len(inputs) == 2 and lhs is not rhs else StringAttr(operation)
+    return empty, GenericOp(inputs, [empty.tensor], Region(block), [*maps, identity],
+                            [IteratorTypeAttr.parallel()] * 2, [typ], doc=doc)
 
 
-def _binary(block):
+def _binary(block, operation):
     from merlin.compiler.frontend import ir
 
-    expected = Block(arg_types=block.arg_types)
-    empty, op = emit_add(*expected.args, rounding="truncate")
-    expected.add_ops([empty, op, func.ReturnOp(*op.results)])
-    _require(ir.same_typed_graph(expected, lane_graph(block)), "lane add differs from its declared arithmetic")
-    return Binary("add", block.args[0].type.get_shape(), "truncate")
+    body = block.last_op.prev_op
+    _require(isinstance(body, GenericOp) and len(block.args) in (1, 2), "expected binary lane operands")
+    graph = lane_graph(block)
+    bits = None
+    if len(body.inputs) == 1:
+        literal = body.body.block.first_op
+        _require(isinstance(literal, arith.ConstantOp) and isinstance(literal.value, IntegerAttr)
+                 and literal.value.type == i16 and len(block.args) == 1, "missing BF16 literal")
+        bits = literal.value.value.data & 0xffff
+    for index in ((0, 1) if bits is not None else (None,)):
+        expected = Block(arg_types=block.arg_types)
+        args = list(expected.args)
+        if index is not None:
+            args.insert(index, bits)
+        elif len(args) == 1:
+            args *= 2
+        empty, op = emit_binary(operation, *args)
+        expected.add_ops([empty, op, func.ReturnOp(*op.results)])
+        if ir.same_typed_graph(expected, graph):
+            return Binary(operation, block.args[0].type.get_shape(), BINARY[operation], bits, index)
+    raise InterfaceError("lane body differs from its declared arithmetic")
 
 
 def mapping(design, name, result):
@@ -215,6 +262,8 @@ def mapping(design, name, result):
              and result.rounding == arithmetic["rounding"]
              and getattr(result, "sha256", None) == arithmetic.get("sha256"),
              "elementwise body exceeds the mapping's shape or numerical limits")
+    if isinstance(result, Binary):
+        _require(set(declared["instruction"]) == {"id"}, "binary lanes require a direct mapping")
     if set(declared["instruction"]) == {"id"}:
         _require(rows == declared["max_rows"], "direct mapping requires the complete declared tile")
     return declared
@@ -222,14 +271,18 @@ def mapping(design, name, result):
 
 def recognize(block, operations=None):
     """Recognize strict numerical semantics from the isolated computation."""
+    body = block.last_op.prev_op if isinstance(block.last_op, func.ReturnOp) else None
+    if isinstance(body, GenericOp) and body.doc is not None and body.doc.data in BINARY:
+        operation = body.doc.data
+        _require(operations is None or operation in operations, "binary operation differs from mapping")
+        return _binary(block, operation)
     if operations is None:
         operations = (*PREDICATES, *sorted(UNARY))
         # Without a selected mapping the body suggests a name. Match still checks the full graph.
-        body = block.last_op.prev_op if isinstance(block.last_op, func.ReturnOp) else None
         if isinstance(body, GenericOp) and body.doc is not None and table_operation(body.doc.data):
             operations = (body.doc.data,)
     if len(block.args) == 2 and "add" in operations:
-        return _binary(block)
+        return _binary(block, "add")
     rejection = None
     if set(operations) & PREDICATES.keys():
         try:
@@ -266,10 +319,12 @@ def witness(design, name, operation, rows):
         from merlin.compiler.interface.unary import emit
 
         typ = TensorType(bf16, (rows, declared["columns"]))
-        inputs = [typ] if operation not in PREDICATES else [typ, TensorType(bf16, (declared["columns"],))]
+        inputs = [typ]
+        if operation in BINARY:
+            inputs.append(TensorType(bf16, (declared["columns"],)) if operation == "add" else typ)
         block = Block(arg_types=inputs)
         if len(block.args) == 2:
-            empty, compute = emit_add(*block.args, rounding="truncate")
+            empty, compute = emit_binary(operation, *block.args)
         else:
             arithmetic = design.numerics["elementwise"][declared["semantics"]]
             table = reference_table(arithmetic) if arithmetic["rounding"] == "table" else None
@@ -277,7 +332,7 @@ def witness(design, name, operation, rows):
                                   scale_code=127 if operation == "scaled_e4m3_rne" else None)
         result = compute.results[0]
         block.add_ops([empty, compute, func.ReturnOp(result)])
-        if len(block.args) == 2:
+        if operation == "add":
             # A direct add may instead bind a scalar immediate.
             decoded = recognize(block)
             try:

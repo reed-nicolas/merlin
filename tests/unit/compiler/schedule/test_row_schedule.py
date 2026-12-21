@@ -91,3 +91,71 @@ def test_residual_add_places_two_independent_tiles_on_the_truncating_adder():
     np.testing.assert_array_equal(evaluate_row("residual_add", x, residual=y), expected)
     with pytest.raises(ValueError, match="expects inputs"):
         evaluate_row("residual_add", x, other=y)
+
+
+@pytest.mark.parametrize("name", ["sigmoid", "silu", "gelu_tanh", "rms_norm", "layer_norm", "softmax",
+                                  "phase", "residual_add"])
+def test_row_program(name):
+    from examples.designs.atlas.spec import rows
+    from merlin.compiler.interface.rows import emit_rows
+
+    design = load_design(SPEC)
+    program = design.software["row_programs"][name]
+    data = np.random.default_rng(1).normal(size=(32, 32)).astype(storage_dtype("bf16"))
+    args, tensors, kwargs = [], [], {}
+    tile = builtin.TensorType(builtin.bf16, (32, 32))
+    for key in program["inputs"]:
+        if key in ("inv_n", "epsilon"):
+            args.append(int(rows._bits(1 / 32 if key == "inv_n" else 1e-6)))
+            if key == "epsilon":
+                kwargs[key] = 1e-6
+        else:
+            if tensors:
+                kwargs[key] = data.view(np.uint16)
+            tensors.append(data)
+            args.append(None)
+    f = func.FuncOp("forward", ([tile] * len(tensors), [tile]))
+    inputs = iter(f.args)
+    ops = emit_rows(design, name, *(next(inputs) if x is None else x for x in args))
+    f.body.block.add_ops([*ops, func.ReturnOp(*ops[-1].results)])
+    source = FrontendProgram.from_prepared_ir(name, ir.print_generic(builtin.ModuleOp([f])))
+    plan = {"schema": "merlin.plan", "placement": {"automatic": {}}}
+    module = ir.parse(lower_prepared(source, [design], plan, outlined=True).text)
+    calls = outlined.dispatches(module)
+    mappings = design.software["elementwise_mappings"]
+    assert [mappings[d.mapping]["instruction"]["id"] for d in calls] == [s[1] for s in program["stages"]]
+    assert outlined.verify(module, [design])["host_ops"] == 0
+    actual, = evaluate(module, tensors)
+    np.testing.assert_array_equal(actual.view(np.uint16), rows.evaluate(name, data.view(np.uint16), **kwargs))
+
+
+def test_row_program_requires_complete_tiles_and_unique_mappings():
+    from merlin.compiler.interface import InterfaceError
+    from merlin.compiler.interface.rows import emit_rows
+
+    design = load_design(SPEC)
+    for shape, dtype in [((16, 32), builtin.bf16), ((32, 32), builtin.f32)]:
+        f = func.FuncOp("forward", ([builtin.TensorType(dtype, shape)], []))
+        with pytest.raises(InterfaceError, match="complete BF16 tile"):
+            emit_rows(design, "silu", *f.args)
+    mappings = design.software["elementwise_mappings"]
+    tile = builtin.TensorType(builtin.bf16, (32, 32))
+    f = func.FuncOp("forward", ([tile], []))
+    mappings["another"] = mappings["subtract"]
+    with pytest.raises(InterfaceError, match="one complete tile mapping"):
+        emit_rows(design, "silu", *f.args)
+
+
+def test_binary_lane_checks_the_graph_and_the_literal_side():
+    from merlin.compiler.interface import InterfaceError
+    from merlin.compiler.interface.elementwise import emit_binary, recognize
+
+    tile = builtin.TensorType(builtin.bf16, (32, 32))
+    f = func.FuncOp("forward", ([tile], [tile]))
+    empty, op = emit_binary("subtract", 0xc300, f.args[0])
+    f.body.block.add_ops([empty, op, func.ReturnOp(*op.results)])
+    decoded = recognize(f.body.block)
+    assert (decoded.immediate_bits, decoded.immediate_index) == (0xc300, 0)
+    op.properties["doc"] = builtin.StringAttr("multiply")
+    with pytest.raises(InterfaceError, match="declared arithmetic"):
+        recognize(f.body.block)

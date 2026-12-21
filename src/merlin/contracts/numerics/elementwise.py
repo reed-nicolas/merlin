@@ -9,12 +9,15 @@ from merlin.contracts.isa.policy import forbidden, refuse
 
 PREDICATES = {"add": "arith.addf", "multiply": "arith.mulf"}
 ROWS = frozenset({"row_sum_f32_tree", "row_max_total"})
-UNARY = ROWS | frozenset({"clear_negative_bf16", "scaled_e4m3_rne"})
+BROADCAST = {op + "_broadcast": op for op in ROWS}
+BINARY = {"add": "truncate", "subtract": "truncate", "multiply": "nearest_even", "maximum": "exact"}
+UNARY = ROWS | frozenset(BROADCAST) | {"clear_negative_bf16", "scaled_e4m3_rne"}
+EXACT = {"row_max_total", "row_max_total_broadcast", "maximum"}
 
 
 def table_operation(op):
     """Designs name their own unary tables without redefining built-in operations."""
-    return isinstance(op, str) and op.isidentifier() and op not in PREDICATES and op not in UNARY
+    return isinstance(op, str) and op.isidentifier() and op not in BINARY and op not in UNARY
 
 
 def reference_table(row):
@@ -46,12 +49,13 @@ def validate_elementwise(design, instructions):
         fmt = formats.get(row["format"], {}) if isinstance(row["format"], str) else {}
         operations = row["operations"]
         if ((fmt.get("name"), fmt.get("bits"), fmt.get("kind")) != ("bf16.raw", 16, "floating")
-                or not (table or row["rounding"] == "nearest_even" and operations != ["row_max_total"]
-                        or row["rounding"] == "exact" and operations == ["row_max_total"]
-                        or row["rounding"] == "truncate" and operations == ["add"])
                 or not isinstance(operations, list) or not operations
-                or any(not isinstance(op, str) or not table and op not in PREDICATES.keys() | UNARY for op in operations)
-                or len(set(operations)) != len(operations)):
+                or any(not isinstance(op, str) for op in operations)
+                or len(set(operations)) != len(operations)
+                or not (table or row["rounding"] == "nearest_even"
+                        and set(operations) <= (PREDICATES.keys() | UNARY) - EXACT
+                        or len(operations) == 1 and row["rounding"] == "exact" and operations[0] in EXACT
+                        or row["rounding"] == "truncate" and operations in (["add"], ["subtract"]))):
             raise ValueError(f"{name}: expected supported BF16 lane operations and their rounding")
         if table:
             if len(operations) != 1 or not table_operation(operations[0]):
@@ -67,6 +71,10 @@ def validate_elementwise(design, instructions):
             raise ValueError(f"{name}: an elementwise mapping requires semantics and positive row limits")
         arithmetic = semantics[mapping["semantics"]]
         operations = arithmetic["operations"]
+        if set(operations) & BROADCAST.keys():
+            width = mapping["columns"]
+            if width < 2 or width > 32 or width & (width - 1):
+                raise ValueError(f"{name}: row broadcast requires a power-of-two width from 2 to 32")
         if set(operations) & ROWS:
             shape = mapping.get("result_shape")
             width = mapping["columns"]
@@ -83,7 +91,7 @@ def validate_elementwise(design, instructions):
                 raise ValueError(f"{name}: a direct lane mapping requires one operation and one explicit instruction")
             refuse(forbidden(design), [binding["id"]], f"elementwise mapping {name}")
         else:
-            if set(operations) & UNARY:
+            if set(operations) - PREDICATES.keys():
                 raise ValueError(f"{name}: cannot mix unary and scalar-immediate operations")
             if arithmetic["rounding"] != "nearest_even":
                 raise ValueError(f"{name}: scalar-immediate instructions require nearest-even rounding")
