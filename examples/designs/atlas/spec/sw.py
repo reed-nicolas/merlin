@@ -48,7 +48,8 @@ class AtlasTarget:
         self.rows = {"row_sum": "VREDSUM_ROW_BF16", "row_max": "VREDMAX_ROW_BF16"}
         self.vector = {"relu": "VRELU", "pack_fp8": "VFP8PACK",
                        "scale": "VMUL_BF16", "bias": "VADD_BF16",
-                       "exp": "VEXP", "reciprocal": "VRECIP_BF16"}
+                       "exp": "VEXP", "reciprocal": "VRECIP_BF16",
+                       "square": "VSQUARE_BF16", "sqrt": "VSQRT"}
         self.wait_instructions = ("DELAY", "DMA_WAIT_ANY")  # DMA_WAIT_ANY waits only for the selected channel
 
     def software(self, parameters):

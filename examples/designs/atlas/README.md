@@ -36,3 +36,22 @@ CIRCT extraction identifies decoder masks, operand fields, memories and compute 
 For aligned DMA and vector moves, the analysis reports exact VMEM and matrix-register row ranges. A DMA command reaches a consumer only after the wait for its channel. The modeled MXU commands expose their matrix-register operands while marking weight and accumulator slots unresolved, so the analysis stops any retention claim at those instructions. [Atlas effect bindings and RTL provenance](cca.json)
 
 [Simulator configuration](sims/) · [Source provenance](provenance/)
+
+## Evaluate row operations
+
+Run the Atlas reference from the Merlin checkout with NumPy.
+
+```python
+import numpy as np
+from examples.designs.atlas.spec.rows import evaluate
+
+x = np.array([[0, -0., -1000, -np.inf]], dtype=np.float32)
+assert evaluate("softmax", x).tolist() == [[0x3f00, 0x3f00, 0, 0]]
+```
+
+The [reference](spec/rows.py) accepts FP32 or raw BF16 rows and returns BF16 words.
+Pass the exported `epsilon` for `layer_norm` and `rms_norm`.
+The software view lists each program's inputs and ordered instructions in `row_programs`.
+Each reduction produces one BF16 word per register pair before reducing the partials.
+The unary references contain every little-endian BF16 output in input word order, compressed with XZ.
+With the pinned reference submodules of atlas-torchao `eea3fae` initialized and its `src` on `PYTHONPATH`, run `python examples/designs/atlas/check_tables.py` to compare all words.
