@@ -454,6 +454,13 @@ def test_tile_pins_follow_a_design_changed_between_passes():
     module.attributes[outlined.UNITS] = DictionaryAttr({design.name: StringAttr(design.sha256)})
     with raises(InterfaceError, contains="differs from the module's unit pin"):
         outlined.verify(module, [design])
+    # With every design digest renewed, the tile check itself runs, and it must expect the new pins.
+    calls = outlined.dispatches(module)
+    for dispatch in calls:
+        placement = dispatch.function.attributes[outlined.PLACEMENT]
+        dispatch.function.attributes[outlined.PLACEMENT] = DictionaryAttr(
+            {**placement.data, "design_sha256": StringAttr(design.sha256)})
+    assert outlined.verify(module, [design])["dispatches"] == {design.name: len(calls)}
 
 
 def test_names_reserved_once_match_names_found_by_scanning():
