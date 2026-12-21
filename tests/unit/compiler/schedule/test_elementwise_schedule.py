@@ -11,9 +11,11 @@ from xdsl.ir import Block
 from xdsl.ir.affine import AffineMap
 from xdsl.rewriter import Rewriter
 
+from merlin.compiler.discovery import discover
 from merlin.compiler.frontend import FrontendProgram, ir
 from merlin.compiler.placement import outlined
 from merlin.compiler.interface.elementwise import witness
+from merlin.compiler.interface.unary import emit
 from merlin.compiler.pipeline import lower_prepared
 from merlin.contracts import evaluate_scalar, load_design
 from merlin.oot.grading import dispatch_commands, probe
@@ -179,6 +181,28 @@ def test_atlas_scale_and_bias_canonicalize_negative_nan():
         actual, = evaluate(module, [a.view(storage_dtype("bf16")) for a in inputs])
         words = [evaluate_scalar(result, int(x)) for x in actual.view(np.uint16).flat]
         assert words == expected * 128
+
+
+def test_elementwise_discovery_reports_only_omitted_matches():
+    design = load_design(ATLAS)
+    tile = builtin.TensorType(builtin.bf16, (32, 32))
+    entry = func.FuncOp("forward", ([tile], [tile]))
+    module = builtin.ModuleOp([entry])
+    value = entry.args[0]
+    sites = [f"site{i}" for i in range(257)]
+    for site in sites:
+        empty, op = emit(value, "clear_negative_bf16")
+        op.attributes["prov.region_id"] = builtin.StringAttr(site)
+        entry.body.block.add_ops([empty, op])
+        value = op.results[0]
+    entry.body.block.add_op(func.ReturnOp(value))
+
+    bounded = discover(design, module, regions_only=True)
+    assert bounded["elementwise_limit_reached"] is True
+    assert [row["original_sites"] for row in bounded["elementwise"]] == [[site] for site in sites[:-1]]
+    exact = discover(design, module, limit=len(sites), regions_only=True)
+    assert exact["elementwise_limit_reached"] is False
+    assert [row["original_sites"] for row in exact["elementwise"]] == [[site] for site in sites]
 
 
 def test_unary_dispatch_checks_the_lane_equation_and_instruction_policy():

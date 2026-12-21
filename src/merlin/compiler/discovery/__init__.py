@@ -21,8 +21,10 @@ def discover(design, text, *, limit=256, regions_only=False):
     module.verify()
     ops = list(ir.entry_function(module).body.block.ops)
     report = dispatch_candidates(design, ops, limit=limit, regions_only=regions_only)
-    if elementwise := elementwise_regions(design, ops, limit=limit):
-        report["elementwise"] = elementwise
+    elementwise = elementwise_regions(design, ops, limit=limit + 1)
+    report["elementwise_limit_reached"] = len(elementwise) > limit
+    if elementwise:
+        report["elementwise"] = elementwise[:limit]
     direct = list(direct_regions(design, ops, report["regions"]))
     if direct:
         report["direct_convolutions"] = direct
