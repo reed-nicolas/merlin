@@ -20,7 +20,9 @@ from merlin.verification.reference import evaluate, storage_dtype
 SPEC = Path(__file__).resolve().parents[3] / "examples/designs/atlas/spec"
 
 
-@pytest.mark.parametrize("name,instruction", [("exp", "VEXP"), ("reciprocal", "VRECIP_BF16")])
+@pytest.mark.parametrize("name,instruction", [
+    ("exp", "VEXP"), ("reciprocal", "VRECIP_BF16"), ("square", "VSQUARE_BF16"), ("sqrt", "VSQRT"),
+])
 def test_named_unary(name, instruction):
     design = load_design(SPEC)
     assert design.software["elementwise_mappings"][name]["instruction"] == {"id": instruction}
@@ -96,3 +98,16 @@ def test_clamp_precedes_exp_and_preserves_ordered_special_values():
     words = evaluate_row("softmax", x)
     assert words.tolist() == [[0x3f00, 0x3f00, 0, 0], [0x7fc0] * 4, [0x3e80] * 4,
                               [0x7fc0] * 4, [0x7fc0, 0, 0, 0], [0x3db9, 0x3e7a, 0x3f2a, 0]]
+
+
+def test_norms_match_independent_reference_words():
+    from examples.designs.atlas.spec.rows import evaluate as evaluate_row
+
+    # Penguin rtl-math 6184baa uses centered products for LayerNorm and VSQUARE for RMSNorm.
+    words = [0x3a80, 0xba80, 0, 0x3b00, 0x3a00, 0xb980, 0x3a80, 0xba80]
+    x = np.array([words * 64], dtype=np.uint16)
+    layer = [0x3f02, 0xbf68, 0xbe4c, 0x3f9c, 0x3e1e, 0xbec0, 0x3f02, 0xbf68]
+    rms = [0x3e97, 0xbe97, 0, 0x3f17, 0x3e17, 0xbd97, 0x3e97, 0xbe97]
+    assert evaluate_row("layer_norm", x, epsilon=1e-6).tolist() == [layer * 64]
+    assert evaluate_row("layer_norm", x, epsilon=1e-5).tolist() != [layer * 64]
+    assert evaluate_row("rms_norm", x, epsilon=1e-5).tolist() == [rms * 64]
