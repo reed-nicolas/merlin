@@ -61,3 +61,33 @@ def test_row_mapping(name):
     mapping["result_shape"] = [32, 32]
     with pytest.raises(ValueError, match="row reduction"):
         design.validate()
+
+
+def test_residual_add_places_two_independent_tiles_on_the_truncating_adder():
+    from examples.designs.atlas.spec.rows import evaluate as evaluate_row
+    from merlin.compiler.interface.elementwise import emit_add
+
+    design = load_design(SPEC)
+    tile = builtin.TensorType(builtin.bf16, (32, 32))
+    f = func.FuncOp("forward", ([tile, tile], [tile]))
+    empty, add = emit_add(*f.args, rounding="truncate")
+    f.body.block.add_ops([empty, add, func.ReturnOp(*add.results)])
+    source = FrontendProgram.from_prepared_ir("residual_add", ir.print_generic(builtin.ModuleOp([f])))
+    plan = {"schema": "merlin.plan", "placement": {"automatic": {}}}
+    module = ir.parse(lower_prepared(source, [design], plan, outlined=True).text)
+    dispatch, = outlined.dispatches(module)
+    assert dispatch.call.operand_types == (tile, tile)
+    assert dispatch.mapping == "bias" and dispatch.elementwise().rounding == "truncate"
+    assert design.software["elementwise_mappings"][dispatch.mapping]["instruction"]["id"] == "VADD_BF16"
+
+    # Penguin 6184baa. The first sum would be 0x3f81 with nearest-even rounding.
+    x = np.full((32, 32), 0x3f80, np.uint16)
+    y = np.zeros_like(x)
+    y[:4, 0] = [0x3bc0, 0x3f80, 0xffc1, 0xbf80]
+    expected = x.copy()
+    expected[:4, 0] = [0x3f80, 0x4000, 0x7fc0, 0]
+    actual, = evaluate(module, [a.view(storage_dtype("bf16")) for a in (x, y)])
+    np.testing.assert_array_equal(actual.view(np.uint16), expected)
+    np.testing.assert_array_equal(evaluate_row("residual_add", x, residual=y), expected)
+    with pytest.raises(ValueError, match="expects inputs"):
+        evaluate_row("residual_add", x, other=y)
