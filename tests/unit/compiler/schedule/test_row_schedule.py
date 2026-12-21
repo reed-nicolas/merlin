@@ -1,5 +1,6 @@
 """Exact row bodies survive automatic placement and verification."""
 
+from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
@@ -127,6 +128,82 @@ def test_row_program(name):
     assert outlined.verify(module, [design])["host_ops"] == 0
     actual, = evaluate(module, tensors)
     np.testing.assert_array_equal(actual.view(np.uint16), rows.evaluate(name, data.view(np.uint16), **kwargs))
+
+
+@pytest.mark.parametrize("name, width", [("rms_norm", 40), ("layer_norm", 72)])
+def test_spelled_row_program_places_a_row_over_several_tiles(name, width):
+    from examples.designs.atlas.spec import rows
+    from merlin.compiler.interface.rows import emit_rows
+
+    design = load_design(SPEC)
+    spelled = rows.span(name, width)
+    count = -(-width // 32)
+    data = np.zeros((32, 32 * count), dtype=np.uint16)
+    data[:, :width] = rows._bits(np.random.default_rng(2).normal(size=(32, width)).astype(np.float32))
+    data[1, :width] = 0x8000
+    data[2, 3] = 0x7f80
+    tiles = [data[:, 32 * i:32 * i + 32] for i in range(count)] + [rows.lanes()]
+    tile = builtin.TensorType(builtin.bf16, (32, 32))
+    f = func.FuncOp("forward", ([tile] * len(tiles), [tile] * count))
+    program = {part: spelled[part] for part in ("inputs", "stages")}
+    view = replace(design, software={**design.software, "row_programs": {name: program}})
+    ops = emit_rows(view, name, *f.args, int(rows._bits(1e-6)))
+    values = {stage: op.results[0] for (stage, *_), op in zip(spelled["stages"], ops[1::2], strict=True)}
+    f.body.block.add_ops([*ops, func.ReturnOp(*(values[v] for v in spelled["outputs"]))])
+    source = FrontendProgram.from_prepared_ir(name, ir.print_generic(builtin.ModuleOp([f])))
+    plan = {"schema": "merlin.plan", "placement": {"automatic": {}}}
+    module = ir.parse(lower_prepared(source, [design], plan, outlined=True).text)
+    assert len(outlined.dispatches(module)) == len(spelled["stages"])
+    assert outlined.verify(module, [design])["host_ops"] == 0
+    actual = evaluate(module, [t.view(storage_dtype("bf16")) for t in tiles])
+    named = {f"x{i}": t for i, t in enumerate(tiles[:-1])}
+    expected = rows.evaluate(spelled, named.pop("x0"), lanes=tiles[-1], epsilon=1e-6, **named)
+    for a, b in zip(actual, expected, strict=True):
+        np.testing.assert_array_equal(a.view(np.uint16), np.broadcast_to(b, (32, 32)))
+    logical = np.concatenate([a.view(np.uint16) for a in actual], axis=1)[:, :width]
+    np.testing.assert_array_equal(logical, rows.evaluate(name, data[:, :width], epsilon=1e-6))
+
+
+def _hard_rows(rng, width):
+    from examples.designs.atlas.spec import rows
+
+    w = rows._bits(rng.normal(scale=3, size=(32, width)).astype(np.float32))
+    w[1] = rng.integers(0, 65536, width)  # every encoding class
+    w[2], w[3] = 0x8000, 0
+    w[4] = rows._bits(np.full(width, 1e20, np.float32))  # squares overflow
+    w[5], w[6], w[7] = w[0], w[0], w[0]
+    w[5, width // 2], w[6, 0], w[7, -1] = 0x7f80, 0xff80, 0x7fc0
+    w[8] = rows._bits(rng.normal(loc=3e19, scale=1e17, size=width).astype(np.float32))  # mean near overflow
+    w[9] = rows._bits(rng.normal(scale=1e38, size=width).astype(np.float32))  # partial sums overflow
+    w[10], w[10, -1] = 0x8000, 0
+    w[11] = rng.integers(0x8000, 0x8100, width)  # negative subnormals and -0
+    return w.astype(np.uint16)
+
+
+@pytest.mark.parametrize("name, eps", [("rms_norm", 1e-5), ("layer_norm", 1e-6)])
+@pytest.mark.parametrize("width", [2, 31, 33, 100, 1056])
+def test_spelled_row_matches_the_logical_row_on_hard_words(name, eps, width):
+    from examples.designs.atlas.spec import rows
+
+    data = _hard_rows(np.random.default_rng(width), width)
+    spelled = rows.span(name, width)
+    count = -(-width // 32)
+    padded = np.zeros((32, 32 * count), dtype=np.uint16)
+    padded[:, :width] = data
+    tiles = {f"x{i}": padded[:, 32 * i:32 * i + 32] for i in range(count)}
+    if "lanes" in spelled["inputs"]:
+        tiles["lanes"] = rows.lanes()
+    outputs = rows.evaluate(spelled, tiles.pop("x0"), epsilon=eps, **tiles)
+    actual = np.concatenate([np.broadcast_to(o, (32, 32)) for o in outputs], axis=1)[:, :width]
+    np.testing.assert_array_equal(actual, rows.evaluate(name, data, epsilon=eps))
+
+
+@pytest.mark.parametrize("name, width", [("rms_norm", 1), ("softmax", 40)])
+def test_spelled_row_refuses_a_row_it_cannot_spell(name, width):
+    from examples.designs.atlas.spec import rows
+
+    with pytest.raises(ValueError):
+        rows.span(name, width)
 
 
 def test_row_program_requires_complete_tiles_and_unique_mappings():
