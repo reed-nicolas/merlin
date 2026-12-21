@@ -12,6 +12,10 @@ _INVERSE_STD = [
 ]
 
 PROGRAMS = {
+    "residual_add": {
+        "inputs": ["x", "residual"],
+        "stages": [["out", "VADD_BF16", "x", "residual"]],
+    },
     "rms_norm": {
         "inputs": ["x", "inv_n", "epsilon"],
         "stages": [
@@ -88,7 +92,20 @@ def _reduce(x, pad, width, *, maximum):
     return x
 
 
-def evaluate(program, data, *, epsilon=None):
+def _operand(name, value):
+    import numpy as np
+
+    if name == "epsilon":
+        if type(value) is not float or not np.isfinite(value) or value < 0:
+            raise ValueError("expected a finite nonnegative normalization epsilon")
+        return _bits(value)
+    if (not isinstance(value, np.ndarray) or value.dtype not in (np.float32, np.uint16)
+            or not value.ndim or not value.size):
+        raise ValueError("expected nonempty FP32 or BF16 rows")
+    return _bits(value) if value.dtype == np.float32 else value
+
+
+def evaluate(program, data, **operands):
     """Execute the declared stages on CPU FP32 or raw BF16 rows."""
     import numpy as np
 
@@ -96,16 +113,18 @@ def evaluate(program, data, *, epsilon=None):
     from .isa import atlas
     from .nums import ELEMENTWISE
 
-    if data.dtype not in (np.float32, np.uint16) or not data.ndim or not data.shape[-1]:
-        raise ValueError("expected nonempty FP32 or BF16 rows")
-    values = {"x": _bits(data) if data.dtype == np.float32 else data}
-    if program in ("layer_norm", "rms_norm"):
-        if type(epsilon) is not float or not np.isfinite(epsilon) or epsilon < 0:
-            raise ValueError("expected a finite nonnegative normalization epsilon")
-        values.update(epsilon=_bits(epsilon), inv_n=_bits(1.0 / data.shape[-1]))
+    spec = PROGRAMS[program]
+    first, *rest = spec["inputs"]
+    expected = set(rest) - {"inv_n"}
+    if operands.keys() != expected:
+        raise ValueError(f"{program} expects inputs {[first, *sorted(expected)]}")
+    operands[first] = data
+    values = {name: _operand(name, value) for name, value in operands.items()}
+    if "inv_n" in rest:
+        values["inv_n"] = _bits(1.0 / data.shape[-1])
     width = AtlasConfig().tile
     with np.errstate(invalid="ignore", over="ignore"):
-        for name, instruction, *inputs in PROGRAMS[program]["stages"]:
+        for name, instruction, *inputs in spec["stages"]:
             op = atlas.vector_operations[instruction]
             a, *rhs = [values[v] if isinstance(v, str) else np.uint16(v) for v in inputs]
             if op in ("row_sum", "row_max"):
