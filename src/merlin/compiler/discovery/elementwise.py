@@ -1,4 +1,4 @@
-"""Discover strict BF16 scalar and unary regions before pointwise fusion."""
+"""Discover strict BF16 elementwise regions before pointwise fusion."""
 
 from dataclasses import asdict
 
@@ -16,7 +16,7 @@ _SETUP = (arith.ConstantOp, tensor.SplatOp, tensor.EmptyOp)
 
 def _dependencies(root):
     block = root.parent_block()
-    members, setup, inputs = {root}, set(), set()
+    members, setup, inputs = {root}, set(), []
     pending = [(value, 0) for value in root.operands]
     seen = set()
     while pending:
@@ -28,7 +28,7 @@ def _dependencies(root):
         if isinstance(owner, _SETUP):
             selected = setup
         elif isinstance(value.type, TensorType) and value.type.element_type == bf16:
-            inputs.add(value)
+            inputs.append(value)
             continue
         elif isinstance(owner, GenericOp):
             selected = members
@@ -38,24 +38,24 @@ def _dependencies(root):
             raise InterfaceError("elementwise region is not local and bounded")
         selected.add(owner)
         pending.extend((operand, depth + 1) for operand in owner.operands)
-    if len(inputs) != 1 or any(use.operation not in members for op in members - {root}
-                               for value in op.results for use in value.uses):
-        raise InterfaceError("elementwise region needs one tensor input and private intermediate tensors")
-    return next(iter(inputs)), members, setup
+    if len(inputs) not in (1, 2) or any(
+            use.operation not in members for op in members - {root} for value in op.results for use in value.uses):
+        raise InterfaceError("elementwise region needs one or two tensor inputs and private intermediate tensors")
+    return inputs[::-1], members, setup
 
 
 def computation(root, positions):
-    """Clone the computation and its pure setup, binding the single incoming BF16 value."""
-    source, members, setup = _dependencies(root)
-    block = Block(arg_types=[source.type])
-    values = {source: block.args[0]}
+    """Clone the computation and its pure setup, preserving BF16 input order."""
+    sources, members, setup = _dependencies(root)
+    block = Block(arg_types=[value.type for value in sources])
+    values = dict(zip(sources, block.args, strict=True))
     for op in sorted(members | setup, key=positions.__getitem__):
         if any(value not in values and not op.is_ancestor(value.owner)
                for nested in op.walk() for value in nested.operands):
             raise InterfaceError("elementwise region has a nested external capture")
         block.add_op(op.clone(values))
     block.add_op(func.ReturnOp(values[root.results[0]]))
-    return source, tuple(sorted(members, key=positions.__getitem__)), Region(block)
+    return sources, tuple(sorted(members, key=positions.__getitem__)), Region(block)
 
 
 def regions(design, ops, *, limit=256):

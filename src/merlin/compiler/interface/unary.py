@@ -96,13 +96,9 @@ def match(block, operation):
     if (len(block.args) != 1 or not isinstance(block.last_op, func.ReturnOp)
             or len(block.last_op.operands) != 1):
         raise InterfaceError("expected a single-input single-result unary body")
-    if len(tuple(block.walk())) > 80:
-        raise InterfaceError("unary body exceeds the scalar proof budget")
-    graph = Block(arg_types=block.arg_types)
-    values = dict(zip(block.args, graph.args, strict=True))
-    graph.add_ops(op.clone(values) for op in block.ops)
-    for op in graph.walk():
-        op.attributes = {key: attr for key, attr in op.attributes.items() if not key.startswith("prov.")}
+    from merlin.compiler.interface.elementwise import lane_graph
+
+    graph = lane_graph(block)
     if operation == "scaled_e4m3_rne":
         candidates = [op.rhs.owner.value.value.data for op in graph.walk()
                       if isinstance(op, arith.SubiOp) and isinstance(op.rhs.owner, arith.ConstantOp)
