@@ -20,6 +20,15 @@ from merlin.contracts.virtual import virtual_files
 SPEC = Path(__file__).resolve().parents[3] / "examples/designs/atlas/spec"
 
 
+def test_image_capacity_separates_windows_staging_and_checked_frame():
+    capacity = load_design(SPEC).software["programming"]["image_capacity"]
+    assert capacity == {
+        "slot_bytes": 2048, "input_slots": 128, "output_slots": 128,
+        "imem_bytes": 131072, "staging_bank": 2, "staging_slots": 8,
+        "frame_bytes": 1048576, "frame_guard_bytes": 32,
+    }
+
+
 @pytest.fixture
 def generated(tmp_path):
     root = tmp_path / "oot"
