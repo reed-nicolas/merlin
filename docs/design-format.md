@@ -18,6 +18,8 @@ Address units carry byte sizes. Gemmini local rows contain 16 operand bytes or 6
 
 A row reduction in `SOFTWARE.elementwise_mappings` declares `result_shape` as `[max_rows, 1]`. The input tile has `max_rows` rows and a power-of-two `columns` count from 2 through 32. The result retains the reduced axis. Other elementwise mappings omit `result_shape`.
 
+A `NUMERICS.elementwise` row with `rounding` set to `table` names one unary operation in `operations` and uses a raw BF16 `format`. Its identifier must be distinct from the built-in operations. `words_xz` is a base64-encoded XZ stream of 65,536 little-endian BF16 output words indexed by the unsigned input word. `sha256` is the hexadecimal digest of the uncompressed bytes. Merlin checks the length and digest and binds the operation to one instruction in `SOFTWARE.elementwise_mappings`.
+
 The enclosing schema is `merlin.design`. Each view carries its own schema (`merlin.design.sw`, `merlin.design.nums`, `merlin.design.isa`, `merlin.design.app`, and `merlin.design.config` for `config.py`) and the same target identity. `merlin.contracts.Design.validate()` checks the cross-references, instruction fields, controls, memory geometry, numerical signatures and test mappings. This is description validation, not a proof of correspondence with RTL.
 
 ## Bundled design packages
