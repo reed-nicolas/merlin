@@ -1,0 +1,271 @@
+import json
+from pathlib import Path
+
+import pytest
+from xdsl.dialects import arith, builtin, func, scf
+from xdsl.ir import Block
+
+from tests.assertions import raises
+
+from merlin.common.digest import sha256_bytes
+from merlin.compiler.frontend import FrontendProgram, ir
+from merlin.compiler.interface.elementwise import witness
+from merlin.compiler.interface.tiles import PINS, SOURCE, TILE, reference_recipe, tile_op, tile_program
+from merlin.compiler.pipeline import lower_prepared
+from merlin.compiler.placement import outlined
+from merlin.contracts import load_design
+from merlin.contracts.machine import isa_digest
+from merlin.oot.placement import PlacedProgram
+from merlin.oot.repository.dispatch_checks import verify_image_graph
+from merlin.runtime.device_image import link_image_calls, link_runtime_calls
+
+
+ATLAS = Path(__file__).resolve().parents[3] / "examples/designs/atlas/spec"
+SELECTION = {(0, 1): "pair", (2,): "single"}
+
+
+def placed_program(module=None, *, live_exit=False):
+    """Extend one dispatch with relu, a host doubling, and relu: a group, a host span, and a singleton."""
+    design = load_design(ATLAS)
+    unary = ir.parse(witness(design, "relu", "clear_negative_bf16", 32))
+    relu = next(op for op in unary.ops if outlined.PLACEMENT in op.attributes)
+    module = module or unary
+    entry = ir.entry_function(module)
+    block = entry.body.block
+    ret = block.last_op
+
+    def place(name, operand):
+        function = relu.clone()
+        function.properties["sym_name"] = builtin.StringAttr(name)
+        module.body.block.add_op(function)
+        call = func.CallOp(name, [operand], [operand.type])
+        block.insert_op_before(call, ret)
+        return call.results[0]
+
+    first = block.first_op.results[0]
+    second = place("second", first)
+    host = arith.AddfOp(second, second)
+    block.insert_op_before(host, ret)
+    ret.operands = [place("third", host.result), *([first] if live_exit else [])]
+    entry.update_function_type()
+    return design, ir.print_generic(module)
+
+
+@pytest.fixture
+def program():
+    return placed_program()
+
+
+def test_group_slice_admits_a_bound_tile_member_with_a_repeated_input():
+    design = load_design(ATLAS)
+    text = tile_program(design, "mxu1_matmul").replace(TILE, SOURCE)
+    plan = {"schema": "merlin.plan", "placement": {"automatic": {}}}
+    tile = ir.parse(lower_prepared(FrontendProgram.from_prepared_ir("forward", text), [design], plan,
+                                   tile_recipe=reference_recipe(design, "mxu1_matmul")).text)
+    block = ir.entry_function(tile).body.block
+    block.first_op.operands = [block.args[0], block.args[0]]
+    _, source = placed_program(tile)
+    placed = PlacedProgram(source, design)
+    graph, slices, _ = placed.image_graph(SELECTION)
+    pair = ir.parse(slices["pair"])
+    outlined.verify(pair, [design])
+    assert [row.is_tile for row in outlined.dispatches(pair)] == [True, False]
+    assert len(ir.entry_function(pair).body.block.args) == 2
+    group = ir.entry_function(ir.parse(graph)).body.block.first_op
+    assert group.callee.root_reference.data == "pair" and list(group.operands) == [group.parent.args[0]] * 2
+    with raises(ValueError, contains="specialized layout or residency adapters"):
+        placed.bind_group((0, 1), "pair")
+
+
+def test_a_later_host_span_reads_an_earlier_host_span_across_an_image():
+    design, source = placed_program()
+    module = ir.parse(source)
+    block = ir.entry_function(module).body.block
+    first, ret = block.first_op, block.last_op
+    early = arith.AddfOp(block.args[0], block.args[0])
+    block.insert_op_before(early, first)
+    first.operands = [early.result]
+    late = arith.AddfOp(ret.operands[0], early.result)
+    block.insert_op_before(late, ret)
+    ret.operands = [late.result]
+    graph, _, hosts = PlacedProgram(ir.print_generic(module), design).image_graph(SELECTION)
+    calls = [op for op in ir.entry_function(ir.parse(graph)).body.block.ops if isinstance(op, func.CallOp)]
+    assert [op.callee.root_reference.data for op in calls] == [
+        "__merlin_host_0", "pair", "__merlin_host_1", "single", "__merlin_host_2"]
+    assert list(calls[-1].operands) == [calls[-2].results[0], calls[0].results[0]]
+    assert len(hosts) == 3
+
+
+def test_a_result_returned_at_an_image_cut_loses_residency_eligibility():
+    design = load_design(ATLAS)
+    module = ir.parse(tile_program(design, "mxu1_matmul", outlined=True))
+    block = ir.entry_function(module).body.block
+    first, ret = block.ops
+    row, = outlined.dispatches(module)
+    attributes = dict(row.attributes)
+    seeded = outlined.insert_tile(module, design, "mxu1_matmul", [*block.args, first.results[0]],
+                                  first.results[0].type, {key: attributes[key] for key in PINS})
+    block.insert_op_before(seeded, ret)
+    ret.operands = seeded.results
+    attributes["resident_results"] = builtin.DenseArrayBase.from_list(builtin.i64, [0])
+    row.function.attributes[outlined.PLACEMENT] = builtin.DictionaryAttr(attributes)
+    placed = PlacedProgram(ir.print_generic(module), design)
+
+    def eligible(text):
+        return [list(row.attributes["resident_results"].get_values()) for row in outlined.dispatches(ir.parse(text))]
+
+    _, together, _ = placed.image_graph({(0, 1): "together"})
+    _, split, _ = placed.image_graph({(0,): "prefix", (1,): "continuation"})
+    for text in (together["together"], split["prefix"], split["continuation"]):
+        outlined.verify(ir.parse(text), [design])
+    assert eligible(together["together"]) == [[0], []] and eligible(split["prefix"]) == [[]]
+
+
+def compile_slice(root, symbol, text, design, tag):
+    """Write the receipt an OOT compiler publishes for one slice."""
+    directory = root / symbol
+    directory.mkdir()
+    (directory / "slice.mlir").write_text(text)
+    code, abi = tag, b'{"entry": "forward"}'
+    (directory / "program.bin").write_bytes(code)
+    (directory / "abi.json").write_bytes(abi)
+    (directory / "compile.json").write_text(json.dumps({
+        "schema": "merlin.oot.compile", "input_sha256": sha256_bytes(text.encode()),
+        "design_sha256": design.sha256, "mapping": "relu",
+        "device_image": {"path": "program.bin", "abi": "abi.json", "sha256": sha256_bytes(code),
+                         "abi_sha256": sha256_bytes(abi), "isa_sha256": isa_digest(design)},
+    }))
+    return directory / "slice.mlir", directory / "compile.json"
+
+
+def test_image_graph_slices_groups_and_singletons_and_outlines_host_spans(program):
+    design, source = program
+    placed = PlacedProgram(source, design)
+    graph, slices, hosts = placed.image_graph(SELECTION)
+    calls = [op.callee.root_reference.data for op in ir.entry_function(ir.parse(graph)).body.block.ops
+             if isinstance(op, func.CallOp)]
+    assert calls == ["pair", "__merlin_host_0", "single"] and list(hosts) == ["__merlin_host_0"]
+    for symbol, members in (("pair", 2), ("single", 1)):
+        module = ir.parse(slices[symbol])
+        outlined.verify(module, [design])
+        assert len(outlined.dispatches(module)) == members
+        assert str(ir.entry_function(module).function_type) == "(tensor<32x32xbf16>) -> tensor<32x32xbf16>"
+    host = ir.entry_function(ir.parse(hosts["__merlin_host_0"]))
+    assert [op.name for op in host.body.block.ops] == ["arith.addf", "func.return"]
+    assert placed.image_graph(SELECTION) == (graph, slices, hosts)
+
+    for selection, message in (
+        ({(0, 1): "pair"}, "covering each dispatch once"),
+        ({(0, 1): "pair", (1, 2): "single"}, "covering each dispatch once"),
+        ({(0,): "same", (1,): "same", (2,): "other"}, "covering each dispatch once"),
+        ({(0, 1, 2): "all"}, "cannot cross a host operation"),
+        ({(0, 1): "pair", (2,): "forward"}, "must be fresh"),
+    ):
+        with raises(ValueError, contains=message):
+            placed.image_graph(selection)
+
+
+def test_image_graph_refuses_a_dispatch_inside_an_scf_scope():
+    design = load_design(ATLAS)
+    module = ir.parse(witness(design, "relu", "clear_negative_bf16", 32))
+    entry = ir.entry_function(module)
+    block = entry.body.block
+    call, end = block.ops
+    source, = block.args
+    flag = block.insert_arg(builtin.i1, 0)
+    call.detach()
+    taken = Block([call, scf.YieldOp(call.results[0])])
+    conditional = scf.IfOp(flag, [source.type], [taken], [Block([scf.YieldOp(source)])])
+    block.insert_op_before(conditional, end)
+    end.operands = conditional.results
+    entry.update_function_type()
+    with raises(ValueError, contains="every dispatch in the entry block"):
+        PlacedProgram(ir.print_generic(module), design).image_graph({(0,): "image"})
+
+
+def test_image_graph_refuses_a_program_with_residency_requests():
+    design = load_design(ATLAS)
+    module = ir.parse(tile_program(design, "mxu1_matmul"))
+    block = ir.entry_function(module).body.block
+    first, ret = block.ops
+    block.insert_op_before(tile_op(design, "mxu1_matmul", [*block.args, first.results[0]]), ret)
+    ret.operands = [block.last_op.prev_op.results[0]]
+    plan = {"schema": "merlin.plan", "placement": {"automatic": {"residency": ["retain_rounded_partial"]}}}
+    prepared = FrontendProgram.from_prepared_ir("forward", ir.print_generic(module).replace(TILE, SOURCE))
+    lowered = lower_prepared(prepared, [design], plan, tile_recipe=reference_recipe(design, "mxu1_matmul"))
+    assert lowered.program_schedule.record()["residency_requests"]
+    with raises(ValueError, contains="materialized residency"):
+        PlacedProgram(lowered.text, design).image_graph({(0,): "first", (1,): "second"})
+
+
+def test_group_slice_returns_a_live_exit_in_producer_order():
+    design, source = placed_program(live_exit=True)
+    graph, slices, _ = PlacedProgram(source, design).image_graph(SELECTION)
+    pair = ir.entry_function(ir.parse(slices["pair"]))
+    first, second, ret = pair.body.block.ops
+    assert list(ret.operands) == [first.results[0], second.results[0]]
+    entry = ir.entry_function(ir.parse(graph)).body.block
+    group, host, single, ret = entry.ops
+    assert list(host.operands) == [group.results[1]] and list(ret.operands) == [single.results[0], group.results[0]]
+
+
+@pytest.fixture
+def linked(program, tmp_path):
+    design, source = program
+    graph, slices, _ = PlacedProgram(source, design).image_graph(SELECTION)
+    images = {symbol: compile_slice(tmp_path, symbol, slices[symbol], design, symbol[0].upper().encode())
+              for symbol in ("pair", "single")}
+    images["edited"] = compile_slice(tmp_path, "edited", slices["single"] + "\n", design, b"S")
+    path = tmp_path / "linked.mlir"
+
+    def link(**bindings):
+        link_runtime_calls(ir.parse(graph), {name: images[image] for name, image in bindings.items()}, path,
+                           design=design)
+        return path
+
+    return design, source, link
+
+
+def edit(path, *replacements):
+    text = path.read_text()
+    for old, new in replacements:
+        assert old in text
+        text = text.replace(old, new)
+    path.write_text(text)
+    return path
+
+
+def test_assembly_check_accepts_the_canonical_link(linked):
+    design, source, link = linked
+    path = link(pair="pair", single="single")
+    receipt = verify_image_graph(source, SELECTION, path, design=design)
+    assert [image["symbol"] for image in receipt["images"]] == ["pair", "single"]
+    assert receipt["hosts"] == ["__merlin_host_0"]
+    run = link_image_calls(path, design=design, bind=lambda image, _: lambda args, _: [args[0] + image.code],
+                           bind_host=lambda *_: lambda args, _: [args[0] + b"h"])
+    assert run([b"x"]) == (b"xPhS",)
+
+
+MUTATIONS = {
+    "swapped receipts": (lambda link: link(pair="single", single="pair"),
+                         "@pair links an image compiled from a different slice"),
+    "swapped calls": (lambda link: edit(link(pair="pair", single="single"), ("call @pair(", "call @swap("),
+                                        ("call @single(", "call @pair("), ("call @swap(", "call @single(")),
+                      "disagrees with the canonical calls, symbols, or ports"),
+    "rewired return": (lambda link: edit(link(pair="pair", single="single"), ("return %3 :", "return %1 :")),
+                       "disagrees with the canonical calls, symbols, or ports"),
+    "edited slice": (lambda link: link(pair="pair", single="edited"),
+                     "@single links an image compiled from a different slice"),
+    "host image": (lambda link: link(pair="pair", single="single", __merlin_host_0="single"),
+                   "host region but links a device image"),
+}
+
+
+@pytest.mark.parametrize("mutation", MUTATIONS)
+def test_assembly_check_rejects_what_the_runtime_linker_accepts(linked, mutation):
+    design, source, link = linked
+    mutate, message = MUTATIONS[mutation]
+    path = mutate(link)
+    link_image_calls(path, design=design, bind=lambda *_: lambda *_: [b""], bind_host=lambda *_: lambda *_: [b""])
+    with raises(ValueError, contains=message):
+        verify_image_graph(source, SELECTION, path, design=design)
