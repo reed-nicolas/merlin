@@ -21,6 +21,7 @@ SPEC = Path(__file__).resolve().parents[3] / "examples/designs/atlas/spec"
 
 
 @pytest.mark.parametrize("name,instruction", [
+    ("tanh", "VTANH"),
     ("exp", "VEXP"), ("reciprocal", "VRECIP_BF16"), ("square", "VSQUARE_BF16"), ("sqrt", "VSQRT"),
 ])
 def test_named_unary(name, instruction):
@@ -111,3 +112,27 @@ def test_norms_match_independent_reference_words():
     assert evaluate_row("layer_norm", x, epsilon=1e-6).tolist() == [layer * 64]
     assert evaluate_row("layer_norm", x, epsilon=1e-5).tolist() != [layer * 64]
     assert evaluate_row("rms_norm", x, epsilon=1e-5).tolist() == [rms * 64]
+
+
+def test_sigmoid_and_silu_follow_the_exp_floor_sequence():
+    from examples.designs.atlas.spec.rows import evaluate as evaluate_row
+
+    # Penguin 6184baa. Only -88.5 overflows among finite BF16 inputs.
+    x = np.array([3.25, -87.5, -88, -88.5, -89, -1000, 1000, -0.], dtype=np.float32)
+    assert evaluate_row("sigmoid", x).tolist() == [0x3f78, 0x5a, 4, 0x7f80, 0, 0, 0x3f80, 0x3f00]
+    assert evaluate_row("silu", x).tolist() == [0x404a, 0x8376, 0x8130, 0xff80, 0x8000, 0x8000, 0x447a, 0x8000]
+    words = np.arange(65536, dtype=np.uint16)
+    for name in ("sigmoid", "silu"):
+        result = evaluate_row(name, words)
+        overflow = ((words & 0x7fff) < 0x7f80) & ((result & 0x7fff) >= 0x7f80)
+        assert words[overflow].tolist() == [0xc2b1]
+        assert np.all(result[(words & 0x7fff) > 0x7f80] == (0 if name == "sigmoid" else 0x7fc0))
+    live = np.array([5.0159077644348145], dtype=np.float32)
+    assert evaluate_row("silu", live).tolist() == [0x40a1]
+
+
+def test_gelu_uses_rounded_products_and_the_tanh_gate():
+    from examples.designs.atlas.spec.rows import evaluate as evaluate_row
+
+    x = np.array([2.078125, 2.09375, -3.0625, -0., np.inf, -np.inf], dtype=np.float32)
+    assert evaluate_row("gelu_tanh", x).tolist() == [0x4002, 0x4003, 0x8000, 0x8000, 0x7f80, 0x7fc0]
