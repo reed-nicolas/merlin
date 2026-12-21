@@ -118,6 +118,9 @@ The ATen suite runs each Python declaration and its saved PyTorch export on the 
 
 `merlin.placed` uses private tensor functions and standard host calls. The definitions carry checked placement attributes. Declare accepted forms in `accepts`. A regular form begins with `dispatch` and lists any features in this order: `batched`, `shared`, `bias`, `relu`, `scale`. An unqualified `dispatch` denotes a two-dimensional signed int8 product with int32 accumulation. `dispatch_tile` uses a declared `tile_mappings` contract. Repositories that take `merlin.prepared` declare accepted workload families instead.
 
+An outlined backend can accept `dispatch_authored` for a registered pure operation bound by [`SOFTWARE.authored_mappings`](design-format.md).
+Merlin checks the binding and requires the body to return every result of the operation in order. The instruction list enforces policy. The backend must verify the emitted computation because Merlin supplies no command proof for this form.
+
 A recipe-bound tile keeps its declared arithmetic, operand layouts and result type on the host and on its pinned device. The shared plan can select `host` for one site or set `placement.bound_tiles` to `host` as a reusable policy. Merlin also considers the verified host body when the backend's `accepts` or `tile_mappings` cannot consume the device form. `placement.json` records the selected route and the same numerical contract digest. [Placement implementation](../src/merlin/compiler/placement/__init__.py)
 
 The grader derives the required readout and residency evidence from the verified computation. Declare supported schedules with `dispatch_schedules`. [Placed MLIR](lowering.md#placed-mlir)

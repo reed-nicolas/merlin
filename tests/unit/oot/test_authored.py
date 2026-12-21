@@ -3,6 +3,7 @@
 from dataclasses import replace
 from pathlib import Path
 
+import numpy as np
 import pytest
 from xdsl.dialects import builtin, func
 from xdsl.ir import Block, Region
@@ -13,8 +14,12 @@ from merlin.compiler.frontend import ir
 from merlin.compiler.interface import InterfaceError, authored
 from merlin.compiler.placement import outlined
 from merlin.contracts import load_design
+from merlin.contracts.isa import policy
 from merlin.oot.placement import PlacedProgram
 from merlin.oot.repository.forms import forms_of
+from merlin.runtime.device_image import _image_mappings
+from merlin.verification.reference import ReferenceError
+from merlin.verification.tile import evaluator
 
 
 @irdl_op_definition
@@ -25,11 +30,15 @@ class Pair(IRDLOperation):
     second = result_def()
     traits = traits_def(Pure())
 
+    def evaluate_contract(self, value):
+        return [value, value.max(axis=-1, keepdims=True)]
+
 
 def example():
     design = load_design(Path(__file__).resolve().parents[3] / "examples/designs/atlas/spec")
+    instruction = design.isa["instructions"][0]["id"]
     spec = {"operation": Pair.name, "input": "i32", "results": [["i32", 0], ["i32", 1]],
-            "attributes": {"rule": "signed"}, "instructions": []}
+            "attributes": {"rule": "signed"}, "instructions": [instruction]}
     design = replace(design, software=dict(design.software, authored_mappings={"pair": spec}))
     tensor = builtin.TensorType(builtin.i32, (4, 8))
     reduced = builtin.TensorType(builtin.i32, (4, 1))
@@ -41,6 +50,25 @@ def example():
     outlined.stamp(module, authored.materialize(module, [design]))
     return module, design
 
+
+def test_authored_evaluator_policy_and_image(monkeypatch):
+    module, design = example()
+    dispatch, = outlined.dispatches(module)
+    op = dispatch.block.first_op
+    evaluate = evaluator([design])
+    x = np.arange(32, dtype=np.int32).reshape(4, 8)
+    first, second = evaluate(op, {id(op.arg): x})
+    np.testing.assert_array_equal(first, x)
+    np.testing.assert_array_equal(second, x[:, -1:])
+    with pytest.raises(ReferenceError, match="outside its contract"):
+        evaluate(op, {id(op.arg): x.astype(np.int64)})
+
+    assert _image_mappings({"mapping": "pair"}, design) == ("pair",)
+    instruction = design.isa["instructions"][0]
+    assert policy.instruction_uses(design, "pair") == {instruction["id"]: ["software.authored_mappings.pair"]}
+    monkeypatch.setitem(instruction, "compiler_use", {"policy": "forbidden", "reason": "test policy"})
+    with pytest.raises(policy.ForbiddenInstruction, match="test policy"):
+        evaluate(op, {id(op.arg): x})
 
 def test_two_results_survive_the_image_graph():
     module, design = example()
