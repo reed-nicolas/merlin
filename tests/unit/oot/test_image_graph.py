@@ -70,9 +70,9 @@ def test_group_slice_admits_a_bound_tile_member_with_a_repeated_input():
     pair = ir.parse(slices["pair"])
     outlined.verify(pair, [design])
     assert [row.is_tile for row in outlined.dispatches(pair)] == [True, False]
-    assert len(ir.entry_function(pair).body.block.args) == 2
+    assert len(ir.entry_function(pair).body.block.args) == 1
     group = ir.entry_function(ir.parse(graph)).body.block.first_op
-    assert group.callee.root_reference.data == "pair" and list(group.operands) == [group.parent.args[0]] * 2
+    assert group.callee.root_reference.data == "pair" and list(group.operands) == [group.parent.args[0]]
     placed.bind_group((0, 1), "pair")
     block = ir.entry_function(placed.module).body.block
     bound = next(op for op in block.ops if isinstance(op, func.CallOp))
@@ -184,19 +184,22 @@ def test_independent_image_keeps_ssa_identity_and_return_order(program, shared, 
     ret.operands = [ret.operands[0], first.results[0]]
     entry.update_function_type()
     source = ir.print_generic(module)
-    placed = PlacedProgram(source, design)
+    default = load_design(ATLAS)
+    del default.software["programming"]["independent_dispatches"]
+    outlined.stamp(module, {default.name: default.sha256})
     with raises(ValueError, contains="connected SSA"):
-        placed.image_graph(SELECTION)
+        PlacedProgram(ir.print_generic(module), default).image_graph(SELECTION)
+    placed = PlacedProgram(source, design)
     with raises(ValueError, contains="connected SSA"):
         placed.bind_group((0, 1), "pair")
     with raises(ValueError, contains="cannot cross a host operation"):
-        placed.image_graph({(0, 1, 2): "all"}, independent=True)
+        placed.image_graph({(0, 1, 2): "all"})
 
     group = schedule.group(placed.schedule, (0, 1), independent=True)
     assert group.inputs == ((0,) if shared else (0, 1))
     ports = schedule.group_ports(placed.schedule, group, independent=True)
     assert [v["value"] for v in ports["borrowed_inputs"]] == list(group.inputs)
-    graph, slices, _ = placed.image_graph(SELECTION, independent=True)
+    graph, slices, _ = placed.image_graph(SELECTION)
     pair = ir.parse(slices["pair"])
     outlined.verify(pair, [design])
     block = ir.entry_function(pair).body.block
@@ -208,14 +211,14 @@ def test_independent_image_keeps_ssa_identity_and_return_order(program, shared, 
     images = {name: compile_slice(tmp_path, name, text, design, b"x") for name, text in slices.items()}
     path = tmp_path / "linked.mlir"
     link_runtime_calls(ir.parse(graph), images, path, design=design)
-    verify_image_graph(source, SELECTION, path, design=design, independent=True)
+    verify_image_graph(source, SELECTION, path, design=design)
     linked = ir.parse(path.read_text())
     pair, host, single, ret = ir.entry_function(linked).body.block.ops
     assert host.operands[0] is pair.results[1] and ret.operands[1] is pair.results[0]
     ret.operands = [single.results[0], pair.results[1]]
     path.write_text(ir.print_generic(linked))
     with raises(ValueError, contains="disagrees with the canonical"):
-        verify_image_graph(source, SELECTION, path, design=design, independent=True)
+        verify_image_graph(source, SELECTION, path, design=design)
 
 
 def test_image_graph_refuses_a_dispatch_inside_an_scf_scope():
