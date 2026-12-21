@@ -248,7 +248,7 @@ def verify(module, designs=None):
         raise InterfaceError("placed MLIR design table does not match the selected designs")
     calls = dispatches(module)
     by_call = {dispatch.call: dispatch for dispatch in calls}
-    counts, contractions = {}, {}
+    counts, contractions, pins = {}, {}, {}
     for dispatch in calls:
         owner = dispatch.call.parent_op()
         while not isinstance(owner, (func.FuncOp, scf.ForOp)):
@@ -294,7 +294,7 @@ def verify(module, designs=None):
         is_tile = attrs.get("kind") == builtin.StringAttr("tile")
         _check_tensor_body(dispatch.block, allow_scalar_loops=is_tile)
         try:
-            count = _verify_dispatch(dispatch, selected[unit] if designs is not None else None)
+            count = _verify_dispatch(dispatch, selected[unit] if designs is not None else None, pins)
         except ValueError as exc:
             raise InterfaceError(str(exc)) from exc
         counts[unit] = counts.get(unit, 0) + 1
@@ -311,7 +311,7 @@ def verify(module, designs=None):
             "host_ops": sum(op not in by_call for op in entry.ops) - 1}
 
 
-def _verify_dispatch(dispatch, design):
+def _verify_dispatch(dispatch, design, pins):
     from merlin.compiler.discovery.padded_dot import has_raw_readout
     from merlin.contracts.numerics.arithmetic import bounded_signed_dot
 
@@ -339,7 +339,7 @@ def _verify_dispatch(dispatch, design):
         if not is_sha256(getattr(attrs.get("contract_sha256"), "data", None)):
             raise InterfaceError("placed tile requires a numerical contract digest")
         if design is not None:
-            verify_tile(dispatch.call, design, attributes=attrs)
+            verify_tile(dispatch.call, design, attributes=attrs, expected=pins)
             expected = tile_region(design, mapping, dispatch.block.arg_types).block
             if not ir.same_typed_graph(expected, dispatch.block):
                 raise InterfaceError("placed tile body disagrees with the bound numerical contract")
