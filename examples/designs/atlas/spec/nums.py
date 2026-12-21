@@ -99,6 +99,7 @@ class AtlasMath:
 # Raw little-endian BF16 words indexed by the input encoding. Generated with
 # atlas-torchao eea3fae chip.chip_ops.unary_table, checked against Penguin 6184baa.
 TABLES = {
+    "tanh": ("tanh", "b3aa936ac8b5591f3cf38ded8b7d383b9c6729a3ab304d0b53f029af55accbc6"),
     "square": ("square", "6f08614d1fe61cbfd7b4f4275808cf1b5e79c4da403194fb08b9a98965ddba17"),
     "sqrt": ("sqrt", "7bd5222d1e3af2b82b6a5fc56c3c763fc8d1aa231bd8104790368c663148eed9"),
     "exp": ("exp", "2a7c2926e33679d733be4da69c15e9bdd790c9399dcefdbfaa4bc5059a34b59c"),

@@ -11,7 +11,36 @@ _INVERSE_STD = [
     ["scale", "VRECIP_BF16", "root"],
 ]
 
+_EXP_FLOOR = 0xc300  # -128
+
+_SIGMOID = [
+    ["negative", "VSUB_BF16", 0, "x"],
+    ["clamped", "VMAX_BF16", "negative", _EXP_FLOOR],
+    ["exp", "VEXP", "clamped"],
+    ["denominator", "VADD_BF16", 0x3f80, "exp"],
+    ["gate", "VRECIP_BF16", "denominator"],
+]
+
 PROGRAMS = {
+    "sigmoid": {"inputs": ["x"], "stages": _SIGMOID},
+    "silu": {
+        "inputs": ["x"],
+        "stages": [*_SIGMOID, ["out", "VMUL_BF16", "x", "gate"]],
+    },
+    "gelu_tanh": {
+        "inputs": ["x"],
+        "stages": [
+            ["square", "VMUL_BF16", "x", "x"],
+            ["cube", "VMUL_BF16", "square", "x"],
+            ["cubic", "VMUL_BF16", "cube", 0x3d37],  # 0.044715
+            ["sum", "VADD_BF16", "x", "cubic"],
+            ["scaled", "VMUL_BF16", "sum", 0x3f4c],  # sqrt(2/pi)
+            ["tanh", "VTANH", "scaled"],
+            ["shifted", "VADD_BF16", "tanh", 0x3f80],
+            ["gate", "VMUL_BF16", "shifted", 0x3f00],
+            ["out", "VMUL_BF16", "x", "gate"],
+        ],
+    },
     "residual_add": {
         "inputs": ["x", "residual"],
         "stages": [["out", "VADD_BF16", "x", "residual"]],
@@ -41,7 +70,7 @@ PROGRAMS = {
         "stages": [
             ["peak", "VREDMAX_ROW_BF16", "x", 0xff80],
             ["shifted", "VSUB_BF16", "x", "peak"],
-            ["clamped", "VMAX_BF16", "shifted", 0xc300],
+            ["clamped", "VMAX_BF16", "shifted", _EXP_FLOOR],
             ["exp", "VEXP", "clamped"],
             ["sum", "VREDSUM_ROW_BF16", "exp", 0],
             ["scale", "VRECIP_BF16", "sum"],
