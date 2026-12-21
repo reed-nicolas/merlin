@@ -410,7 +410,10 @@ def _lower_programs(programs, bundle, designs, plan, *, intake_s, check_level, k
     for prepared in programs:
         evaluate_bound = None
         if (check_level != "none" or dispatch_runner is not None) and any(
-            ir.op_name(op) == SOURCE for op in prepared.module.walk()
+            ir.op_name(op) == SOURCE or any(
+                row["operation"] == ir.op_name(op) for design in designs
+                for row in design.software.get("authored_mappings", {}).values())
+            for op in prepared.module.walk()
         ):
             from merlin.verification.tile import evaluator
 
@@ -499,8 +502,11 @@ def _lower_programs(programs, bundle, designs, plan, *, intake_s, check_level, k
         if outlined:
             from merlin.compiler.placement.outlined import materialize_tiles as place_tiles, stamp as stamp_outlined
 
+            from merlin.compiler.interface.authored import materialize
+
             tiles = place_tiles(module, designs, tile_recipe, host=placement.host_tiles)
-            stamp_outlined(module, placement.units, tiles)
+            authored = materialize(module, elementwise_designs)
+            stamp_outlined(module, placement.units | authored, tiles)
             if any(plan["placement"].get(key) for key in ("conditional", "loops", "tensor_loops")):
                 from merlin.compiler.placement.conditional import place_branches
 

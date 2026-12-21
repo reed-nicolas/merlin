@@ -22,6 +22,8 @@ alternatives from the repository's plan (``global-opt/plan.json``). The semantic
 
 ``dispatch_elementwise`` identifies a strict BF16 elementwise body on the outlined
 boundary. Its shape and arithmetic must match a declared elementwise mapping.
+``dispatch_authored`` carries one registered pure operation with ordered tensor
+results, exact attributes and a signature declared in the selected design.
 """
 
 from __future__ import annotations
@@ -43,6 +45,8 @@ def parse_form(name: str) -> frozenset[str]:
     """The features of a form name; raises :class:`FormError` for a name outside the grammar."""
     if name == "dispatch_tile":
         return frozenset({"tile"})
+    if name == "dispatch_authored":
+        return frozenset({"authored"})
     if name == "dispatch_elementwise":
         return frozenset({"elementwise"})
     head, *features = name.split("_")
@@ -137,8 +141,9 @@ def forms_of(text: str, *, dialects=()) -> list[dict[str, Any]]:
                 rows.append({"form": "dispatch_tile", "unit": attrs["unit"].data, "sites": [],
                              "mapping": attrs["mapping"].data, "body": "outlined"})
                 continue
-            if dispatch.is_elementwise:
-                rows.append({"form": "dispatch_elementwise", "unit": dispatch.unit, "sites": list(dispatch.sites),
+            if dispatch.is_elementwise or dispatch.is_authored:
+                form = "dispatch_authored" if dispatch.is_authored else "dispatch_elementwise"
+                rows.append({"form": form, "unit": dispatch.unit, "sites": list(dispatch.sites),
                              "mapping": dispatch.mapping, "body": "outlined"})
                 continue
             schedule = attrs.get("schedule")
@@ -184,7 +189,7 @@ def program(form: str, m: int, k: int, n: int, *, unit: str, batch: int = 1, sca
     Arguments are the left operand(s), the right operand and the bias, in that order;
     the results are the committed values. ``unit`` names the dispatch's unit.
     """
-    if form in {"dispatch_tile", "dispatch_elementwise"}:
+    if form in {"dispatch_tile", "dispatch_elementwise", "dispatch_authored"}:
         raise FormError("this dispatch form requires an outlined program and an explicit design mapping")
     features = parse_form(form)
     lead = (batch,) if "batched" in features else ()
@@ -242,7 +247,7 @@ def placed_program(form, m, k, n, *, design, batch=1, scale=1.0):
     from merlin.compiler.interface import structured
     from merlin.compiler.placement import outlined
 
-    if form in {"dispatch_elementwise", "dispatch_tile"}:
+    if form in {"dispatch_elementwise", "dispatch_tile", "dispatch_authored"}:
         raise FormError("generate this dispatch from its design mapping, not signed contraction geometry")
     features = parse_form(form)
     lead = (batch,) if "batched" in features else ()

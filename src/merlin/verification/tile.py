@@ -16,6 +16,19 @@ def evaluator(designs):
 
 
 def _evaluate(designs, signatures, op, env):
+    if hasattr(op, "evaluate_contract"):
+        from merlin.compiler.interface.authored import verify
+
+        matches = [(d, key) for d in designs.values() for key, spec in d.software.get("authored_mappings", {}).items()
+                   if spec["operation"] == op.name]
+        if len(matches) != 1:
+            raise ReferenceError(f"no unique authored contract for {op.name}")
+        verify(op, *matches[0])
+        results = op.evaluate_contract(*(env[id(value)] for value in op.operands))
+        for tensor, value in zip(op.result_types, results, strict=True):
+            if value.shape != tensor.get_shape() or value.dtype != np.dtype(storage_dtype(str(tensor.element_type))):
+                raise ReferenceError(f"{op.name} returned a value outside its contract")
+        return results
     name = op.op_name.data if op.name == "builtin.unregistered" else op.name
     if name not in ("m2m_contract.tile", "merlin_iface.tile"):
         return None

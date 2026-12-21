@@ -82,6 +82,20 @@ class AtlasTarget:
                                "vmem_word": {"unit": "word", "bytes_per_unit": 4},
                                "vector": {"unit": "line", "bytes_per_unit": cfg.vmem_line_bytes}},
             "row_programs": PROGRAMS,
+            "authored_mappings": {
+                "pack_head": {
+                    "operation": "atlas.quantize_act", "input": "bf16",
+                    "results": [["f8E4M3FN", 0], ["i32", 2]],
+                    "attributes": {
+                        "code_dtype": "float8_e4m3fn", "exponent_dtype": "int32", "weight_format": "atlas_e4m3",
+                        "m2m.literal.mode": '"dynamic"', "m2m.literal.reduce": '"head"', "m2m.literal.rule": '"ref"',
+                        "m2m.literal.static_exp": "null", "m2m.literal.code_dtype": '"float8_e4m3fn"',
+                        "m2m.literal.tag": '""', "m2m.literal.rows": "32",
+                    },
+                    "instructions": ["VREDMAX_ROW_BF16", "VREDMAX_BF16", "VREDMIN_ROW_BF16",
+                                     "VREDMIN_BF16", "SELD", "VFP8PACK"],
+                },
+            },
             "elementwise_mappings": {
                 name: {"semantics": name, "columns": cfg.tile, "max_rows": cfg.tile, "instruction": {"id": mnemonic}}
                 | ({"result_shape": [cfg.tile, 1]} if name in self.rows else {})

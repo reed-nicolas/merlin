@@ -52,12 +52,16 @@ class Dispatch:
         return self.attributes.get("kind") == builtin.StringAttr("tile")
 
     @property
+    def is_authored(self) -> bool:
+        return self.attributes.get("kind") == builtin.StringAttr("authored")
+
+    @property
     def is_elementwise(self) -> bool:
         return self.attributes.get("kind") == builtin.StringAttr("elementwise")
 
     @property
     def requires_command_proof(self) -> bool:
-        return self.is_elementwise or (not self.is_tile and bool(
+        return self.is_elementwise or (not self.is_tile and not self.is_authored and bool(
             isinstance(self.call.parent_op(), (scf.IfOp, scf.ForOp)) or self.schedule or self.retained_operand
             or any(product.scale is not None for product in self.projections())))
 
@@ -249,7 +253,7 @@ def verify(module, designs=None):
                 or len(function.body.blocks) != 1 or not isinstance(dispatch.block.last_op, func.ReturnOp)):
             raise InterfaceError("placed calls require a private, single-block tensor function")
         attrs = dispatch.attributes
-        if "kind" in attrs and not (dispatch.is_tile or dispatch.is_elementwise):
+        if "kind" in attrs and not (dispatch.is_tile or dispatch.is_elementwise or dispatch.is_authored):
             raise InterfaceError("unrecognized placed computation kind")
         unit, mapping = (attrs.get(key) for key in ("unit", "mapping"))
         if (not isinstance(unit, builtin.StringAttr) or unit.data not in units.data
@@ -282,7 +286,8 @@ def verify(module, designs=None):
                                      for use in result.uses):
                 raise InterfaceError("resident result must have only consumers on the same unit")
         is_tile = attrs.get("kind") == builtin.StringAttr("tile")
-        _check_tensor_body(dispatch.block, allow_scalar_loops=is_tile)
+        if not dispatch.is_authored:
+            _check_tensor_body(dispatch.block, allow_scalar_loops=is_tile)
         try:
             count = _verify_dispatch(dispatch, selected[unit] if designs is not None else None)
         except ValueError as exc:
@@ -307,6 +312,11 @@ def _verify_dispatch(dispatch, design):
 
     attrs = dispatch.attributes
     mapping = attrs["mapping"].data
+    if dispatch.is_authored:
+        from merlin.compiler.interface.authored import verify_body
+
+        verify_body(dispatch, design)
+        return 0
     if dispatch.is_elementwise:
         from merlin.compiler.interface.elementwise import mapping as require_mapping, recognize
 
