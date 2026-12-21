@@ -1,6 +1,7 @@
 """Placement carried by standard MLIR calls and private tensor functions."""
 
 from dataclasses import dataclass
+from functools import partial
 from math import prod
 
 from xdsl.dialects import builtin, func, scf, tensor
@@ -73,12 +74,20 @@ class Dispatch:
         return structured.projections(self.call, block=self.block, attributes=self.attributes, scaled_only=False)
 
 
-def insert(module, operands, result_types, region, attributes):
-    """Define the private computation and return its detached call site."""
-    names = {op.sym_name.data for op in module.ops if isinstance(op, func.FuncOp)}
+def function_names(module):
+    return {op.sym_name.data for op in module.ops if isinstance(op, func.FuncOp)}
+
+
+def insert(module, operands, result_types, region, attributes, *, names=None):
+    """Define the private computation and return its detached call site.
+
+    A caller that inserts many passes one ``names`` set, which this keeps current.
+    """
+    names = function_names(module) if names is None else names
     index = len(names)
     while (name := f"__merlin_dispatch_{index}") in names:
         index += 1
+    names.add(name)
     function = func.FuncOp(name, ([value.type for value in operands], result_types), region, visibility="private")
     function.attributes[PLACEMENT] = builtin.DictionaryAttr(attributes)
     module.body.block.add_op(function)
@@ -93,18 +102,19 @@ def tile_region(design, mapping, types, *, host=False):
     return Region(body)
 
 
-def insert_tile(module, design, mapping, operands, output, pins):
+def insert_tile(module, design, mapping, operands, output, pins, *, names=None):
     attrs = dict(pins, kind=builtin.StringAttr("tile"), sites=builtin.ArrayAttr([]),
                  resident=builtin.DenseArrayBase.from_list(builtin.i64, []),
                  resident_results=builtin.DenseArrayBase.from_list(builtin.i64, []))
     region = tile_region(design, mapping, [value.type for value in operands])
-    return insert(module, operands, [output], region, attrs)
+    return insert(module, operands, [output], region, attrs, names=names)
 
 
 def materialize_tiles(module, designs, recipe, *, host=()):
     from merlin.compiler.interface.tiles import materialize_tiles
 
-    return materialize_tiles(module, designs, recipe, host=host, device=insert_tile)
+    return materialize_tiles(module, designs, recipe, host=host,
+                             device=partial(insert_tile, names=function_names(module)))
 
 
 def stamp(module, units, tiles=()):
