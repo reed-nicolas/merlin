@@ -2,7 +2,7 @@
 
 from dataclasses import dataclass
 
-from merlin.contracts import floating
+from merlin.contracts import floating, scalar
 
 OPERAND, ACCUMULATOR = floating("fp8.e4m3.raw", 8), floating("bf16.raw", 16)
 
@@ -94,8 +94,16 @@ class AtlasMath:
         }
 
 
+# VMUL_BF16 restores the scale after the last readout. VADD_BF16 adds bias
+# in f32 after the output cast, then keeps bits 31:16. Both canonicalize
+# every NaN result, including negative NaNs, and preserve signed zeros.
+VPU_BF16_RESULT = scalar("vpu_bf16_result", [("word", 16, False)], (16, False),
+                         "0x7fc0 if (word & 0x7fff) > 0x7f80 else word")
+
 # Portable names for the lane equations of relu_bf16 and VFP8PACK.
 ELEMENTWISE = {
+    "scale": {"format": "result", "rounding": "nearest_even", "operations": ["multiply"]},
+    "bias": {"format": "result", "rounding": "truncate", "operations": ["add"]},
     "relu": {"format": "result", "rounding": "nearest_even", "operations": ["clear_negative_bf16"]},
     "pack_fp8": {"format": "result", "rounding": "nearest_even", "operations": ["scaled_e4m3_rne"]},
 }
@@ -111,7 +119,7 @@ def numerics(tile):
     return {
         "schema": "merlin.design.nums", "target": "atlas",
         "formats": {"operand": OPERAND, "partial_sum": ACCUMULATOR, "accumulator": ACCUMULATOR, "result": ACCUMULATOR},
-        "functions": {},
+        "functions": {"vpu_bf16_result": VPU_BF16_RESULT},
         "reductions": {
             "fp8_bf16_systolic": _reduction(
                 unsupported="FP8/BF16 matrix arithmetic is not implemented by the public integer reference."),
