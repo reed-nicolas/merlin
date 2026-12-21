@@ -43,7 +43,8 @@ class AtlasTarget:
         self.tile = (cfg.tile,) * 3           # logical M, N, K
         self.dot = (MatrixCapability("MXU0", "fp8_bf16_systolic", seeded=True),   # rounds at every PE
                     MatrixCapability("MXU1", "anchored_dot", seeded=True))       # rounds once per instruction
-        self.vector = {"relu": "VRELU", "pack_fp8": "VFP8PACK"}
+        self.vector = {"relu": "VRELU", "pack_fp8": "VFP8PACK",
+                       "scale": "VMUL_BF16", "bias": "VADD_BF16"}
         self.wait_instructions = ("DELAY", "DMA_WAIT_ANY")  # DMA_WAIT_ANY waits only for the selected channel
 
     def software(self, parameters):

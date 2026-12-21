@@ -15,7 +15,7 @@ from merlin.compiler.frontend import FrontendProgram, ir
 from merlin.compiler.placement import outlined
 from merlin.compiler.interface.elementwise import witness
 from merlin.compiler.pipeline import lower_prepared
-from merlin.contracts import load_design
+from merlin.contracts import evaluate_scalar, load_design
 from merlin.oot.grading import dispatch_commands, probe
 from merlin.oot.placement import PlacedProgram
 from merlin.oot.repository import dispatch_checks, forms
@@ -139,6 +139,46 @@ def test_truncating_add_checks_the_rounding_and_row(binary_spec):
     with pytest.raises(ValueError, match="rounding"):
         replace(binary_spec, numerics=binary_spec.numerics | {"elementwise": {
             "sum": binary_spec.numerics["elementwise"]["sum"] | {"operations": ["multiply"]}}})
+
+
+def test_scale_and_bias_bind_distinct_full_tile_instructions():
+    design = load_design(ATLAS)
+    tile = design.software["configuration"]["tile"]
+    for name, op, mnemonic, rounding in (("scale", "multiply", "VMUL_BF16", "nearest_even"),
+                                         ("bias", "add", "VADD_BF16", "truncate")):
+        assert design.software["elementwise_mappings"][name]["instruction"] == {"id": mnemonic}
+        module = ir.parse(witness(design, name, op, tile))
+        dispatch, = outlined.dispatches(module)
+        assert dispatch.elementwise().rounding == rounding
+        if name == "scale":
+            literal = next(op for op in dispatch.block.ops if isinstance(op, arith.ConstantOp))
+            literal.properties["value"] = builtin.FloatAttr(0.125, builtin.bf16)
+            outlined.verify(module, [design])
+            assert dispatch.elementwise().immediate_bits == 0x3e00
+        else:
+            assert dispatch.block.args[1].type.get_shape() == (tile,)
+
+
+def test_atlas_scale_and_bias_canonicalize_negative_nan():
+    design = load_design(ATLAS)
+    result = design.numerics["functions"]["vpu_bf16_result"]
+    # Penguin 6184baa, RTL numerics. Scale by 2^-3 or add the broadcast row.
+    tile = np.tile(np.array([0xffc1, 0x7f80, 0x8000, 0x0080, 0x3f80, 0x3f80, 0x000c, 0x0014], np.uint16), (32, 4))
+    row = np.tile(np.array([0, 0xff80, 0x8000, 0x8080, 0xb080, 0x3bc0, 1, 1], np.uint16), 4)
+    for name, op, expected in (
+        ("scale", "multiply", [0x7fc0, 0x7f80, 0x8000, 0x0010, 0x3e00, 0x3e00, 2, 2]),
+        ("bias", "add", [0x7fc0, 0x7fc0, 0x8000, 0, 0x3f80, 0x3f80, 0x000d, 0x0015]),
+    ):
+        module = ir.parse(witness(design, name, op, 32))
+        inputs = [tile] if name == "scale" else [tile, row]
+        if name == "scale":
+            dispatch, = outlined.dispatches(module)
+            literal = next(op for op in dispatch.block.ops if isinstance(op, arith.ConstantOp))
+            literal.properties["value"] = builtin.FloatAttr(0.125, builtin.bf16)
+        outlined.verify(module, [design])
+        actual, = evaluate(module, [a.view(storage_dtype("bf16")) for a in inputs])
+        words = [evaluate_scalar(result, int(x)) for x in actual.view(np.uint16).flat]
+        assert words == expected * 128
 
 
 def test_unary_dispatch_checks_the_lane_equation_and_instruction_policy():
