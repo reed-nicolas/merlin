@@ -290,7 +290,8 @@ def verify_grouped_program(source: str, host_graph: str, groups: Mapping[tuple[i
             "bindings": [{"index": index, "symbol": symbols[index]} for index in sorted(symbols)]}
 
 
-def verify_image_graph(source: str, selection: Mapping[tuple[int, ...], str], linked, *, design, dialects=()):
+def verify_image_graph(source: str, selection: Mapping[tuple[int, ...], str], linked, *, design, dialects=(),
+                       independent=False):
     """Check that each linked call runs its canonical slice or host region with the source ports.
 
     Image and receipt integrity at execution remain with ``link_image_calls``.
@@ -298,7 +299,8 @@ def verify_image_graph(source: str, selection: Mapping[tuple[int, ...], str], li
     from merlin.oot.placement import PlacedProgram
     from merlin.runtime.device_image import IMAGE, RECEIPT, RECEIPT_DIGEST, load_image
 
-    graph, slices, hosts = PlacedProgram(source, design, dialects=dialects).image_graph(selection)
+    placed = PlacedProgram(source, design, dialects=dialects)
+    graph, slices, hosts = placed.image_graph(selection, independent=independent)
     linked = Path(linked).resolve()
     actual = ir.parse(linked.read_text())
     actual.verify()

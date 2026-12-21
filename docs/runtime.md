@@ -162,7 +162,12 @@ is loaded.
 
 `PlacedProgram.image_graph(selection)` builds such a graph from placed MLIR.
 The selection maps each dispatch, alone or in a connected group, to an image
-symbol. Each slice is placed MLIR with its call's tensor types and port order,
+symbol. A backend that supports adjacent independent chains in one image
+can pass `independent=True` to both `image_graph` and `verify_image_graph`.
+Each external SSA value then gets one input port in first-use order.
+The backend must check physical capacity. The default and bare-pointer
+groups still require connectivity and preserve repeated operands.
+Each slice is placed MLIR with its call's tensor types and port order,
 so the OOT compiler builds one image per slice. Each host span between calls
 becomes an `outline_host` region. `link_runtime_calls` checks each binding on
 its own, so it accepts two same-typed images bound in swapped order. After
