@@ -55,6 +55,27 @@ def placed_chain(spec):
     return module
 
 
+def test_direct_scalar_instruction_binds_one_operation_and_a_full_tile(spec):
+    row = spec.software["elementwise_mappings"]["vpu_scalar"]
+    semantics = spec.numerics["elementwise"]["scalar_bf16"]
+
+    def direct(operations, instruction):
+        return replace(spec, numerics=spec.numerics | {"elementwise": {
+            "scalar_bf16": semantics | {"operations": operations}}},
+            software=spec.software | {"elementwise_mappings": {
+                "vpu_scalar": row | {"instruction": {"id": instruction}}}})
+
+    design = direct(["multiply"], "VPU_EXEC")
+    source = witness(design, "vpu_scalar", "multiply", 64)
+    assert PlacedProgram(source, design).contracts()[0]["elementwise"]["immediate_bits"] == 0x3f90
+    with pytest.raises(ValueError, match="complete declared tile"):
+        witness(design, "vpu_scalar", "multiply", 63)
+    with pytest.raises(ValueError, match="one operation"):
+        direct(["add", "multiply"], "VPU_EXEC")
+    with pytest.raises(ValueError, match="explicit instruction"):
+        direct(["multiply"], "missing")
+
+
 def test_unary_dispatch_checks_the_lane_equation_and_instruction_policy():
     design = load_design(ATLAS)
     source = witness(design, "relu", "clear_negative_bf16", design.software["configuration"]["tile"])

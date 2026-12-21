@@ -157,8 +157,8 @@ def mapping(design, name, result):
              and result.operation in arithmetic["operations"]
              and result.rounding == arithmetic["rounding"],
              "elementwise body exceeds the mapping's shape or numerical limits")
-    if result.operation in UNARY:
-        _require(rows == declared["max_rows"], "unary mapping requires the complete declared tile")
+    if set(declared["instruction"]) == {"id"}:
+        _require(rows == declared["max_rows"], "direct mapping requires the complete declared tile")
     return declared
 
 
