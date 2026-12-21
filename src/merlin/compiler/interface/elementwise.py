@@ -154,9 +154,9 @@ class Binary:
     rounding: str
 
 
-def lane_graph(block):
+def lane_graph(block, *, budget=80):
     """Compare exact lane bodies independently of source provenance."""
-    if len(tuple(block.walk())) > 80:
+    if len(tuple(block.walk())) > budget:
         raise InterfaceError("lane body exceeds the scalar proof budget")
     graph = Block(arg_types=block.arg_types)
     values = dict(zip(block.args, graph.args, strict=True))

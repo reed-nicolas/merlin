@@ -4,7 +4,8 @@ from merlin.contracts.isa.policy import forbidden, refuse
 
 
 PREDICATES = {"add": "arith.addf", "multiply": "arith.mulf"}
-UNARY = frozenset({"clear_negative_bf16", "scaled_e4m3_rne"})
+ROWS = frozenset({"row_sum_f32_tree", "row_max_total"})
+UNARY = ROWS | frozenset({"clear_negative_bf16", "scaled_e4m3_rne"})
 
 
 def validate_elementwise(design, instructions):
@@ -20,7 +21,8 @@ def validate_elementwise(design, instructions):
         fmt = formats.get(row["format"], {}) if isinstance(row["format"], str) else {}
         operations = row["operations"]
         if ((fmt.get("name"), fmt.get("bits"), fmt.get("kind")) != ("bf16.raw", 16, "floating")
-                or not (row["rounding"] == "nearest_even"
+                or not (row["rounding"] == "nearest_even" and operations != ["row_max_total"]
+                        or row["rounding"] == "exact" and operations == ["row_max_total"]
                         or row["rounding"] == "truncate" and operations == ["add"])
                 or not isinstance(operations, list) or not operations
                 or any(not isinstance(op, str) or op not in PREDICATES.keys() | UNARY for op in operations)
@@ -29,13 +31,21 @@ def validate_elementwise(design, instructions):
 
     for name, mapping in mappings.items():
         if (not isinstance(name, str) or not name.isidentifier() or name in design.software["mappings"]
-                or not isinstance(mapping, dict) or set(mapping) != {"semantics", "columns", "max_rows", "instruction"}):
+                or not isinstance(mapping, dict) or set(mapping) - {"result_shape"} != {"semantics", "columns", "max_rows", "instruction"}):
             raise ValueError(f"{name}: invalid elementwise mapping fields or name")
         if (not isinstance(mapping["semantics"], str) or mapping["semantics"] not in semantics
                 or any(type(mapping[key]) is not int or mapping[key] <= 0 for key in ("columns", "max_rows"))):
             raise ValueError(f"{name}: an elementwise mapping requires semantics and positive row limits")
         arithmetic = semantics[mapping["semantics"]]
         operations = arithmetic["operations"]
+        if set(operations) & ROWS:
+            shape = mapping.get("result_shape")
+            width = mapping["columns"]
+            if (shape != [mapping["max_rows"], 1] or any(type(d) is not int for d in shape)
+                    or width < 2 or width > 32 or width & (width - 1)):
+                raise ValueError(f"{name}: row reduction requires a power-of-two width up to 32 and [rows, 1] result")
+        elif "result_shape" in mapping:
+            raise ValueError(f"{name}: only row reductions declare a result shape")
         binding = mapping["instruction"]
         if set(operations) <= UNARY or isinstance(binding, dict) and set(binding) == {"id"}:
             if (len(operations) != 1 or not isinstance(binding, dict) or set(binding) != {"id"}

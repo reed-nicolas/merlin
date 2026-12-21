@@ -43,6 +43,7 @@ class AtlasTarget:
         self.tile = (cfg.tile,) * 3           # logical M, N, K
         self.dot = (MatrixCapability("MXU0", "fp8_bf16_systolic", seeded=False),  # rounds at every PE
                     MatrixCapability("MXU1", "anchored_dot", seeded=True))       # rounds once per instruction
+        self.rows = {"row_sum": "VREDSUM_ROW_BF16", "row_max": "VREDMAX_ROW_BF16"}
         self.vector = {"relu": "VRELU", "pack_fp8": "VFP8PACK",
                        "scale": "VMUL_BF16", "bias": "VADD_BF16"}
         self.wait_instructions = ("DELAY", "DMA_WAIT_ANY")  # DMA_WAIT_ANY waits only for the selected channel
@@ -61,7 +62,8 @@ class AtlasTarget:
                                "vector": {"unit": "line", "bytes_per_unit": cfg.vmem_line_bytes}},
             "elementwise_mappings": {
                 name: {"semantics": name, "columns": cfg.tile, "max_rows": cfg.tile, "instruction": {"id": mnemonic}}
-                for name, mnemonic in self.vector.items()
+                | ({"result_shape": [cfg.tile, 1]} if name in self.rows else {})
+                for name, mnemonic in (self.vector | self.rows).items()
             },
             "mappings": {f"{dot.unit.lower()}_matmul": dot.mapping(self.tile, cfg.weight_slots) for dot in self.dot},
             "programming": {
