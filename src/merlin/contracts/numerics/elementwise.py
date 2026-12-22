@@ -9,7 +9,8 @@ from merlin.contracts.isa.policy import forbidden, refuse
 
 PREDICATES = {"add": "arith.addf", "multiply": "arith.mulf"}
 ROWS = frozenset({"row_sum_f32_tree_broadcast", "row_max_total_broadcast"})
-BINARY = {"add": "truncate", "subtract": "truncate", "multiply": "nearest_even", "maximum": "exact"}
+ROUNDED = {"add", "subtract", "multiply"}
+BINARY = ROUNDED | {"maximum"}
 UNARY = ROWS | {"clear_negative_bf16", "scaled_e4m3_rne"}
 EXACT = {"row_max_total_broadcast", "maximum"}
 
@@ -17,6 +18,21 @@ EXACT = {"row_max_total_broadcast", "maximum"}
 def table_operation(op):
     """Designs name their own unary tables without redefining built-in operations."""
     return isinstance(op, str) and op.isidentifier() and op not in BINARY and op not in UNARY
+
+
+def is_nan(word):
+    return 0 <= word <= 0xffff and word & 0x7fff > 0x7f80
+
+
+def _rounds(row):
+    """A row with a NaN word names one operation that computes in f32 and then rounds once."""
+    operations, rounding = row["operations"], row["rounding"]
+    if "nan" in row:
+        return (type(row["nan"]) is int and is_nan(row["nan"]) and len(operations) == 1
+                and (rounding in ("nearest_even", "truncate") and operations[0] in ROUNDED
+                     or rounding == "nearest_even" and operations[0] == "row_sum_f32_tree_broadcast"))
+    return (rounding == "nearest_even" and set(operations) <= {*PREDICATES, "clear_negative_bf16", "scaled_e4m3_rne"}
+            or rounding == "exact" and len(operations) == 1 and operations[0] in EXACT)
 
 
 def reference_table(row):
@@ -42,6 +58,8 @@ def validate_elementwise(design, instructions):
         table = isinstance(row, dict) and row.get("rounding") == "table"
         if table:
             fields.update({"sha256", "words_xz"})
+        elif isinstance(row, dict) and "nan" in row:
+            fields.add("nan")
         if (not isinstance(name, str) or not name.isidentifier()
                 or not isinstance(row, dict) or set(row) != fields):
             raise ValueError("invalid elementwise numerical semantics")
@@ -51,10 +69,7 @@ def validate_elementwise(design, instructions):
                 or not isinstance(operations, list) or not operations
                 or any(not isinstance(op, str) for op in operations)
                 or len(set(operations)) != len(operations)
-                or not (table or row["rounding"] == "nearest_even"
-                        and set(operations) <= (PREDICATES.keys() | UNARY) - EXACT
-                        or len(operations) == 1 and row["rounding"] == "exact" and operations[0] in EXACT
-                        or row["rounding"] == "truncate" and operations in (["add"], ["subtract"]))):
+                or not (table or _rounds(row))):
             raise ValueError(f"{name}: expected supported BF16 lane operations and their rounding")
         if table:
             if len(operations) != 1 or not table_operation(operations[0]):
@@ -82,8 +97,8 @@ def validate_elementwise(design, instructions):
         else:
             if set(operations) - PREDICATES.keys():
                 raise ValueError(f"{name}: cannot mix unary and scalar-immediate operations")
-            if arithmetic["rounding"] != "nearest_even":
-                raise ValueError(f"{name}: scalar-immediate instructions require nearest-even rounding")
+            if "nan" in arithmetic:
+                raise ValueError(f"{name}: scalar-immediate instructions declare no NaN word")
             _validate_instruction(name, mapping["instruction"], instructions, operations,
                                   mapping["max_rows"], forbidden(design))
 

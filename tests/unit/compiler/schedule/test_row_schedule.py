@@ -26,7 +26,7 @@ def test_row_mapping(name):
     tile = builtin.TensorType(builtin.bf16, (32, 32))
     f = func.FuncOp("forward", ([tile], [tile]))
     operation, = design.numerics["elementwise"][name]["operations"]
-    empty, op = emit(f.args[0], operation)
+    empty, op = emit(f.args[0], operation, nan=design.numerics["elementwise"][name].get("nan"))
     f.body.block.add_ops([empty, op, func.ReturnOp(*op.results)])
     source = FrontendProgram.from_prepared_ir(name, ir.print_generic(builtin.ModuleOp([f])))
     plan = {"schema": "merlin.plan", "placement": {"automatic": {}}}
@@ -64,12 +64,12 @@ def test_row_mapping(name):
 
 def test_residual_add_places_two_independent_tiles_on_the_truncating_adder():
     from examples.designs.atlas.spec.rows import evaluate as evaluate_row
-    from merlin.compiler.interface.elementwise import emit_add
+    from merlin.compiler.interface.elementwise import emit_binary
 
     design = load_design(SPEC)
     tile = builtin.TensorType(builtin.bf16, (32, 32))
     f = func.FuncOp("forward", ([tile, tile], [tile]))
-    empty, add = emit_add(*f.args, rounding="truncate")
+    empty, add = emit_binary(design.numerics["elementwise"]["bias"], *f.args)
     f.body.block.add_ops([empty, add, func.ReturnOp(*add.results)])
     source = FrontendProgram.from_prepared_ir("residual_add", ir.print_generic(builtin.ModuleOp([f])))
     plan = {"schema": "merlin.plan", "placement": {"automatic": {}}}
@@ -230,7 +230,7 @@ def test_binary_lane_checks_the_graph_and_the_literal_side():
 
     tile = builtin.TensorType(builtin.bf16, (32, 32))
     f = func.FuncOp("forward", ([tile], [tile]))
-    empty, op = emit_binary("subtract", 0xc300, f.args[0])
+    empty, op = emit_binary(load_design(SPEC).numerics["elementwise"]["subtract"], 0xc300, f.args[0])
     f.body.block.add_ops([empty, op, func.ReturnOp(*op.results)])
     decoded = recognize(f.body.block)
     assert (decoded.immediate_bits, decoded.immediate_index) == (0xc300, 0)

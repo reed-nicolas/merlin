@@ -26,6 +26,7 @@ class Unary:
     shape: tuple[int, ...]
     scale_code: int | None = None
     rounding: str = "nearest_even"
+    nan: int | None = None
 
 
 @dataclass(frozen=True)
@@ -69,7 +70,7 @@ def _pack(b, lane, scale):
     return e(arith.BitcastOp, e(arith.TruncIOp, code, i8), RESULTS["scaled_e4m3_rne"])
 
 
-def _row(source, operation):
+def _row(source, operation, nan):
     _, width = source.type.get_shape()
     if width & (width - 1):
         raise InterfaceError("expected a power-of-two row width")
@@ -82,8 +83,8 @@ def _row(source, operation):
         while len(level) > 1:
             level = [e(arith.AddfOp, x, y) for x, y in zip(level[::2], level[1::2], strict=True)]
         total, = level
-        nan = e(arith.CmpfOp, total, total, "uno")
-        value = e(arith.SelectOp, nan, e(arith.BitcastOp, b.constant(0x7fc0, i16), bf16),
+        invalid = e(arith.CmpfOp, total, total, "uno")
+        value = e(arith.SelectOp, invalid, e(arith.BitcastOp, b.constant(nan, i16), bf16),
                   e(arith.TruncFOp, total, bf16))
     else:
         shift, mask = b.constant(15, i16), b.constant(0x7fff, i16)
@@ -103,7 +104,7 @@ def _row(source, operation):
                             [IteratorTypeAttr.parallel()] * 2, [source.type])
 
 
-def emit(source, operation, *, scale_code=None, table=None):
+def emit(source, operation, *, scale_code=None, table=None, nan=None):
     """Build the admitted lane body with no target instructions."""
     if not isinstance(source.type, TensorType) or source.type.element_type != bf16:
         raise InterfaceError("unary mapping requires a BF16 tensor input")
@@ -127,7 +128,7 @@ def emit(source, operation, *, scale_code=None, table=None):
     if table is not None:
         raise InterfaceError("unexpected unary table")
     if operation in ROWS and scale_code is None:
-        return _row(source, operation)
+        return _row(source, operation, nan)
     if operation == "scaled_e4m3_rne":
         if type(scale_code) is not int or not 0 <= scale_code <= 255:
             raise InterfaceError("scaled E4M3 conversion requires an explicit E8M0 byte")
@@ -147,9 +148,9 @@ def emit(source, operation, *, scale_code=None, table=None):
     return empty, generic
 
 
-def _body(argument, operation, scale, table=None):
+def _body(argument, operation, **parameters):
     block = Block(arg_types=[argument.type])
-    empty, op = emit(block.args[0], operation, scale_code=scale, table=table)
+    empty, op = emit(block.args[0], operation, **parameters)
     block.add_ops((empty, op, func.ReturnOp(op.results[0])))
     return block
 
@@ -159,7 +160,7 @@ def match(block, operation):
     if (len(block.args) != 1 or not isinstance(block.last_op, func.ReturnOp)
             or len(block.last_op.operands) != 1):
         raise InterfaceError("expected a single-input single-result unary body")
-    from merlin.compiler.interface.elementwise import lane_graph
+    from merlin.compiler.interface.elementwise import lane_graph, nan_words
 
     typ = block.args[0].type
     # A row body holds at most five operations for each lane it reads.
@@ -168,22 +169,22 @@ def match(block, operation):
     if table_operation(operation):
         tables = [op.value.data.data for op in graph.walk() if isinstance(op, arith.ConstantOp)
                   and isinstance(op.value, builtin.DenseIntOrFPElementsAttr)]
-        if len(tables) == 1 and ir.same_typed_graph(_body(block.args[0], operation, None, tables[0]), graph):
+        if len(tables) == 1 and ir.same_typed_graph(_body(block.args[0], operation, table=tables[0]), graph):
             return TableUnary(operation, block.args[0].type.get_shape(), sha256_bytes(tables[0]))
         raise InterfaceError("body differs from the named unary operation")
     if operation == "scaled_e4m3_rne":
-        candidates = [op.rhs.owner.value.value.data for op in graph.walk()
-                      if isinstance(op, arith.SubiOp) and isinstance(op.rhs.owner, arith.ConstantOp)
-                      and isinstance(op.rhs.owner.value, builtin.IntegerAttr)]
+        scales = dict.fromkeys(op.rhs.owner.value.value.data for op in graph.walk()
+                               if isinstance(op, arith.SubiOp) and isinstance(op.rhs.owner, arith.ConstantOp)
+                               and isinstance(op.rhs.owner.value, builtin.IntegerAttr))
+        candidates = [{"scale_code": scale} for scale in scales if 0 <= scale <= 254]
+    elif operation == "row_sum_f32_tree_broadcast":
+        candidates = [{"nan": word} for word in nan_words(graph)]
     else:
-        candidates = [None]
-    for scale in dict.fromkeys(candidates):
-        if scale is not None and not 0 <= scale <= 254:
-            continue
-        expected = _body(block.args[0], operation, scale)
-        if ir.same_typed_graph(expected, graph):
-            return Unary(operation, block.args[0].type.get_shape(), scale,
-                         "exact" if operation in EXACT else "nearest_even")
+        candidates = [{}]
+    for parameters in candidates:
+        if ir.same_typed_graph(_body(block.args[0], operation, **parameters), graph):
+            return Unary(operation, block.args[0].type.get_shape(),
+                         rounding="exact" if operation in EXACT else "nearest_even", **parameters)
     raise InterfaceError("unary body differs from its declared arithmetic")
 
 

@@ -32,14 +32,14 @@ def emit_rows(design, program, *inputs):
         if not any(isinstance(v, SSAValue) for v in args) or not all(
                 0 <= v <= 65535 if type(v) is int else isinstance(v, SSAValue) and v.type == tile for v in args):
             raise InterfaceError(f"{instruction}: expected a complete BF16 tile and valid lane operands")
-        if operation in BINARY and semantics["rounding"] == BINARY[operation]:
-            empty, stage = emit_binary(operation, *args)
+        if operation in BINARY:
+            empty, stage = emit_binary(semantics, *args)
         elif operation in ROWS:
             source, pad = args
             # No padding participates when the input spans a complete tile.
             if type(pad) is not int:
                 raise InterfaceError("expected a literal reduction padding word")
-            empty, stage = emit(source, operation)
+            empty, stage = emit(source, operation, nan=semantics.get("nan"))
         elif semantics["rounding"] == "table":
             source, = args
             empty, stage = emit(source, operation, table=reference_table(semantics))
