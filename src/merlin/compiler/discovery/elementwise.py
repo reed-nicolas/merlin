@@ -8,7 +8,7 @@ from xdsl.dialects.linalg.ops import GenericOp
 from xdsl.ir import Block, Region
 
 from merlin.compiler.interface import InterfaceError
-from merlin.compiler.interface.elementwise import mapping, recognize
+from merlin.compiler.interface.elementwise import complete, mapping, recognize
 
 
 _SETUP = (arith.ConstantOp, tensor.SplatOp, tensor.EmptyOp)
@@ -82,13 +82,14 @@ def regions(design, ops, *, limit=None):
         except InterfaceError:
             continue
         for name in mappings:
+            lane = complete(design, name, decoded)
             try:
-                mapping(design, name, decoded)
+                mapping(design, name, lane)
             except InterfaceError:
                 continue
             matches.append({"ops": [positions[op] for op in members], "mapping": name,
                             "exit": str(typ.element_type),
-                            "parameters": {"elementwise": asdict(decoded) | {"shape": list(decoded.shape)}},
+                            "parameters": {"elementwise": asdict(lane) | {"shape": list(lane.shape)}},
                             "original_sites": list(dict.fromkeys(attr.data for op in members
                                 if (attr := op.attributes.get("prov.region_id")) is not None))})
             if len(matches) == limit:

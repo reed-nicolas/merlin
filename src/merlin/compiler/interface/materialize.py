@@ -16,6 +16,7 @@ from __future__ import annotations
 from dataclasses import replace
 from typing import Any
 
+from xdsl.dialects import func
 from xdsl.dialects.builtin import (
     ArrayAttr,
     DenseArrayBase,
@@ -249,11 +250,19 @@ def _argument_index(value: Any) -> int | None:
 
 def _elementwise_dispatch(module, unit, region, sites, members, positions):
     from merlin.compiler.discovery.elementwise import computation
+    from merlin.compiler.interface.elementwise import emit_binary
     from merlin.compiler.placement.outlined import insert
 
     sources, recovered, body = computation(members[-1], positions)
     if recovered != tuple(members):
         raise OutlineError(f"{sites}: the selected elementwise region changed before outlining")
+    lane = region["parameters"]["elementwise"]
+    if members[-1].doc is None and lane.get("nan") is not None and lane.get("immediate_bits") is not None:
+        block = Block(arg_types=[source.type for source in sources])
+        empty, compute = emit_binary({"operations": [lane["operation"]], **lane}, block.args[0], lane["immediate_bits"])
+        compute.attributes.update(members[-1].attributes)
+        block.add_ops([empty, compute, func.ReturnOp(*compute.results)])
+        body = Region(block)
     attrs = {
         "unit": StringAttr(unit), "mapping": StringAttr(region["mapping"]), "kind": StringAttr("elementwise"),
         "sites": _strings(sites), "resident": DenseArrayBase.from_list(i64, []),
