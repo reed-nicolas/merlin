@@ -17,7 +17,7 @@ from merlin.compiler.placement import PlacementError, outlined, place
 from merlin.compiler.interface.elementwise import witness
 from merlin.compiler.interface.unary import emit
 from merlin.compiler.pipeline import lower_prepared
-from merlin.contracts import evaluate_scalar, load_design
+from merlin.contracts import load_design
 from merlin.oot.grading import dispatch_commands, probe
 from merlin.oot.placement import PlacedProgram
 from merlin.oot.repository import dispatch_checks, forms
@@ -163,7 +163,6 @@ def test_scale_and_bias_bind_distinct_full_tile_instructions():
 
 def test_atlas_scale_and_bias_canonicalize_negative_nan():
     design = load_design(ATLAS)
-    result = design.numerics["functions"]["vpu_bf16_result"]
     # Penguin 6184baa, RTL numerics. Scale by 2^-3 or add the broadcast row.
     tile = np.tile(np.array([0xffc1, 0x7f80, 0x8000, 0x0080, 0x3f80, 0x3f80, 0x000c, 0x0014], np.uint16), (32, 4))
     row = np.tile(np.array([0, 0xff80, 0x8000, 0x8080, 0xb080, 0x3bc0, 1, 1], np.uint16), 4)
@@ -179,8 +178,7 @@ def test_atlas_scale_and_bias_canonicalize_negative_nan():
             literal.properties["value"] = builtin.FloatAttr(0.125, builtin.bf16)
         outlined.verify(module, [design])
         actual, = evaluate(module, [a.view(storage_dtype("bf16")) for a in inputs])
-        words = [evaluate_scalar(result, int(x)) for x in actual.view(np.uint16).flat]
-        assert words == expected * 128
+        assert actual.view(np.uint16).ravel().tolist() == expected * 128
 
 
 def _relu_chain(count):
