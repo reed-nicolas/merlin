@@ -20,7 +20,7 @@ def static_driver(graph, *, inputs, returns, types, entries, host_temporaries=No
     frames, free = {}, []
     workspace_bytes = 0
     declarations, calls = [], []
-    has_callbacks = has_empty_slot = False
+    has_empty_slot = False
     for step, (entry, native) in zip(graph.steps, entries, strict=True):
         for slot in step.outputs:
             size = -(-types[slot].nbytes // ALIGNMENT) * ALIGNMENT
@@ -48,15 +48,14 @@ def static_driver(graph, *, inputs, returns, types, entries, host_temporaries=No
                 native = (*native, Param("temporary", "i8", (size,), output=True))
                 pointers.append("host_temporary")
             declarations.append(prototype(native, named=False).replace("forward(", f"{entry}(", 1) + ";")
-            calls.append(f"  {entry}({', '.join(pointers)});")
+            calls.append(f"{entry}({', '.join(pointers)});\n  return 0;")
         else:
-            has_callbacks = True
             args = ", ".join(slots[slot] for slot in step.inputs)
             outs = ", ".join(slots[slot] for slot in step.outputs)
             declarations.append(f"int {entry}(void *, const void *const *, void *const *);")
             args = f"(const void *[]){{{args}}}" if args else "NULL"
             outs = f"(void *[]){{{outs}}}" if outs else "NULL"
-            calls.append(f"  if ((status = {entry}(context, {args}, {outs}))) return status;")
+            calls.append(f"return {entry}(context, {args}, {outs});")
         for slot in step.release:
             if slot in frames:
                 free.append(frames.pop(slot))
@@ -65,7 +64,13 @@ def static_driver(graph, *, inputs, returns, types, entries, host_temporaries=No
         checks.insert(0, "!inputs")
     if returns:
         checks.insert(0, "!outputs")
-    lines = ["#include <stddef.h>", "#include <stdint.h>", "#include <string.h>", *dict.fromkeys(declarations),
+    # Each call gets its own frame. A shared one holds the largest argument area, the largest pointer list, and
+    # the addresses that calls have in common, all at the same time.
+    frame = "void *context, const void *const *inputs, unsigned char *scratch, void *host_temporary, void *empty"
+    steps = [f"static __attribute__((noinline)) int merlin_step_{i}({frame}) {{\n"
+             f"  (void)context; (void)inputs; (void)scratch; (void)host_temporary; (void)empty;\n  {call}\n}}"
+             for i, call in enumerate(calls)]
+    lines = ["#include <stddef.h>", "#include <stdint.h>", "#include <string.h>", *dict.fromkeys(declarations), *steps,
              "static int merlin_forward(void *context, const void *const *inputs, void *const *outputs,",
              "                          void *workspace, size_t capacity) {",
              "  (void)context; (void)inputs; (void)outputs; (void)workspace; (void)capacity;"]
@@ -77,15 +82,13 @@ def static_driver(graph, *, inputs, returns, types, entries, host_temporaries=No
         offset = -(-workspace_bytes // alignment) * alignment
         workspace_bytes = offset + temporary_bytes
     if workspace_bytes:
-        lines.extend([f"  if (!workspace || capacity < {workspace_bytes}u || (uintptr_t)workspace % {alignment}u) return -1;",
-                      "  unsigned char *scratch = workspace;"])
-    if temporary_bytes:
-        lines.append(f"  void *host_temporary = scratch + {offset}u;")
+        lines.append(f"  if (!workspace || capacity < {workspace_bytes}u || (uintptr_t)workspace % {alignment}u) return -1;")
+    temporary = f"(unsigned char *)workspace + {offset}u" if temporary_bytes else "NULL"
     if has_empty_slot:
         lines.append(f"  _Alignas({ALIGNMENT}) unsigned char empty[{ALIGNMENT}];")
-    if has_callbacks:
-        lines.append("  int status;")
-    lines.extend(calls)
+    lines.extend(["  unsigned char *scratch = workspace;", "  int status;", "  (void)scratch; (void)status;"])
+    lines.extend(f"  if ((status = merlin_step_{i}(context, inputs, scratch, {temporary}, "
+                 f"{'empty' if has_empty_slot else 'NULL'}))) return status;" for i in range(len(calls)))
     lines.extend(f"  memmove(outputs[{i}], {slots[slot]}, {types[slot].nbytes}u);" for i, slot in enumerate(returns))
     lines.extend(["  return 0;", "}", ""])
     return StaticDriver("\n".join(lines), workspace_bytes)
