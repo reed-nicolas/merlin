@@ -76,7 +76,7 @@ class _Norm(torch.nn.Module):
         return self.operation(x, eps)
 
 
-def _rms_chain(node):
+def rms_chain(node):
     """Match x * rsqrt(mean(x**2, last, keepdim=True) + eps) with private intermediates."""
     aten = torch.ops.aten
     if not _call(node, aten.mul.Tensor, 2) or "quantization_annotation" in node.meta:
@@ -116,7 +116,7 @@ class RowQuantizer(AuthoredQuantizer):
 
     def annotate(self, model):
         for node in list(model.graph.nodes):
-            if (match := _rms_chain(node)) is None:
+            if (match := rms_chain(node)) is None:
                 continue
             args, chain = match
             node.target, node.args = torch.ops.aten.rms_norm.default, args
