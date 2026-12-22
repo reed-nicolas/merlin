@@ -45,9 +45,8 @@ class AtlasTarget:
         self.tile = (cfg.tile,) * 3           # logical M, N, K
         self.dot = (MatrixCapability("MXU0", "fp8_bf16_systolic", seeded=True),   # rounds at every PE
                     MatrixCapability("MXU1", "anchored_dot", seeded=True))       # rounds once per instruction
-        self.rows = {"row_sum": "VREDSUM_ROW_BF16", "row_max": "VREDMAX_ROW_BF16"}
         self.vector = {"relu": "VRELU", "pack_fp8": "VFP8PACK",
-                       "peak": self.rows["row_max"], "sum": self.rows["row_sum"],
+                       "peak": "VREDMAX_ROW_BF16", "sum": "VREDSUM_ROW_BF16",
                        "maximum": "VMAX_BF16", "subtract": "VSUB_BF16",
                        "scale": "VMUL_BF16", "bias": "VADD_BF16",
                        "exp": "VEXP", "reciprocal": "VRECIP_BF16",
@@ -84,8 +83,7 @@ class AtlasTarget:
             "row_programs": PROGRAMS,
             "elementwise_mappings": {
                 name: {"semantics": name, "columns": cfg.tile, "max_rows": cfg.tile, "instruction": {"id": mnemonic}}
-                | ({"result_shape": [cfg.tile, 1]} if name in self.rows else {})
-                for name, mnemonic in (self.vector | self.rows).items()
+                for name, mnemonic in self.vector.items()
             },
             "mappings": {f"{dot.unit.lower()}_matmul": dot.mapping(self.tile, cfg.weight_slots) for dot in self.dot},
             "programming": {

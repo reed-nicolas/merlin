@@ -56,7 +56,7 @@ def test_design_names_its_unary_table():
     module = ir.parse(witness(design, "exp", "exponential", 32))
     dispatch, = outlined.dispatches(module)
     assert dispatch.elementwise().operation == "exponential"
-    for invalid in ("add", "row_max_total", "bad name"):
+    for invalid in ("add", "row_max_total_broadcast", "bad name"):
         row["operations"] = [invalid]
         with pytest.raises(ValueError, match="unary table operation"):
             design.validate()

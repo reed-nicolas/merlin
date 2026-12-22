@@ -6,7 +6,7 @@ from xdsl.ir import SSAValue
 from merlin.compiler.interface import InterfaceError
 from merlin.compiler.interface.elementwise import emit_binary
 from merlin.compiler.interface.unary import emit
-from merlin.contracts.numerics.elementwise import BINARY, BROADCAST, reference_table
+from merlin.contracts.numerics.elementwise import BINARY, ROWS, reference_table
 
 
 def emit_rows(design, program, *inputs):
@@ -17,7 +17,7 @@ def emit_rows(design, program, *inputs):
     values = dict(zip(spec["inputs"], inputs, strict=True))
     mappings = {}
     for mapping in design.software["elementwise_mappings"].values():
-        if "result_shape" not in mapping and set(mapping["instruction"]) == {"id"}:
+        if set(mapping["instruction"]) == {"id"}:
             mappings.setdefault(mapping["instruction"]["id"], []).append(mapping)
     ops = []
     for name, instruction, *arguments in spec["stages"]:
@@ -34,7 +34,7 @@ def emit_rows(design, program, *inputs):
             raise InterfaceError(f"{instruction}: expected a complete BF16 tile and valid lane operands")
         if operation in BINARY and semantics["rounding"] == BINARY[operation]:
             empty, stage = emit_binary(operation, *args)
-        elif operation in BROADCAST:
+        elif operation in ROWS:
             source, pad = args
             # No padding participates when the input spans a complete tile.
             if type(pad) is not int:
