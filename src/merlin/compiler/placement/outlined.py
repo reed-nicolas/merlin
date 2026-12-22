@@ -12,6 +12,7 @@ from merlin.common.placed_ir import PLACEMENT, REUSE, UNITS
 from merlin.compiler.discovery.convolution_window import Convolution
 from merlin.compiler.frontend import ir
 from merlin.compiler.interface import InterfaceError, _check_tensor_body, structured
+from merlin.compiler.interface.tiles import PINS
 from merlin.compiler.placement import loop as loop_scope
 
 
@@ -79,10 +80,7 @@ def function_names(module):
 
 
 def insert(module, operands, result_types, region, attributes, *, names=None):
-    """Define the private computation and return its detached call site.
-
-    A caller that inserts many passes one ``names`` set, which this keeps current.
-    """
+    """Define the private computation, named outside ``names``, and return its detached call site."""
     names = function_names(module) if names is None else names
     index = len(names)
     while (name := f"__merlin_dispatch_{index}") in names:
@@ -102,19 +100,28 @@ def tile_region(design, mapping, types, *, host=False):
     return Region(body)
 
 
-def insert_tile(module, design, mapping, operands, output, pins, *, names=None):
+def insert_tile(module, design, mapping, operands, output, pins, *, names=None, shared=None):
+    """Place one bound tile. ``shared`` maps pins and types to the definition an equal earlier tile made."""
+    key = (*pins.items(), *(value.type for value in operands), output)
+    if shared is not None and key in shared:
+        return func.CallOp(shared[key], operands, [output])
     attrs = dict(pins, kind=builtin.StringAttr("tile"), sites=builtin.ArrayAttr([]),
                  resident=builtin.DenseArrayBase.from_list(builtin.i64, []),
                  resident_results=builtin.DenseArrayBase.from_list(builtin.i64, []))
     region = tile_region(design, mapping, [value.type for value in operands])
-    return insert(module, operands, [output], region, attrs, names=names)
+    call = insert(module, operands, [output], region, attrs, names=names)
+    if shared is not None:
+        shared[key] = call.callee
+    return call
 
 
 def materialize_tiles(module, designs, recipe, *, host=()):
     from merlin.compiler.interface.tiles import materialize_tiles
 
-    return materialize_tiles(module, designs, recipe, host=host,
-                             device=partial(insert_tile, names=function_names(module)))
+    # Later placement can add calls inside control flow, where each definition keeps one call.
+    straight = not host and not any(isinstance(op, (scf.IfOp, scf.ForOp)) for op in ir.entry_function(module).walk())
+    return materialize_tiles(module, designs, recipe, host=host, device=partial(
+        insert_tile, names=function_names(module), shared={} if straight else None))
 
 
 def stamp(module, units, tiles=()):
@@ -136,8 +143,16 @@ def _symbol_references(attribute):
             yield from _symbol_references(value)
 
 
+def _shareable(function):
+    """Only a bound tile without source sites or residency can serve several calls."""
+    attrs, empty = function.attributes[PLACEMENT], builtin.DenseArrayBase.from_list(builtin.i64, [])
+    return (isinstance(attrs, builtin.DictionaryAttr) and attrs.data.get("kind") == builtin.StringAttr("tile")
+            and attrs.data.get("sites") == builtin.ArrayAttr([])
+            and all(attrs.data.get(key) == empty for key in ("resident", "resident_results")))
+
+
 def dispatches(module):
-    """Resolve unique placed calls in the entry and its checked SCF scopes."""
+    """Resolve placed calls in lexical order from the entry and its checked SCF scopes."""
     entry = ir.entry_function(module)
     if len(entry.body.blocks) != 1:
         raise InterfaceError("placed MLIR requires a single entry block")
@@ -149,16 +164,19 @@ def dispatches(module):
     calls = []
     bound = set()
     for op in module.walk():
-        for attr in (*op.attributes.values(), *op.properties.values()):
+        for field, attr in (*((None, attr) for attr in op.attributes.values()), *op.properties.items()):
             for ref in _symbol_references(attr):
                 name = ref.root_reference.data
                 if name not in definitions:
                     continue
                 if (not isinstance(op, func.CallOp) or not supports_device_scope(op, block)
-                        or attr is not op.callee or ref.nested_references or name in bound):
+                        or field != "callee" or ref.nested_references
+                        or name in bound and not _shareable(definitions[name])):
                     raise InterfaceError("a placed computation requires one direct entry-block call site or checked SCF scope")
                 calls.append(Dispatch(op, definitions[name]))
                 bound.add(name)
+    if len(calls) > len(bound) and any(row.call.parent is not block for row in calls):
+        raise InterfaceError("a repeated placed tile requires one direct entry-block call site for each call")
     if bound != definitions.keys():
         raise InterfaceError("placed computations must have a call in the entry or a checked SCF scope")
     return calls
@@ -207,7 +225,7 @@ def adapt_tile_panel(module, design):
     from xdsl.rewriter import Rewriter
 
     from merlin.compiler.interface import verify as verify_legacy
-    from merlin.compiler.interface.tiles import PINS, REUSE as LEGACY_REUSE, TILE
+    from merlin.compiler.interface.tiles import REUSE as LEGACY_REUSE, TILE
 
     if UNITS in module.attributes:
         verify(module, [design])
@@ -231,8 +249,8 @@ def tile_calls(rows):
     return {row.call: row.attributes for row in rows if row.attributes.get("kind") == builtin.StringAttr("tile")}
 
 
-def verify(module, designs=None):
-    """Verify the isolated functions, placement metadata and target arithmetic."""
+def verify(module, designs=None, *, tiles=None):
+    """Verify the isolated functions, placement metadata, target arithmetic, and the order of the source ``tiles``."""
     from merlin.common.digest import is_sha256
 
     units = module.attributes.get(UNITS)
@@ -248,7 +266,7 @@ def verify(module, designs=None):
         raise InterfaceError("placed MLIR design table does not match the selected designs")
     calls = dispatches(module)
     by_call = {dispatch.call: dispatch for dispatch in calls}
-    counts, contractions, pins = {}, {}, {}
+    counts, contractions, pins, checked = {}, {}, {}, {}
     for dispatch in calls:
         owner = dispatch.call.parent_op()
         while not isinstance(owner, (func.FuncOp, scf.ForOp)):
@@ -291,17 +309,21 @@ def verify(module, designs=None):
                                      or by_call[use.operation].attributes.get("unit") != attrs["unit"]
                                      for use in result.uses):
                 raise InterfaceError("resident result must have only consumers on the same unit")
-        is_tile = attrs.get("kind") == builtin.StringAttr("tile")
-        _check_tensor_body(dispatch.block, allow_scalar_loops=is_tile)
-        try:
-            count = _verify_dispatch(dispatch, selected[unit] if designs is not None else None, pins)
-        except ValueError as exc:
-            raise InterfaceError(str(exc)) from exc
+        if function not in checked:
+            _check_tensor_body(dispatch.block, allow_scalar_loops=dispatch.is_tile)
+            try:
+                checked[function] = _verify_dispatch(dispatch, selected[unit] if designs is not None else None, pins)
+            except ValueError as exc:
+                raise InterfaceError(str(exc)) from exc
         counts[unit] = counts.get(unit, 0) + 1
-        contractions[unit] = contractions.get(unit, 0) + count
+        contractions[unit] = contractions.get(unit, 0) + checked[function]
     from merlin.compiler.interface.tiles import verify_reuse
 
-    verify_reuse(module, designs, placed=tile_calls(calls), attribute=REUSE)
+    placed = tile_calls(calls)
+    if tiles is not None and ([[attrs[key].data for key in PINS] for attrs in placed.values()]
+                  != [[row[key] for key in PINS] for row in tiles if row["placement"] != "host"]):
+        raise InterfaceError("placed tiles differ from the source tiles")
+    verify_reuse(module, designs, placed=placed, attribute=REUSE)
     try:
         module.verify()
     except VerifyException as exc:
@@ -338,6 +360,8 @@ def _verify_dispatch(dispatch, design, pins):
 
         if not is_sha256(getattr(attrs.get("contract_sha256"), "data", None)):
             raise InterfaceError("placed tile requires a numerical contract digest")
+        if attrs.keys() != {*PINS, "kind", "sites", "resident", "resident_results"}:
+            raise InterfaceError("placed tile requires its pins and no extra schedule metadata")
         if design is not None:
             verify_tile(dispatch.call, design, attributes=attrs, expected=pins)
             expected = tile_region(design, mapping, dispatch.block.arg_types).block

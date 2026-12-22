@@ -237,14 +237,15 @@ def connect(module, contracts, symbols, *, program_schedule=None):
     calls = [dispatch.call for dispatch in dispatches]
     if program_schedule is not None:
         calls = _scheduled_calls(module, entry, calls, program_schedule)
+    if ([(row["index"], row["function"]) for row in contracts]
+            != [(index, call.callee.root_reference.data) for index, call in enumerate(calls)]):
+        raise ValueError("placed dispatch descriptors disagree with lexical order")
     bindings = {}
     for call, row in zip(calls, contracts, strict=True):
-        if call.callee.root_reference.data != row["function"]:
-            raise ValueError("placed dispatch descriptors disagree with lexical order")
         bind_dispatch(module, entry, call, symbols[row["index"]], contract=row)
         if row["command_proof"]:
             bindings[str(row["index"])] = symbols[row["index"]]
-    for dispatch in dispatches:
-        Rewriter.erase_op(dispatch.function)
+    for function in dict.fromkeys(dispatch.function for dispatch in dispatches):
+        Rewriter.erase_op(function)
     return bindings
 

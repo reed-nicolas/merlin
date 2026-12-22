@@ -571,7 +571,7 @@ def _lower_programs(programs, bundle, designs, plan, *, intake_s, check_level, k
             from merlin.compiler.placement.outlined import verify as verify_outlined
             from merlin.compiler.schedule import program as program_schedule
 
-            census = verify_outlined(module, designs)  # also runs the standard MLIR verifier
+            census = verify_outlined(module, designs, tiles=tiles)  # also runs the standard MLIR verifier
             schedule = program_schedule.build(module, verified=True)
         else:
             census = verify_interface(module, designs)

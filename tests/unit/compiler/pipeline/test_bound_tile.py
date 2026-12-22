@@ -3,8 +3,10 @@ from pathlib import Path
 import pytest
 
 from tests.assertions import raises
-from xdsl.dialects.builtin import DictionaryAttr, StringAttr
+from xdsl.dialects.arith import ConstantOp
+from xdsl.dialects.builtin import ArrayAttr, DenseArrayBase, DictionaryAttr, StringAttr, i1, i64
 from xdsl.dialects.func import FuncOp
+from xdsl.dialects.scf import IfOp, YieldOp
 
 from merlin.compiler.frontend import ir
 from merlin.compiler.frontend.prepare import FrontendProgram
@@ -13,6 +15,7 @@ from merlin.compiler.interface.tiles import PINS, RECIPE_SET, SOURCE, TILE, mate
 from merlin.compiler.pipeline import lower_prepared
 from merlin.compiler.placement import PlacementError, outlined
 from merlin.contracts import load_design
+from merlin.oot.placement import PlacedProgram
 from merlin.oot.repository.forms import forms_of
 
 
@@ -433,7 +436,7 @@ def test_each_tile_is_checked_after_an_equal_one_passed():
             outlined.verify(module, [design])
     second.function.attributes[outlined.PLACEMENT] = placement
     callee, second.call.callee = second.call.callee, outlined.dispatches(module)[0].call.callee
-    with raises(InterfaceError, contains="one direct entry-block call site"):
+    with raises(InterfaceError, contains="must have a call"):
         outlined.verify(module, [design])
     second.call.callee = callee
     module.body.block.add_op(FuncOp.external("forward", [], []))
@@ -469,3 +472,144 @@ def test_names_reserved_once_match_names_found_by_scanning():
         return ir.print_generic(module)
 
     assert placed(True) == placed(False)
+
+
+def shared_tiles(design, mapping="mxu1_matmul", control=False):
+    """Two source tiles in one entry, placed the way the pipeline does."""
+    source = ir.parse(tile_program(design, mapping, seeded=True).replace(TILE, SOURCE))
+    block = ir.entry_function(source).body.block
+    tile, ret = block.ops
+    again = tile.clone()
+    block.insert_op_before(again, ret)
+    again.operands[2] = tile.results[0]
+    ret.operands = again.results
+    if control:
+        flag = ConstantOp.from_int_and_width(1, i1)
+        block.insert_ops_before([flag, IfOp(flag, [], [YieldOp()])], ret)
+    recipe = reference_recipe(design, mapping)
+    tiles = outlined.materialize_tiles(source, [design], recipe)
+    outlined.stamp(source, {design.name: design.sha256}, tiles)
+    source.attributes.pop("merlin_iface.units", None)
+    source.attributes.pop("merlin_iface.program", None)
+    return source
+
+
+def definitions(module):
+    return [op for op in module.ops if isinstance(op, FuncOp) and outlined.PLACEMENT in op.attributes]
+
+
+def test_equal_tiles_share_a_definition_and_keep_every_call():
+    design = load_design(Path(__file__).resolve().parents[4] / "examples/designs/atlas/spec")
+    module = shared_tiles(design)
+    assert len(definitions(module)) == 1 and len(outlined.dispatches(module)) == 2
+    assert outlined.verify(module, [design]) == {"dispatches": {"atlas": 2}, "contractions": {"atlas": 2}, "host_ops": 0}
+    text = ir.print_generic(module)
+    placed = PlacedProgram(text, design)
+    assert len(placed.schedule.dispatch_symbols) == 2 and [row["index"] for row in placed.contracts()] == [0, 1]
+    for selection in ({(0,): "first", (1,): "second"}, {(0, 1): "both"}):
+        graph, slices, hosts = placed.image_graph(selection)
+        assert not hosts and set(slices) == set(selection.values())
+        for symbol, sliced in slices.items():
+            members = next(len(key) for key, value in selection.items() if value == symbol)
+            sliced = ir.parse(sliced)
+            assert outlined.verify(sliced, [design])["dispatches"] == {"atlas": members}
+            assert len(definitions(sliced)) == 1
+    placed.bind(0, "first")
+    assert len(definitions(placed.module)) == 1
+    placed.bind(1, "second")
+    assert not definitions(placed.module) and placed.host_graph()
+    assert len(definitions(shared_tiles(design, control=True))) == 2
+
+
+def test_shared_tiles_refuse_bad_calls_and_definitions():
+    design = load_design(Path(__file__).resolve().parents[4] / "examples/designs/atlas/spec")
+    text = ir.print_generic(shared_tiles(design))
+
+    def refuse(change, message):
+        module = ir.parse(text)
+        change(module, *(row.call for row in outlined.dispatches(module)), *definitions(module))
+        with raises(InterfaceError, contains=message):
+            outlined.verify(module, [design])
+
+    def placement(key, value):
+        def change(module, first, second, function):
+            function.attributes[outlined.PLACEMENT] = DictionaryAttr(
+                {**function.attributes[outlined.PLACEMENT].data, key: value})
+        return change
+
+    def unseeded(module, first, second, function):
+        second.operands = second.operands[:2]
+
+    def body(module, first, second, function):
+        other = outlined.tile_region(design, "mxu0_matmul", function.function_type.inputs.data)
+        function.detach_region(function.body)
+        function.add_region(other)
+
+    def nested(module, first, second, function):
+        block = ir.entry_function(module).body.block
+        flag = ConstantOp.from_int_and_width(1, i1)
+        block.insert_ops_before([flag, IfOp(flag, [], [second.clone(), YieldOp()])], block.last_op)
+
+    refuse(unseeded, "call signature disagrees")
+    refuse(body, "body disagrees")
+    refuse(nested, "one direct entry-block call site")
+    refuse(placement("contract_sha256", StringAttr("0" * 64)), "contract digest")
+    refuse(placement("sites", ArrayAttr([StringAttr("site")])), "one direct entry-block call site")
+    refuse(placement("resident_results", DenseArrayBase.from_list(i64, [0])), "one direct entry-block call site")
+    refuse(placement("kind", StringAttr("elementwise")), "one direct entry-block call site")
+    refuse(placement("retain", StringAttr("weight")), "no extra schedule metadata")
+    refuse(placement("schedule", StringAttr("direct_convolution")), "no extra schedule metadata")
+    refuse(lambda _module, first, *_: first.attributes.update(extra=first.callee), "one direct entry-block call site")
+
+
+def test_lowering_refuses_a_call_moved_to_another_live_tile(monkeypatch):
+    from merlin.compiler.interface.tiles import tile_op
+
+    design = load_design(Path(__file__).resolve().parents[4] / "examples/designs/atlas/spec")
+    module = ir.parse(tile_program(design, "mxu0_matmul"))
+    block = ir.entry_function(module).body.block
+    tile, end = block.ops
+    block.insert_ops_before([tile.clone(), tile_op(design, "mxu1_matmul", block.args)], end)
+    recipe = {"schema": RECIPE_SET, "contracts": [reference_recipe(design, name) for name in ("mxu0_matmul", "mxu1_matmul")]}
+    prepared = FrontendProgram.from_prepared_ir("forward", ir.print_generic(module).replace(TILE, SOURCE))
+    assert lower_prepared(prepared, [design], tile_recipe=recipe).placement["dispatches"] == 3
+    place = outlined.materialize_tiles
+
+    def moved(module, *args, **kwargs):
+        tiles = place(module, *args, **kwargs)
+        first, second, third = (row.call for row in outlined.dispatches(module))
+        assert first.callee == second.callee != third.callee
+        first.callee = third.callee
+        return tiles
+
+    monkeypatch.setattr(outlined, "materialize_tiles", moved)
+    with raises(InterfaceError, contains="differ from the source tiles"):
+        lower_prepared(prepared, [design], tile_recipe=recipe)
+    with raises(InterfaceError, contains="differ from the source tiles"):
+        outlined.verify(ir.parse(tile_program(design, "mxu0_matmul", outlined=True)), [design], tiles=[])
+
+
+@pytest.mark.parametrize("key", ["retain", "schedule", "other"])
+def test_a_tile_with_one_call_refuses_an_extra_key(key):
+    design = load_design(Path(__file__).resolve().parents[4] / "examples/designs/atlas/spec")
+    module = ir.parse(tile_program(design, "mxu1_matmul", outlined=True))
+    row, = outlined.dispatches(module)
+    row.function.attributes[outlined.PLACEMENT] = DictionaryAttr({**row.attributes, key: StringAttr("weight")})
+    with raises(InterfaceError, contains="no extra schedule metadata"):
+        outlined.verify(module, [design])
+
+
+def test_connect_checks_every_descriptor_before_it_changes_a_shared_program():
+    from merlin.runtime.device_calls import connect
+
+    design = load_design(Path(__file__).resolve().parents[4] / "examples/designs/atlas/spec")
+    text = ir.print_generic(shared_tiles(design))
+    contracts = PlacedProgram(text, design).contracts()
+    for wrong in (contracts[::-1], contracts[:1]):
+        module = ir.parse(text)
+        with raises(ValueError, contains="lexical order"):
+            connect(module, wrong, {row["index"]: f"device_{row['index']}" for row in wrong})
+        assert ir.print_generic(module) == text
+    module = ir.parse(text)
+    connect(module, contracts, {0: "device_0", 1: "device_1"})
+    assert not definitions(module)

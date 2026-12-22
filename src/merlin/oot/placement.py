@@ -1,5 +1,6 @@
 """Verified placed MLIR for out-of-tree lowering and host/device linkage."""
 
+from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict
 
@@ -31,10 +32,16 @@ class PlacedProgram:
                                    if d.software["programming"].get("independent_dispatches") is True}
         self.schedule = (program.build(self.module, verified=True) if schedule is None
                          else program.read(schedule, self.module, verified=True))
-        dispatches = {row.function.sym_name.data: row for row in outlined.dispatches(self.module)}
-        self.dispatches = tuple(dispatches[symbol] for symbol in self.schedule.dispatch_symbols)
+        self.dispatches = tuple(outlined.dispatches(self.module))
+        self._calls = Counter(row.function for row in self.dispatches)
         self._bound: set[int] = set()
         self._bindings: dict[str, str] = {}
+
+    def _release(self, function):
+        """Erase a definition once its last call is bound."""
+        self._calls[function] -= 1
+        if not self._calls[function]:
+            Rewriter.erase_op(function)
 
     def bind(self, index: int, symbol: str, *, arguments=None, result_types=None, restore=None) -> None:
         """Replace one outlined call with a typed bare-pointer device call."""
@@ -44,7 +51,7 @@ class PlacedProgram:
         contract = self._contract(index, dispatch)
         bind_dispatch(self.module, ir.entry_function(self.module), dispatch.call, symbol, contract=contract,
                       arguments=arguments, result_types=result_types, restore=restore)
-        Rewriter.erase_op(dispatch.function)
+        self._release(dispatch.function)
         self._bound.add(index)
         if contract["command_proof"]:
             self._bindings[str(index)] = symbol
@@ -69,7 +76,7 @@ class PlacedProgram:
                 raise ValueError("grouped calls require original dense argument layouts and no implicit adaptation")
         bind_group_calls(self.module, ir.entry_function(self.module), [row.call for row in rows], symbol)
         for row in rows:
-            Rewriter.erase_op(row.function)
+            self._release(row.function)
         self._bound.update(checked.indices)
         return checked
 
@@ -99,8 +106,7 @@ class PlacedProgram:
         module = self.module.clone()
         entry = ir.entry_function(module)
         block = entry.body.block
-        rows = {row.function.sym_name.data: row for row in outlined.dispatches(module)}
-        rows = [rows[symbol] for symbol in self.schedule.dispatch_symbols]
+        rows = outlined.dispatches(module)
         if any(row.call.parent is not block for row in rows):
             raise ValueError("an image graph requires every dispatch in the entry block")
         taken = {op.sym_name.data for op in module.ops if isinstance(op, func.FuncOp)}
@@ -126,7 +132,8 @@ class PlacedProgram:
                 old.replace_uses_with_if(new, lambda use: use.operation not in calls)
             for row in reversed(members):
                 Rewriter.erase_op(row.call)
-                Rewriter.erase_op(row.function)
+        for function in dict.fromkeys(row.function for row in rows):
+            Rewriter.erase_op(function)
 
         operations = list(block.ops)[:-1]
         slots = {value: index for index, value in enumerate(block.args)}
@@ -211,7 +218,7 @@ def _typed_slice(module, rows, entry, *, independent):
     block.add_op(func.ReturnOp(*(mapped[value] for value in outputs)))
     function = func.FuncOp(entry, ([value.type for value in inputs], [value.type for value in outputs]), Region(block))
     functions = []
-    for row in rows:
+    for row in {row.function: row for row in rows}.values():
         # A result returned at the cut is no longer read only by later dispatches on its unit.
         attributes = dict(row.attributes)
         kept = [index for index in attributes["resident_results"].get_values()
