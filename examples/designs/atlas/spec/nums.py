@@ -6,8 +6,10 @@ from merlin.contracts import floating
 
 OPERAND, ACCUMULATOR = floating("fp8.e4m3.raw", 8), floating("bf16.raw", 16)
 
-# MXU0 admits normal operand exponents 1–14 and signed zeros, flushing subnormals.
-MXU0_RAW_OPERAND_EXPONENT_RANGE = (1, 14)
+# MXU0 admits normal operand exponents 1–15 and signed zeros, flushing subnormals. Field 15 reaches
+# ±448, and the E4M3FN NaN codes 0x7F and 0xFF stay outside. The multiplier decodes every nonzero
+# field alike (sp26-fp-units 9a0cc09 E4M3Mul.scala, under atlas-npu 0079c054), so 0x7F would multiply as 480.
+MXU0_RAW_OPERAND_EXPONENT_RANGE = (1, 15)
 MXU0_FLUSH_SUBNORMAL_OPERANDS = True
 MXU0_PRESERVE_SIGNED_ZERO = True
 
