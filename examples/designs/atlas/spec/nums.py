@@ -136,6 +136,7 @@ ELEMENTWISE = {
     "pack_fp8": {"format": "result", "rounding": "nearest_even", "operations": ["scaled_e4m3_rne"]},
     "peak_exponent": {"format": "result", "rounding": "exact", "operations": ["finite_peak_exponent"]},
     "pack_scaled": {"format": "result", "rounding": "nearest_even", "operations": ["exponent_scaled_e4m3_rne"]},
+    "transpose": {"format": "operand", "rounding": "exact", "operations": ["transpose_e4m3"]},
 }
 
 

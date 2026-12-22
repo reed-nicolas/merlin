@@ -1092,6 +1092,7 @@ def test_live_pack_lanes_come_from_the_design_in_probes(monkeypatch):
     assert drawn["peak_exponent"] == ("finite_peak_exponent", ["tensor<32x32xbf16>", "tensor<1x1xi32>"])
     assert drawn["pack_scaled"] == ("exponent_scaled_e4m3_rne",
                                     ["tensor<32x32xbf16>", "tensor<1x1xi32>", "tensor<32x32xf8E4M3FN>"])
+    assert drawn["transpose"] == ("transpose_e4m3", ["tensor<32x32xf8E4M3FN>"] * 2)
 
 
 def arm_types(text):
@@ -1293,3 +1294,67 @@ def test_a_wrong_seeded_peak_exponent_is_refused(wrong):
         # The wrong lane also computes a different exponent, so the refusal is not only about its spelling.
         bad, = evaluate(builtin.ModuleOp([func.FuncOp("f", ([tile, cell], [cell]), Region(block))]), values)
         assert bad.tolist() != good.tolist()
+
+
+def _packed_transpose(shape):
+    """A literal pack whose codes one transpose reads."""
+    source = builtin.TensorType(builtin.bf16, shape)
+    body = func.FuncOp("forward", ([source], [builtin.TensorType(builtin.Float8E4M3FNType(), shape[::-1])]))
+    empty, codes = emit(body.args[0], "scaled_e4m3_rne", scale_code=127)
+    turned = emit(codes.results[0], "transpose_e4m3")
+    body.body.block.add_ops([empty, codes, *turned, func.ReturnOp(turned[1].results[0])])
+    return FrontendProgram.from_prepared_ir("transpose", ir.print_generic(builtin.ModuleOp([body])))
+
+
+def test_tile_transpose_is_placed_apart_from_its_pack_and_moves_every_code():
+    from types import SimpleNamespace
+
+    design = load_design(ATLAS)
+    side = design.software["configuration"]["tile"]
+    source = _packed_transpose((side, side))
+    capability = SimpleNamespace(accepts=("dispatch_elementwise",), dispatch_schedules=())
+    lowered = lower_prepared(source, [design], {"schema": "merlin.plan", "placement": {"automatic": {}}}, outlined=True,
+                             supports_region=lambda region: forms.supports_region(capability, region))
+    placed = ir.parse(lowered.text)
+    assert [row.mapping for row in outlined.dispatches(placed)] == ["pack_fp8", "transpose"]
+    rng = np.random.default_rng(11)
+    for shape, modules in (((side, side), (source.module, placed)), ((24, 40), (_packed_transpose((24, 40)).module,))):
+        tile = rng.integers(0, 1 << 16, shape, dtype=np.uint16).view(storage_dtype("bf16"))
+        codes = np.asarray(_literal_pack(tile, 127)).view(np.uint8)
+        assert not np.array_equal(codes, codes.T)
+        for module in modules:
+            assert np.array_equal(np.asarray(evaluate(module, [tile])[0]).view(np.uint8), codes.T)
+
+
+@pytest.mark.parametrize("wrong", ["identity", "twice"])
+def test_reloaded_tile_transpose_is_checked_again(wrong):
+    design = load_design(ATLAS)
+    module = ir.parse(witness(design, "transpose", "transpose_e4m3", design.software["configuration"]["tile"]))
+    outlined.verify(module, [design])
+    region, = outlined.dispatches(module)
+    generic = next(op for op in region.block.ops if isinstance(op, GenericOp))
+    if wrong == "identity":
+        generic.properties["indexing_maps"] = builtin.ArrayAttr([generic.indexing_maps.data[1]] * 2)
+    else:
+        again = emit(generic.results[0], "transpose_e4m3")
+        region.block.insert_ops_after(again, generic)
+        region.block.last_op.operands = again[1].results
+    with pytest.raises(ValueError, match="does not match"):
+        outlined.verify(ir.parse(ir.print_generic(module)), [design])
+
+
+def test_only_a_tile_transpose_reads_e4m3_codes():
+    from merlin.compiler.interface import InterfaceError
+
+    codes, lanes = (Block(arg_types=[builtin.TensorType(element, (32, 32))]).args[0]
+                    for element in (builtin.Float8E4M3FNType(), builtin.bf16))
+    for source, operation in ((lanes, "transpose_e4m3"), (codes, "clear_negative_bf16"), (codes, "row_max_total")):
+        with pytest.raises(InterfaceError, match="a unary lane reads a BF16 tensor, and a transpose reads E4M3 codes"):
+            emit(source, operation)
+    with pytest.raises(InterfaceError, match="takes no parameter"):
+        emit(codes, "transpose_e4m3", scale_code=127)
+    design = load_design(ATLAS)
+    for name, fmt in (("transpose", "result"), ("relu", "operand"), ("peak_exponent", "operand")):
+        rows = design.numerics["elementwise"]
+        with pytest.raises(ValueError, match="supported BF16 lane operations"):
+            replace(design, numerics=design.numerics | {"elementwise": rows | {name: rows[name] | {"format": fmt}}})

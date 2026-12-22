@@ -11,8 +11,9 @@ PREDICATES = {"add": "arith.addf", "multiply": "arith.mulf"}
 ROWS = frozenset({"row_sum_f32_tree_broadcast", "row_max_total_broadcast"})
 ROUNDED = {"add", "subtract", "multiply"}
 BINARY = ROUNDED | {"maximum"}
-UNARY = ROWS | {"clear_negative_bf16", "scaled_e4m3_rne", "exponent_scaled_e4m3_rne", "finite_peak_exponent"}
-EXACT = {"row_max_total_broadcast", "maximum", "finite_peak_exponent"}
+UNARY = ROWS | {"clear_negative_bf16", "scaled_e4m3_rne", "exponent_scaled_e4m3_rne", "finite_peak_exponent",
+                "transpose_e4m3"}
+EXACT = {"row_max_total_broadcast", "maximum", "finite_peak_exponent", "transpose_e4m3"}
 
 
 def table_operation(op):
@@ -66,7 +67,9 @@ def validate_elementwise(design, instructions):
             raise ValueError("invalid elementwise numerical semantics")
         fmt = formats.get(row["format"], {}) if isinstance(row["format"], str) else {}
         operations = row["operations"]
-        if ((fmt.get("name"), fmt.get("bits"), fmt.get("kind")) != ("bf16.raw", 16, "floating")
+        # Only a tile transpose reads E4M3 codes. Every other row reads BF16 lanes.
+        lanes = ("fp8.e4m3.raw", 8) if operations == ["transpose_e4m3"] else ("bf16.raw", 16)
+        if ((fmt.get("name"), fmt.get("bits"), fmt.get("kind")) != (*lanes, "floating")
                 or not isinstance(operations, list) or not operations
                 or any(not isinstance(op, str) for op in operations)
                 or len(set(operations)) != len(operations)

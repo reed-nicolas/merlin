@@ -334,9 +334,9 @@ def witness(design, name, operation, rows):
     if operation not in PREDICATES or "nan" in arithmetic:
         from xdsl.dialects import builtin
 
-        from merlin.compiler.interface.unary import emit
+        from merlin.compiler.interface.unary import SOURCES, emit
 
-        typ = TensorType(bf16, (rows, declared["columns"]))
+        typ = TensorType(SOURCES.get(operation, bf16), (rows, declared["columns"]))
         inputs = [typ]
         if operation in BINARY and operation != "multiply":
             inputs.append(TensorType(bf16, (declared["columns"],)) if operation == "add" else typ)

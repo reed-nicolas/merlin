@@ -20,6 +20,7 @@ from merlin.contracts.numerics.elementwise import EXACT, PREDICATES, ROWS, UNARY
 
 RESULTS = {"clear_negative_bf16": bf16, "scaled_e4m3_rne": Float8E4M3FNType(),
            "exponent_scaled_e4m3_rne": Float8E4M3FNType()}
+SOURCES = {"transpose_e4m3": Float8E4M3FNType()}  # every other operation reads BF16
 
 
 @dataclass(frozen=True)
@@ -132,13 +133,29 @@ def _row(source, operation, nan):
                             [IteratorTypeAttr.parallel()] * 2, [source.type])
 
 
+def _transpose(source):
+    """Element (j, i) of the result is element (i, j) of the source. Every code keeps its byte."""
+    element = source.type.element_type
+    result = TensorType(element, source.type.get_shape()[::-1])
+    empty = tensor.EmptyOp([], result)
+    block = Block(arg_types=[element, element])
+    block.add_op(YieldOp(block.args[0]))
+    maps = [AffineMapAttr(AffineMap.from_callable(lambda i, j: (j, i))), AffineMapAttr(AffineMap.identity(2))]
+    return empty, GenericOp([source], [empty.tensor], Region(block), maps,
+                            [IteratorTypeAttr.parallel()] * 2, [result])
+
+
 def emit(source, operation, *, scale_code=None, table=None, exponent=None, nan=None):
     """Build the admitted lane body with no target instructions."""
-    if not isinstance(source.type, TensorType) or source.type.element_type != bf16:
-        raise InterfaceError("unary mapping requires a BF16 tensor input")
+    if not isinstance(source.type, TensorType) or source.type.element_type != SOURCES.get(operation, bf16):
+        raise InterfaceError("a unary lane reads a BF16 tensor, and a transpose reads E4M3 codes")
     shape = source.type.get_shape()
     if len(shape) != 2 or min(shape) <= 0 or not isinstance(source.type.encoding, builtin.NoneAttr):
         raise InterfaceError("unary mapping requires a static rank-two tile")
+    if operation == "transpose_e4m3":
+        if any(value is not None for value in (scale_code, table, exponent, nan)):
+            raise InterfaceError("a tile transpose takes no parameter")
+        return _transpose(source)
     live = operation == "exponent_scaled_e4m3_rne"
     if exponent is not None and not live and operation != "finite_peak_exponent":
         raise InterfaceError("only the live E4M3 conversion and the peak exponent take an exponent operand")

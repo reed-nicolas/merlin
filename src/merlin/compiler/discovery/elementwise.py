@@ -29,7 +29,8 @@ def _dependencies(root):
         live = value in root.inputs and isinstance(value.type, TensorType) and value.type.element_type == i32
         if isinstance(owner, _SETUP) and not live:
             selected = setup
-        elif isinstance(value.type, TensorType) and value.type.element_type in (bf16, i32):
+        # A lane reads E4M3 codes only as an input, so they end a region.
+        elif isinstance(value.type, TensorType) and value.type.element_type in (bf16, i32, Float8E4M3FNType()):
             inputs.append(value)
             continue
         elif isinstance(owner, GenericOp):
