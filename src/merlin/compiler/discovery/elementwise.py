@@ -55,7 +55,10 @@ def computation(root, positions):
         if any(value not in values and not op.is_ancestor(value.owner)
                for nested in op.walk() for value in nested.operands):
             raise InterfaceError("elementwise region has a nested external capture")
-        block.add_op(op.clone(values))
+        copy = op.clone(values)
+        if op in setup:  # A copy serves this computation alone, not every site that shares the original.
+            copy.attributes.pop("prov.original_sites", None)
+        block.add_op(copy)
     block.add_op(func.ReturnOp(values[root.results[0]]))
     return sources, tuple(sorted(members, key=positions.__getitem__)), Region(block)
 
