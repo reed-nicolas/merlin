@@ -87,7 +87,7 @@ def static_driver(graph, *, inputs, returns, types, entries, host_temporaries=No
         for slot in step.release:
             if slot in frames:
                 free.append(frames.pop(slot))
-    checks = [f"!inputs[{i}]" for i in range(len(inputs))] + [f"!outputs[{i}]" for i in range(len(returns))]
+    checks = [f"!outputs[{i}]" for i in range(len(returns))]
     if inputs:
         checks.insert(0, "!inputs")
     if returns:
@@ -99,6 +99,8 @@ def static_driver(graph, *, inputs, returns, types, entries, host_temporaries=No
              "  (void)context; (void)inputs; (void)outputs; (void)workspace; (void)capacity;"]
     if checks:
         lines.append(f"  if ({' || '.join(checks)}) return -1;")
+    if inputs:  # a program can have 100,000 inputs, too many terms for one condition
+        lines.append(f"  for (size_t i = 0; i < {len(inputs)}; ++i) if (!inputs[i]) return -1;")
     alignment = ALIGNMENT
     if temporary_bytes:
         alignment = HOST_TEMPORARY_ALIGNMENT
