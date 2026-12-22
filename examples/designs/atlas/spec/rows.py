@@ -155,10 +155,14 @@ def lanes():
 def span(program, width):
     """Spell a row program over the complete tiles that hold one logical row of width lanes.
 
-    Padded lanes hold +0. Each sum reduces every tile, places the partials one
-    per lane of a further tile, and reduces that, as evaluate does for a wide
-    row. Masks come from the lanes tile and keep every word: a negated maximum
+    Padded lanes hold +0, and read the padding word in each reduction. A sum
+    reduces every tile, places the partials one per lane of a further tile, and
+    reduces that, as evaluate does for a wide row. Masks come from the lanes tile and keep every word: a negated maximum
     with -inf on kept lanes acts as a minimum, so the other lanes read one word.
+
+    The logical lanes equal evaluate of the program on the logical row, except
+    in a softmax row that holds a negative NaN when width is no multiple of the
+    tile. Negation makes that NaN positive, so it becomes the maximum.
     """
     from .isa import atlas
 
@@ -166,8 +170,8 @@ def span(program, width):
     count, tail = -(-width // tile), width % tile
     spec = PROGRAMS[program]
     first, *rest = spec["inputs"]
-    if "inv_n" not in rest:
-        raise ValueError(f"{program} is not a normalized row")
+    if not any(atlas.vector_operations[stage[1]] in ("row_sum", "row_max") for stage in spec["stages"]):
+        raise ValueError(f"{program} reduces no row")
     if width < 2:  # evaluate adds no +0 to a one-lane sum, so LayerNorm of -0 would differ in sign
         raise ValueError(f"{program}: a padded row of one lane can change the sign of zero")
     stages, memo = [], {}
@@ -182,10 +186,10 @@ def span(program, width):
         return int(_bits(value))
 
     def masks(apart):
-        """-inf where apart is +0, and -0 then +0 where it is at least 1/2."""
+        """+0, -inf, and -inf where apart is +0, and +inf, -0, and +0 where it is at least 1/2."""
         huge = emit("VMUL_BF16", emit("VMUL_BF16", apart, 0x7f00), 0x7f00)
         below = emit("VRECIP_BF16", emit("VMUL_BF16", huge, 0xbf80))
-        return below, emit("VADD_BF16", below, 0)
+        return huge, below, emit("VADD_BF16", below, 0)
 
     def select(value, kept, other):
         """Keep the lanes where kept is -inf, and read the other lanes of other."""
@@ -194,17 +198,27 @@ def span(program, width):
 
     def place(partial, lane):  # the partial at lane, and -0 elsewhere
         offset = emit("VSUB_BF16", "lanes", word(lane))
-        below, above = masks(emit("VMUL_BF16", offset, offset))
+        _, below, above = masks(emit("VMUL_BF16", offset, offset))
         return select(partial, above, below)
 
     def reduce(instruction, parts, pad):
-        if atlas.vector_operations[instruction] != "row_sum" or pad != 0:
-            raise ValueError(f"{program}: a spelled row reduces sums only")
+        maximum = atlas.vector_operations[instruction] == "row_max"
+        if pad != (0xff80 if maximum else 0):
+            raise ValueError(f"{program}: a spelled row pads a sum with +0 and a maximum with -inf")
         parts = list(parts)
-        if tail:  # padded lanes read +0
-            below, above = masks(emit("VMAX_BF16", emit("VSUB_BF16", "lanes", word(tail - 0.5)), 0))
-            parts[-1] = select(parts[-1], below, above)
+        if tail:  # padded lanes read the padding word
+            huge, below, above = masks(emit("VMAX_BF16", emit("VSUB_BF16", "lanes", word(tail - 0.5)), 0))
+            if maximum:
+                flipped = emit("VMUL_BF16", parts[-1], 0xbf80)
+                flipped = emit("VMAX_BF16", flipped, emit("VADD_BF16", huge, below))
+                parts[-1] = emit("VMUL_BF16", flipped, 0xbf80)
+            else:
+                parts[-1] = select(parts[-1], below, above)
         partials = [emit(instruction, part, pad) for part in parts]
+        if maximum:  # every lane of a partial holds it
+            for partial in partials[1:]:
+                partials[0] = emit("VMAX_BF16", partials[0], partial)
+            return partials[0]
         while len(partials) > 1:
             groups, partials = [partials[i:i + tile] for i in range(0, len(partials), tile)], []
             for group in groups:
