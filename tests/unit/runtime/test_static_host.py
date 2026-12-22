@@ -1,3 +1,4 @@
+import ctypes
 import shutil
 import subprocess
 
@@ -55,12 +56,14 @@ def test_the_largest_call_alone_decides_the_host_frame(tmp_path):
     driver = static_driver(graph, inputs=["input"], returns=["result"], types=types,
                            entries=[("split", None), ("join", join)])
     source = tmp_path / "driver.c"
-    source.write_text(driver.source + "int run(void *context, const void *const *in, void *const *out, void *workspace) {\n"
-                      f"  return merlin_forward(context, in, out, workspace, {driver.workspace_bytes}u);\n}}\n")
+    source.write_text(driver.source.replace("static int merlin_forward(", "int merlin_forward("))
     subprocess.run([cc, "-std=c11", "-Os", "-ffunction-sections", "-fdata-sections", "-fstack-usage", "-c", source],
                    cwd=tmp_path, check=True)
-    frames = [int(line.split("\t")[1]) for line in (tmp_path / "driver.su").read_text().splitlines()]
-    assert 768 * 8 < max(frames) < 7168  # the pointers of one call, below the 8192 bytes that a deploy declares
+    rows = [line.split("\t")[:2] for line in (tmp_path / "driver.su").read_text().splitlines()]
+    frames = {name.rsplit(":")[-1]: int(size) for name, size in rows}
+    # A deploy measures its own compiler's frames against the platform's stack. This holds the form of the driver.
+    pointers = (len(tiles) + 1) * ctypes.sizeof(ctypes.c_void_p)
+    assert pointers < frames.pop("merlin_forward") + max(frames.values(), default=0) < pointers * 9 / 8
 
 
 def test_static_driver_executes_native_and_callback_regions(tmp_path):
