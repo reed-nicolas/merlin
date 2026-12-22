@@ -37,33 +37,39 @@ def test_static_driver_compiles_native_prototypes_and_empty_slots(tmp_path, size
     graph = link_regions([dict(target="host", inputs=["x"], outputs=["y"])], ["y"], lambda _: None, inputs=["x"])
     types = dict(zip(("x", "y"), native, strict=True))
     driver = static_driver(graph, inputs=["x"], returns=["y"], types=types, entries=[("phase", native)])
-    assert bool(driver.workspace_bytes) == bool(size)
+    assert driver.workspace_bytes == 16  # one result block, or the block that all empty slots share
     source = tmp_path / "driver.c"
     source.write_text(driver.source)
     subprocess.run([cc, "-std=c11", "-pedantic-errors", "-fsyntax-only", source], check=True)
 
 
-def test_the_largest_call_alone_decides_the_host_frame(tmp_path):
-    """One callback splits an input into 768 tiles, and one native region takes them all as C arguments."""
+def test_pointer_lists_stay_out_of_the_host_stack(tmp_path):
+    """One callback splits an input into 768 tiles, and one maps them to 1,536 results, 2,304 pointers in one call."""
     cc = shutil.which("gcc")
     if cc is None:
         pytest.skip("GCC is required for -fstack-usage")
     tiles = [f"tile{i}" for i in range(768)]
-    regions = [dict(target="device", inputs=["input"], outputs=tiles), dict(target="host", inputs=tiles, outputs=["result"])]
-    graph = link_regions(regions, ["result"], lambda _: None, inputs=["input"])
-    types = {slot: Param(slot, "i32", (4,)) for slot in ("input", *tiles, "result")}
-    join = [Param(slot, "i32", (4,), output=slot == "result") for slot in (*tiles, "result")]
-    driver = static_driver(graph, inputs=["input"], returns=["result"], types=types,
-                           entries=[("split", None), ("join", join)])
+    results = [f"result{i}" for i in range(1536)]
+    regions = [dict(target="device", inputs=["input"], outputs=tiles), dict(target="device", inputs=tiles, outputs=results)]
+    graph = link_regions(regions, ["result0"], lambda _: None, inputs=["input"])
+    types = {slot: Param(slot, "i32", (4,)) for slot in ("input", *tiles, *results)}
+    driver = static_driver(graph, inputs=["input"], returns=["result0"], types=types,
+                           entries=[("split", None), ("map", None)])
     source = tmp_path / "driver.c"
     source.write_text(driver.source.replace("static int merlin_forward(", "int merlin_forward("))
     subprocess.run([cc, "-std=c11", "-Os", "-ffunction-sections", "-fdata-sections", "-fstack-usage", "-c", source],
                    cwd=tmp_path, check=True)
     rows = [line.split("\t")[:2] for line in (tmp_path / "driver.su").read_text().splitlines()]
-    frames = {name.rsplit(":")[-1]: int(size) for name, size in rows}
     # A deploy measures its own compiler's frames against the platform's stack. This holds the form of the driver.
-    pointers = (len(tiles) + 1) * ctypes.sizeof(ctypes.c_void_p)
-    assert pointers < frames.pop("merlin_forward") + max(frames.values(), default=0) < pointers * 9 / 8
+    assert sum(int(size) for _, size in rows) < 512
+    assert driver.workspace_bytes == (16 + 8) * (768 + 1536)
+
+
+def test_a_workspace_beyond_the_offsets_of_a_pointer_list_is_refused():
+    graph = link_regions([dict(target="device", inputs=["x"], outputs=["y"])], ["y"], lambda _: None, inputs=["x"])
+    types = {"x": Param("x", "i8", (1,)), "y": Param("y", "i8", (1 << 32,))}
+    with raises(ValueError, contains=("32-bit offsets",)):
+        static_driver(graph, inputs=["x"], returns=["y"], types=types, entries=[("fill", None)])
 
 
 def test_static_driver_executes_native_and_callback_regions(tmp_path):
@@ -81,7 +87,8 @@ def test_static_driver_executes_native_and_callback_regions(tmp_path):
     driver = static_driver(graph, inputs=["input"], returns=["result"], types=types,
                            entries=[("add_two", native), ("device_call", None), ("add_two", native)])
     # Only two 16-byte values are live at once. The last host result can reuse the first one's storage.
-    assert driver.workspace_bytes == 32
+    # The two pointers of the callback follow them.
+    assert driver.workspace_bytes == 32 + 2 * 8
     source = tmp_path / "mixed.c"
     source.write_text(driver.source + """
 void add_two(const int32_t *input, int32_t *out) {
@@ -101,14 +108,14 @@ int main(void) {
     int32_t input[] = {-5, 0, 2, 11}, out[4] = {0};
     const void *inputs[] = {input};
     void *outputs[] = {out};
-    _Alignas(16) unsigned char workspace[32];
+    _Alignas(16) unsigned char workspace[48];
     int factor = 3;
-    if (merlin_forward(&factor, inputs, outputs, workspace, 31) != -1) return 1;
+    if (merlin_forward(&factor, inputs, outputs, workspace, 47) != -1) return 1;
     factor = -1;
-    if (merlin_forward(&factor, inputs, outputs, workspace, 32) != 7) return 2;
+    if (merlin_forward(&factor, inputs, outputs, workspace, 48) != 7) return 2;
     for (int i = 0; i < 4; ++i) if (out[i] != 0) return 3;
     factor = 3;
-    if (merlin_forward(&factor, inputs, outputs, workspace, 32) != 0) return 4;
+    if (merlin_forward(&factor, inputs, outputs, workspace, 48) != 0) return 4;
     for (int i = 0; i < 4; ++i) if (out[i] != (input[i] + 2) * factor + 2) return 5;
     return 0;
 }

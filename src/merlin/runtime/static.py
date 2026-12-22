@@ -4,6 +4,12 @@ from .abi import Param, prototype
 from .device_calls import HOST_TEMPORARY_ALIGNMENT as HOST_TEMPORARY_ALIGNMENT
 
 ALIGNMENT = 16
+# A table entry is a multiple of ALIGNMENT into the workspace, or an odd number that names an input.
+_FILL_LIST = """static void merlin_list(void **list, const uint32_t *table, size_t count, const void *const *inputs,
+                        unsigned char *scratch) {
+  for (size_t i = 0; i < count; ++i)
+    list[i] = table[i] & 1 ? (void *)inputs[table[i] >> 1] : scratch + table[i];
+}"""
 
 
 @dataclass(frozen=True)
@@ -15,23 +21,28 @@ class StaticDriver:
 def static_driver(graph, *, inputs, returns, types, entries, host_temporaries=None):
     """Emit calls and allocate scratch using the linked graph's release schedule.
 
-    A callback must finish with its two pointer lists before it returns.
+    A callback must finish with its two pointer lists before it returns. The lists of all calls share one place in
+    the workspace, so the stack does not hold them.
     """
-    slots = {slot: f"inputs[{i}]" for i, slot in enumerate(inputs)}
+    slots = {slot: 2 * i + 1 for i, slot in enumerate(inputs)}
     host_temporaries = host_temporaries or {}
     temporary_bytes = max(host_temporaries.values(), default=0)
     frames, free = {}, []
     workspace_bytes = 0
-    declarations, steps = [], []
-    # Each call gets its own frame. A shared one holds the largest argument area and pointer list at the same time.
-    frame = "void *context, const void *const *inputs, unsigned char *scratch, void *host_temporary, void *empty"
-    has_empty_slot = False
+    declarations, calls = [], []
+    empty, list_length, has_callbacks = None, 0, False
+
+    def pointer(slot):
+        return f"inputs[{slots[slot] >> 1}]" if slots[slot] & 1 else f"scratch + {slots[slot]}u"
+
     for step, (entry, native) in zip(graph.steps, entries, strict=True):
         for slot in step.outputs:
             size = -(-types[slot].nbytes // ALIGNMENT) * ALIGNMENT
             if size == 0:
-                slots[slot] = "empty"
-                has_empty_slot = True
+                if empty is None:
+                    empty = workspace_bytes
+                    workspace_bytes += ALIGNMENT
+                slots[slot] = empty
                 continue
             block = next((block for block in free if block[1] >= size), None)
             if block is None:
@@ -40,29 +51,31 @@ def static_driver(graph, *, inputs, returns, types, entries, host_temporaries=No
             else:
                 free.remove(block)
             frames[slot] = block
-            slots[slot] = f"scratch + {block[0]}u"
+            slots[slot] = block[0]
         if native is not None:
             native = tuple(native)
             expected = [(types[slot].element, types[slot].shape, False) for slot in step.inputs]
             expected += [(types[slot].element, types[slot].shape, True) for slot in step.outputs]
             if [(param.element, param.shape, param.output) for param in native] != expected:
                 raise ValueError(f"{entry}: native signature differs from the ordered graph slots")
-            pointers = [f"(const void *)({slots[slot]})" for slot in step.inputs]
-            pointers += [f"(void *)({slots[slot]})" for slot in step.outputs]
+            pointers = [f"(const void *)({pointer(slot)})" for slot in step.inputs]
+            pointers += [f"(void *)({pointer(slot)})" for slot in step.outputs]
             if size := host_temporaries.get(entry):
                 native = (*native, Param("temporary", "i8", (size,), output=True))
                 pointers.append("host_temporary")
             declarations.append(prototype(native, named=False).replace("forward(", f"{entry}(", 1) + ";")
-            call = f"{entry}({', '.join(pointers)});\n  return 0;"
+            calls.append(f"  {entry}({', '.join(pointers)});")
         else:
-            args = ", ".join(slots[slot] for slot in step.inputs)
-            outs = ", ".join(slots[slot] for slot in step.outputs)
+            has_callbacks = True
+            table = [slots[slot] for slot in (*step.inputs, *step.outputs)]
+            list_length = max(list_length, len(table))
             declarations.append(f"int {entry}(void *, const void *const *, void *const *);")
-            args = f"(const void *[]){{{args}}}" if args else "NULL"
-            outs = f"(void *[]){{{outs}}}" if outs else "NULL"
-            call = f"return {entry}(context, {args}, {outs});"
-        steps.append(f"static __attribute__((noinline)) int merlin_step_{len(steps)}({frame}) {{\n"
-                     f"  (void)context; (void)inputs; (void)scratch; (void)host_temporary; (void)empty;\n  {call}\n}}")
+            lists = "NULL, NULL"
+            if table:
+                lists = f"(const void *const *)list, list + {len(step.inputs)}"
+                calls.append(f"  {{ static const uint32_t table[] = {{{', '.join(f'{value}u' for value in table)}}};\n"
+                             f"    merlin_list(list, table, {len(table)}u, inputs, scratch); }}")
+            calls.append(f"  if ((status = {entry}(context, {lists}))) return status;")
         for slot in step.release:
             if slot in frames:
                 free.append(frames.pop(slot))
@@ -71,7 +84,8 @@ def static_driver(graph, *, inputs, returns, types, entries, host_temporaries=No
         checks.insert(0, "!inputs")
     if returns:
         checks.insert(0, "!outputs")
-    lines = ["#include <stddef.h>", "#include <stdint.h>", "#include <string.h>", *dict.fromkeys(declarations), *steps,
+    lines = ["#include <stddef.h>", "#include <stdint.h>", "#include <string.h>", *dict.fromkeys(declarations),
+             *([_FILL_LIST] if list_length else []),
              "static int merlin_forward(void *context, const void *const *inputs, void *const *outputs,",
              "                          void *workspace, size_t capacity) {",
              "  (void)context; (void)inputs; (void)outputs; (void)workspace; (void)capacity;"]
@@ -82,14 +96,21 @@ def static_driver(graph, *, inputs, returns, types, entries, host_temporaries=No
         alignment = HOST_TEMPORARY_ALIGNMENT
         offset = -(-workspace_bytes // alignment) * alignment
         workspace_bytes = offset + temporary_bytes
+    if list_length:
+        list_offset = -(-workspace_bytes // ALIGNMENT) * ALIGNMENT
+        workspace_bytes = list_offset + 8 * list_length
+        if workspace_bytes >> 32:
+            raise ValueError("static driver workspace exceeds the 32-bit offsets of its pointer tables")
     if workspace_bytes:
-        lines.append(f"  if (!workspace || capacity < {workspace_bytes}u || (uintptr_t)workspace % {alignment}u) return -1;")
-    temporary = f"(unsigned char *)workspace + {offset}u" if temporary_bytes else "NULL"
-    if has_empty_slot:
-        lines.append(f"  _Alignas({ALIGNMENT}) unsigned char empty[{ALIGNMENT}];")
-    lines.extend(["  unsigned char *scratch = workspace;", "  int status;", "  (void)scratch; (void)status;"])
-    lines.extend(f"  if ((status = merlin_step_{i}(context, inputs, scratch, {temporary}, "
-                 f"{'empty' if has_empty_slot else 'NULL'}))) return status;" for i in range(len(steps)))
-    lines.extend(f"  memmove(outputs[{i}], {slots[slot]}, {types[slot].nbytes}u);" for i, slot in enumerate(returns))
+        lines.extend([f"  if (!workspace || capacity < {workspace_bytes}u || (uintptr_t)workspace % {alignment}u) return -1;",
+                      "  unsigned char *scratch = workspace;"])
+    if temporary_bytes:
+        lines.append(f"  void *host_temporary = scratch + {offset}u;")
+    if list_length:
+        lines.append(f"  void **list = (void **)(void *)(scratch + {list_offset}u);")
+    if has_callbacks:
+        lines.append("  int status;")
+    lines.extend(calls)
+    lines.extend(f"  memmove(outputs[{i}], {pointer(slot)}, {types[slot].nbytes}u);" for i, slot in enumerate(returns))
     lines.extend(["  return 0;", "}", ""])
     return StaticDriver("\n".join(lines), workspace_bytes)
