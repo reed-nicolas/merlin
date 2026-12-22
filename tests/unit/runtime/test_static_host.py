@@ -1,3 +1,4 @@
+import ctypes
 import shutil
 import subprocess
 
@@ -40,6 +41,29 @@ def test_static_driver_compiles_native_prototypes_and_empty_slots(tmp_path, size
     source = tmp_path / "driver.c"
     source.write_text(driver.source)
     subprocess.run([cc, "-std=c11", "-pedantic-errors", "-fsyntax-only", source], check=True)
+
+
+def test_the_largest_call_alone_decides_the_host_frame(tmp_path):
+    """One callback splits an input into 768 tiles, and one native region takes them all as C arguments."""
+    cc = shutil.which("gcc")
+    if cc is None:
+        pytest.skip("GCC is required for -fstack-usage")
+    tiles = [f"tile{i}" for i in range(768)]
+    regions = [dict(target="device", inputs=["input"], outputs=tiles), dict(target="host", inputs=tiles, outputs=["result"])]
+    graph = link_regions(regions, ["result"], lambda _: None, inputs=["input"])
+    types = {slot: Param(slot, "i32", (4,)) for slot in ("input", *tiles, "result")}
+    join = [Param(slot, "i32", (4,), output=slot == "result") for slot in (*tiles, "result")]
+    driver = static_driver(graph, inputs=["input"], returns=["result"], types=types,
+                           entries=[("split", None), ("join", join)])
+    source = tmp_path / "driver.c"
+    source.write_text(driver.source.replace("static int merlin_forward(", "int merlin_forward("))
+    subprocess.run([cc, "-std=c11", "-Os", "-ffunction-sections", "-fdata-sections", "-fstack-usage", "-c", source],
+                   cwd=tmp_path, check=True)
+    rows = [line.split("\t")[:2] for line in (tmp_path / "driver.su").read_text().splitlines()]
+    frames = {name.rsplit(":")[-1]: int(size) for name, size in rows}
+    # A deploy measures its own compiler's frames against the platform's stack. This holds the form of the driver.
+    pointers = (len(tiles) + 1) * ctypes.sizeof(ctypes.c_void_p)
+    assert pointers < frames.pop("merlin_forward") + max(frames.values(), default=0) < pointers * 9 / 8
 
 
 def test_static_driver_executes_native_and_callback_regions(tmp_path):
