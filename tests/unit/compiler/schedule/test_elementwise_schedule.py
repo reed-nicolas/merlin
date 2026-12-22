@@ -1025,7 +1025,7 @@ def arm_types(text):
 @pytest.mark.parametrize(("change", "error"), [
     ({"numerics": ("peak_exponent", {"rounding": "nearest_even"})}, "supported BF16 lane operations"),
     ({"numerics": ("pack_scaled", {"rounding": "exact"})}, "supported BF16 lane operations"),
-    ({"software": ("peak_exponent", {"result_shape": [1, 1]})}, "only row reductions"),
+    ({"software": ("peak_exponent", {"result_shape": [1, 1]})}, "mapping fields"),
     ({"software": ("pack_scaled", {"instruction": {"id": "VNONE"}})}, "one explicit instruction"),
 ])
 def test_malformed_live_pack_lanes_fail_at_design_load(change, error):
