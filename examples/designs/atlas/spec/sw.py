@@ -6,6 +6,8 @@ and register-use rules.
 
 from dataclasses import dataclass
 
+from .rows import PROGRAMS
+
 WEIGHT = {"field": "weight_slot", "selector": "weight_slot"}
 ACC = {"field": "accumulator", "selector": "accumulator"}
 RESULT = {"readout": {"dtype": "bf16.raw", "bits": 16},
@@ -43,7 +45,14 @@ class AtlasTarget:
         self.tile = (cfg.tile,) * 3           # logical M, N, K
         self.dot = (MatrixCapability("MXU0", "fp8_bf16_systolic", seeded=True),   # rounds at every PE
                     MatrixCapability("MXU1", "anchored_dot", seeded=True))       # rounds once per instruction
-        self.vector = {"relu": "VRELU", "pack_fp8": "VFP8PACK"}
+        self.vector = {"relu": "VRELU", "pack_fp8": "VFP8PACK",
+                       "peak_exponent": "VREDMAX_BF16", "pack_scaled": "VFP8PACK",
+                       "peak": "VREDMAX_ROW_BF16", "sum": "VREDSUM_ROW_BF16",
+                       "maximum": "VMAX_BF16", "subtract": "VSUB_BF16",
+                       "scale": "VMUL_BF16", "bias": "VADD_BF16",
+                       "exp": "VEXP", "reciprocal": "VRECIP_BF16",
+                       "square": "VSQUARE_BF16", "sqrt": "VSQRT", "tanh": "VTANH",
+                       "sin": "VSIN", "cos": "VCOS", "transpose": "VTRPOSE_XLU"}
         self.wait_instructions = ("DELAY", "DMA_WAIT_ANY")  # DMA_WAIT_ANY waits only for the selected channel
 
     def software(self, parameters):
@@ -58,6 +67,7 @@ class AtlasTarget:
                                "scalar": {"unit": "byte", "bytes_per_unit": 1},
                                "vmem_word": {"unit": "word", "bytes_per_unit": 4},
                                "vector": {"unit": "line", "bytes_per_unit": cfg.vmem_line_bytes}},
+            "row_programs": PROGRAMS,
             "elementwise_mappings": {
                 name: {"semantics": name, "columns": cfg.tile, "max_rows": cfg.tile, "instruction": {"id": mnemonic}}
                 for name, mnemonic in self.vector.items()

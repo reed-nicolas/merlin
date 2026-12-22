@@ -6,14 +6,17 @@ from pathlib import Path
 import numpy as np
 import pytest
 from xdsl.dialects import arith, builtin, func, scf, tensor
+from xdsl.dialects.linalg.attrs import IteratorTypeAttr
 from xdsl.dialects.linalg.ops import GenericOp, YieldOp
-from xdsl.ir import Block
+from xdsl.ir import Block, Region
 from xdsl.ir.affine import AffineMap
 from xdsl.rewriter import Rewriter
 
+from merlin.compiler.discovery import discover
 from merlin.compiler.frontend import FrontendProgram, ir
-from merlin.compiler.placement import outlined
-from merlin.compiler.interface.elementwise import witness
+from merlin.compiler.placement import PlacementError, outlined, place
+from merlin.compiler.interface.elementwise import mapping, witness
+from merlin.compiler.interface.unary import emit
 from merlin.compiler.pipeline import lower_prepared
 from merlin.contracts import load_design
 from merlin.oot.grading import dispatch_commands, probe
@@ -53,6 +56,244 @@ def placed_chain(spec):
     entry.body.block.insert_op_before(add, return_)
     return_.operands = add.results
     return module
+
+
+def test_direct_scalar_instruction_binds_one_operation_and_a_full_tile(spec):
+    row = spec.software["elementwise_mappings"]["vpu_scalar"]
+    semantics = spec.numerics["elementwise"]["scalar_bf16"]
+
+    def direct(operations, instruction):
+        return replace(spec, numerics=spec.numerics | {"elementwise": {
+            "scalar_bf16": semantics | {"operations": operations}}},
+            software=spec.software | {"elementwise_mappings": {
+                "vpu_scalar": row | {"instruction": {"id": instruction}}}})
+
+    design = direct(["multiply"], "VPU_EXEC")
+    source = witness(design, "vpu_scalar", "multiply", 64)
+    assert PlacedProgram(source, design).contracts()[0]["elementwise"]["immediate_bits"] == 0x3f90
+    add = direct(["add"], "VPU_EXEC")
+    dispatch, = outlined.dispatches(ir.parse(witness(add, "vpu_scalar", "add", 64)))
+    assert len(dispatch.block.args) == 1 and dispatch.elementwise().immediate_bits == 0x3f90
+    with pytest.raises(ValueError, match="complete declared tile"):
+        witness(design, "vpu_scalar", "multiply", 63)
+    with pytest.raises(ValueError, match="one operation"):
+        direct(["add", "multiply"], "VPU_EXEC")
+    with pytest.raises(ValueError, match="explicit instruction"):
+        direct(["multiply"], "missing")
+
+
+@pytest.fixture
+def binary_spec(spec):
+    semantics = {"format": "bf16", "rounding": "truncate", "nan": 0x7fc0, "operations": ["add"]}
+    mapping = {"semantics": "sum", "columns": 8, "max_rows": 2, "instruction": {"id": "VPU_EXEC"}}
+    return replace(spec, numerics=spec.numerics | {"elementwise": {"sum": semantics}},
+                   software=spec.software | {"elementwise_mappings": {"sum": mapping}})
+
+
+@pytest.mark.parametrize("broadcast", [True, False])
+def test_truncating_add_preserves_both_inputs_and_rounds_in_f32(binary_spec, broadcast):
+    from merlin.compiler.interface.elementwise import emit_binary
+
+    tile = builtin.TensorType(builtin.bf16, (2, 8))
+    rhs = builtin.TensorType(builtin.bf16, (8,)) if broadcast else tile
+    body = func.FuncOp("forward", ([tile, rhs], [tile]))
+    empty, add = emit_binary(binary_spec.numerics["elementwise"]["sum"], *body.args)
+    body.body.block.add_ops([empty, add, func.ReturnOp(*add.results)])
+    source = FrontendProgram.from_prepared_ir("sum", ir.print_generic(builtin.ModuleOp([body])))
+    plan = {"schema": "merlin.plan", "placement": {"automatic": {}}}
+    placed = lower_prepared(source, [binary_spec], plan, outlined=True)
+    module = ir.parse(placed.text)
+    dispatch, = outlined.dispatches(module)
+    assert tuple(dispatch.call.operand_types) == (tile, rhs)
+    assert dispatch.elementwise().rounding == "truncate"
+
+    # 1 - 2^-30 rounds back to 1 in f32. 1 + 3/512 distinguishes truncation from BF16 RNE.
+    x = [0x3f80, 0x3f80, 0x8000, 0x8000, 0x7f80, 0xff80, 0xffc1, 0x0001]
+    y = [0xb080, 0x3bc0, 0x8000, 0x0000, 0xff80, 0x3f80, 0x0000, 0x0001]
+    expected = [0x3f80, 0x3f80, 0x8000, 0x0000, 0x7fc0, 0xff80, 0x7fc0, 0x0002]
+    left = np.array([x, [0] * 8], dtype=np.uint16)
+    right = np.array(y if broadcast else [y, x], dtype=np.uint16)
+    inputs = [a.view(storage_dtype("bf16")) for a in (left, right)]
+    actual, = evaluate(module, inputs)
+    second = [0xb080, 0x3bc0, 0, 0, 0xff80, 0x3f80, 0, 1] if broadcast else [
+        0x3f80, 0x3f80, 0, 0, 0x7f80, 0xff80, 0x7fc0, 1]
+    np.testing.assert_array_equal(actual.view(np.uint16), [expected, second])
+
+
+def test_truncating_add_checks_the_rounding_and_row(binary_spec):
+    from merlin.compiler.interface.elementwise import emit_binary
+
+    module = ir.parse(witness(binary_spec, "sum", "add", 2))
+    dispatch, = outlined.dispatches(module)
+    shift = next(op for op in dispatch.block.walk() if isinstance(op, arith.ShRUIOp))
+    shift.rhs.owner.properties["value"] = builtin.IntegerAttr(15, builtin.i32)
+    with pytest.raises(ValueError, match="declared arithmetic"):
+        outlined.verify(module, [binary_spec])
+    inner = next(op for op in dispatch.block.ops if isinstance(op, GenericOp)).body.block
+    for op in reversed(tuple(inner.ops)):
+        inner.erase_op(op)
+    plain = arith.AddfOp(*inner.args[:2])
+    inner.add_ops([plain, YieldOp(plain.result)])
+    with pytest.raises(ValueError, match="declared arithmetic"):
+        outlined.verify(module, [binary_spec])
+    wrong = Block(arg_types=[dispatch.block.args[0].type, builtin.TensorType(builtin.bf16, (2,))])
+    with pytest.raises(ValueError, match="matching tile or row"):
+        emit_binary(binary_spec.numerics["elementwise"]["sum"], *wrong.args)
+
+def test_the_design_chooses_the_rounding_and_the_nan_word(binary_spec):
+    def design(**fields):
+        row = {"format": "bf16", "operations": ["add"], **fields}
+        return replace(binary_spec, numerics=binary_spec.numerics | {"elementwise": {"sum": row}})
+
+    # 1 + 3/512 lies above the midpoint of two BF16 words.
+    lanes = [np.full((2, 8), 0x3f80, np.uint16), np.array([0x3bc0, 0xffc1] * 4, np.uint16)]
+    lanes = [x.view(storage_dtype("bf16")) for x in lanes]
+    # Neighbors in this list differ in the rounding alone or in the word alone.
+    designs = [(design(rounding="truncate", nan=0x7fc0), [0x3f80, 0x7fc0]),
+               (design(rounding="nearest_even", nan=0x7fc0), [0x3f81, 0x7fc0]),
+               (design(rounding="nearest_even", nan=0xffc0), [0x3f81, 0xffc0])]
+    for chosen, words in designs:
+        module = ir.parse(witness(chosen, "sum", "add", 2))
+        actual, = evaluate(module, lanes)
+        assert actual.view(np.uint16).ravel().tolist() == words * 8
+        lane = outlined.dispatches(module)[0].elementwise()
+        for other, _ in designs:
+            if other is chosen:
+                mapping(other, "sum", lane)
+            else:
+                with pytest.raises(ValueError, match="numerical limits"):
+                    mapping(other, "sum", lane)
+    for fields in ({"rounding": "truncate"}, {"rounding": "upward", "nan": 0x7fc0},
+                   {"rounding": "truncate", "nan": 0x7f80}, {"rounding": "nearest_even", "nan": True}):
+        with pytest.raises(ValueError, match="rounding"):
+            design(**fields)
+
+
+def _set_scale(dispatch, word):
+    literal = next(op for op in dispatch.block.walk() if isinstance(op, arith.ConstantOp))
+    literal.properties["value"] = builtin.IntegerAttr(word, builtin.i16)
+
+
+def test_scale_and_bias_bind_distinct_full_tile_instructions():
+    design = load_design(ATLAS)
+    tile = design.software["configuration"]["tile"]
+    for name, op, mnemonic, rounding in (("scale", "multiply", "VMUL_BF16", "nearest_even"),
+                                         ("bias", "add", "VADD_BF16", "truncate")):
+        assert design.software["elementwise_mappings"][name]["instruction"] == {"id": mnemonic}
+        module = ir.parse(witness(design, name, op, tile))
+        dispatch, = outlined.dispatches(module)
+        assert dispatch.elementwise().rounding == rounding
+        if name == "scale":
+            _set_scale(dispatch, 0x3e00)
+            outlined.verify(module, [design])
+            assert dispatch.elementwise().immediate_bits == 0x3e00
+        else:
+            assert dispatch.block.args[1].type.get_shape() == (tile,)
+
+
+def test_atlas_scale_and_bias_canonicalize_negative_nan():
+    design = load_design(ATLAS)
+    # Penguin 6184baa, RTL numerics. Scale by 2^-3 or add the broadcast row.
+    tile = np.tile(np.array([0xffc1, 0x7f80, 0x8000, 0x0080, 0x3f80, 0x3f80, 0x000c, 0x0014], np.uint16), (32, 4))
+    row = np.tile(np.array([0, 0xff80, 0x8000, 0x8080, 0xb080, 0x3bc0, 1, 1], np.uint16), 4)
+    for name, op, expected in (
+        ("scale", "multiply", [0x7fc0, 0x7f80, 0x8000, 0x0010, 0x3e00, 0x3e00, 2, 2]),
+        ("bias", "add", [0x7fc0, 0x7fc0, 0x8000, 0, 0x3f80, 0x3f80, 0x000d, 0x0015]),
+    ):
+        module = ir.parse(witness(design, name, op, 32))
+        inputs = [tile] if name == "scale" else [tile, row]
+        if name == "scale":
+            dispatch, = outlined.dispatches(module)
+            _set_scale(dispatch, 0x3e00)
+        outlined.verify(module, [design])
+        actual, = evaluate(module, [a.view(storage_dtype("bf16")) for a in inputs])
+        assert actual.view(np.uint16).ravel().tolist() == expected * 128
+
+
+@pytest.mark.parametrize("widened", [False, True])
+def test_a_placed_plain_scale_returns_the_nan_of_its_design(widened):
+    design = load_design(ATLAS)
+    factor = builtin.f32 if widened else builtin.bf16
+    tile = builtin.TensorType(builtin.bf16, (32, 32))
+    entry = func.FuncOp("forward", ([tile], [tile]))
+    body = Block(arg_types=[builtin.bf16, factor, builtin.bf16])
+    if widened:
+        x = arith.ExtFOp(body.args[0], builtin.f32)
+        product = arith.MulfOp(x.result, body.args[1])
+        ops = [x, product, arith.TruncFOp(product.result, builtin.bf16)]
+    else:
+        ops = [arith.MulfOp(*body.args[:2])]
+    body.add_ops([*ops, YieldOp(ops[-1].results[0])])
+    literal = arith.ConstantOp(builtin.FloatAttr(2.0, factor))
+    splat = tensor.SplatOp(literal.result, [], builtin.TensorType(factor, (32, 32)))
+    empty = tensor.EmptyOp([], tile)
+    identity = builtin.AffineMapAttr(AffineMap.identity(2))
+    scale = GenericOp([entry.args[0], splat.result], [empty.tensor], Region(body), [identity] * 3,
+                      [IteratorTypeAttr.parallel()] * 2, [tile])
+    scale.attributes["prov.region_id"] = builtin.StringAttr("restore")
+    entry.body.block.add_ops([literal, splat, empty, scale, func.ReturnOp(*scale.results)])
+    plain = builtin.ModuleOp([entry])
+    source = FrontendProgram.from_prepared_ir("scale", ir.print_generic(plain))
+    plan = {"schema": "merlin.plan", "placement": {"automatic": {}}}
+    module = ir.parse(lower_prepared(source, [design], plan, outlined=True).text)
+    dispatch, = outlined.dispatches(module)
+    lane = dispatch.elementwise()
+    assert (dispatch.mapping, lane.nan, lane.immediate_bits, lane.immediate_index) == ("scale", 0x7fc0, 0x4000, 1)
+
+    words = np.resize(np.array([0xffc1, 0x7f81, 0xff80, 0x8000, 0x8001, 0x3f80, 0x7f7f, 0x007f], np.uint16), (32, 32))
+    inputs = [words.view(storage_dtype("bf16"))]
+    with np.errstate(over="ignore"):
+        (actual,), (before,) = evaluate(module, inputs), evaluate(plain, inputs)
+    actual, before = actual.view(np.uint16), before.view(np.uint16)
+    assert actual[0, :8].tolist() == [0x7fc0, 0x7fc0, 0xff80, 0x8000, 0x8002, 0x4000, 0x7f80, 0x00fe]
+    assert ((actual == before) | (words & 0x7fff > 0x7f80)).all()
+
+    # The plain body itself is no longer Atlas arithmetic.
+    region = dispatch.function.body
+    computed = next(op for op in dispatch.block.ops if isinstance(op, GenericOp))
+    assert computed.attributes["prov.region_id"] == builtin.StringAttr("restore")
+    for op in reversed(tuple(region.block.ops)):
+        region.block.erase_op(op)
+    values = {entry.args[0]: region.block.args[0]}
+    region.block.add_ops([op.clone(values) for op in entry.body.block.ops])
+    with pytest.raises(ValueError, match="numerical limits"):
+        outlined.verify(module, [design])
+
+
+def _relu_chain(count):
+    tile = builtin.TensorType(builtin.bf16, (32, 32))
+    entry = func.FuncOp("forward", ([tile], [tile]))
+    module = builtin.ModuleOp([entry])
+    value = entry.args[0]
+    sites = [f"site{i}" for i in range(count)]
+    for site in sites:
+        empty, op = emit(value, "clear_negative_bf16")
+        op.attributes["prov.region_id"] = builtin.StringAttr(site)
+        entry.body.block.add_ops([empty, op])
+        value = op.results[0]
+    entry.body.block.add_op(func.ReturnOp(value))
+
+    return module, sites
+
+
+def test_placement_never_silently_truncates_elementwise_matches():
+    design = load_design(ATLAS)
+    module, sites = _relu_chain(257)
+    text = ir.print_generic(module)
+    assert [s.site for s in place(text, [design], elementwise=True).sites] == sites
+    with pytest.raises(PlacementError, match="elementwise discovery limit of 256 "):
+        place(text, [design], elementwise=True, discovery_limit=256)
+
+
+def test_elementwise_discovery_reports_only_omitted_matches():
+    design = load_design(ATLAS)
+    module, sites = _relu_chain(257)
+    bounded = discover(design, module, regions_only=True)
+    assert bounded["elementwise_limit_reached"] is True
+    assert [row["original_sites"] for row in bounded["elementwise"]] == [[site] for site in sites[:-1]]
+    exact = discover(design, module, limit=len(sites), regions_only=True)
+    assert exact["elementwise_limit_reached"] is False
+    assert [row["original_sites"] for row in exact["elementwise"]] == [[site] for site in sites]
 
 
 def test_unary_dispatch_checks_the_lane_equation_and_instruction_policy():
@@ -441,6 +682,37 @@ def test_grouped_elementwise_exports_live_intermediate_to_host_and_return(spec):
         )
 
 
+def atlas_program(build):
+    """Place Atlas tiles and lane calls in the order ``build`` creates them."""
+    from merlin.compiler.interface.tiles import reference_recipe
+
+    design = load_design(ATLAS)
+    fp8, bf16 = (builtin.TensorType(element, (32, 32)) for element in (builtin.f8E4M3FN, builtin.bf16))
+    module = builtin.ModuleOp([])
+    outlined.stamp(module, {design.name: design.sha256})
+    entry = func.FuncOp("forward", ([fp8, fp8, fp8, bf16], []))
+    module.body.block.add_op(entry)
+
+    def add(call):
+        entry.body.block.add_op(call)
+        return call.results[0]
+
+    def tile(mapping, *operands):
+        pins = {"unit": design.name, "mapping": mapping, "design_sha256": design.sha256,
+                "contract_sha256": reference_recipe(design, mapping)["contract_sha256"]}
+        pins = {key: builtin.StringAttr(value) for key, value in pins.items()}
+        return add(outlined.insert_tile(module, design, mapping, list(operands), bf16, pins))
+
+    def lane(name, operation, value):
+        body = outlined.dispatches(ir.parse(witness(design, name, operation, 32)))[0].function
+        return add(outlined.insert(module, [value], list(body.function_type.outputs), body.body.clone(),
+                                   dict(body.attributes[outlined.PLACEMENT].data)))
+
+    entry.body.block.add_op(func.ReturnOp(*build(tile, lane, *entry.args)))
+    entry.update_function_type()
+    return design, ir.print_generic(module)
+
+
 def test_elementwise_declared_shapes_and_operations_drive_probes(spec, monkeypatch):
     manifest = Manifest(spec.name, "xdsl", "merlin.placed", (), (), "", (), outlined_dispatches=True)
     monkeypatch.setattr("merlin.contracts.load_design", lambda _: spec)
@@ -654,3 +926,359 @@ def test_compile_record_independently_checks_group_coverage(spec, tmp_path):
     end.operands = list(call.results)
     source = ir.print_generic(incomplete)
     assert "every placed dispatch needs a device call" in check(record)
+
+
+def _live_pack(design):
+    """One tile exponent feeding one pack, with both results returned to the host."""
+    tile = design.software["configuration"]["tile"]
+    source = builtin.TensorType(builtin.bf16, (tile, tile))
+    results = [builtin.TensorType(builtin.Float8E4M3FNType(), (tile, tile)), builtin.TensorType(builtin.i32, (1, 1))]
+    body = func.FuncOp("forward", ([source], results))
+    least, peak = emit(body.args[0], "finite_peak_exponent")
+    empty, codes = emit(body.args[0], "exponent_scaled_e4m3_rne", exponent=peak.results[0],
+                        limits=design.numerics["elementwise"]["pack_scaled"]["exponent"])
+    body.body.block.add_ops([least, peak, empty, codes, func.ReturnOp(codes.results[0], peak.results[0])])
+    return FrontendProgram.from_prepared_ir("pack", ir.print_generic(builtin.ModuleOp([body])))
+
+
+def _literal_pack(tile, code):
+    source = builtin.TensorType(builtin.bf16, tile.shape)
+    body = func.FuncOp("forward", ([source], [builtin.TensorType(builtin.Float8E4M3FNType(), tile.shape)]))
+    empty, codes = emit(body.args[0], "scaled_e4m3_rne", scale_code=code)
+    body.body.block.add_ops([empty, codes, func.ReturnOp(codes.results[0])])
+    return evaluate(builtin.ModuleOp([body]), [tile])[0]
+
+
+def _peak_tiles(side):
+    """Zero, subnormal, and nonfinite tiles, then each power of two with its lower neighbor."""
+    rng = np.random.default_rng(5)
+    low = rng.integers(0, 0x80, (side, side), dtype=np.uint16) | (rng.integers(0, 2, (side, side), dtype=np.uint16) << 15)
+    tiles = [np.zeros((side, side), np.uint16), np.full((side, side), 0x8000, np.uint16), low,
+             np.full((side, side), 0x7f80, np.uint16), np.full((side, side), 0xffc1, np.uint16)]
+    mixed = low.copy()
+    mixed[::3] = [0x7f80, 0xff80, 0x7fc0, 0xffff] * (side // 4)
+    mixed[1, 2] = 0xc2f7
+    tiles.append(mixed)
+    for peak in [1, 2, 0x7f, *range(0x80, 0x7f80, 0x80), 0x7f7f]:
+        for word in {peak, max(peak - 1, 1)}:
+            tile = rng.integers(0, word + 1, (side, side), dtype=np.uint16)
+            tile[rng.integers(side), rng.integers(side)] = word | 0x8000
+            tile[0, 0] = 0xff80 if word & 1 else 0x7fc0
+            tiles.append(tile)
+    return tiles
+
+
+def test_live_pack_alone_is_placed_counted_and_exact():
+    from types import SimpleNamespace
+
+    design = load_design(ATLAS)
+    side = design.software["configuration"]["tile"]
+    source = _live_pack(design)
+    capability = SimpleNamespace(accepts=("dispatch_elementwise",), dispatch_schedules=())
+    lowered = lower_prepared(source, [design], {"schema": "merlin.plan", "placement": {"automatic": {}}}, outlined=True,
+                             supports_region=lambda region: forms.supports_region(capability, region))
+    # Grading calls a program with no dispatch host-only.
+    assert lowered.placement["dispatches"] == 2
+    assert [(row["kind"], row["placed"]) for row in lowered.placement["sites"]] == [("elementwise", design.name)] * 2
+    placed = ir.parse(lowered.text)
+    assert [row.mapping for row in outlined.dispatches(placed)] == ["peak_exponent", "pack_scaled"]
+    refused = lower_prepared(source, [design], {"schema": "merlin.plan", "placement": {"automatic": {}}}, outlined=True,
+                             supports_region=lambda region: False)
+    assert refused.placement["dispatches"] == 0
+
+    for tile in _peak_tiles(side):
+        magnitude = (tile & 0x7fff).astype(np.uint32)
+        finite = magnitude[(magnitude < 0x7f80) & (magnitude > 0)]
+        # An independent reading of the largest finite word through float32.
+        expected = int(np.frexp((finite.max() << 16).view(np.float32))[1]) - 1 if finite.size else -1 << 31
+        tile = tile.view(storage_dtype("bf16"))
+        for module in (source.module, placed):
+            codes, exponent = evaluate(module, [tile])
+            assert exponent.tolist() == [[expected]]
+            literal = _literal_pack(tile, min(max(expected, -127), 127) + 127)
+            assert codes.tobytes() == literal.tobytes()
+
+
+def test_live_pack_lanes_come_from_the_design_in_probes(monkeypatch):
+    design = load_design(ATLAS)
+    manifest = Manifest(design.name, "xdsl", "merlin.placed", (), (), "", (), outlined_dispatches=True)
+    lanes = [name for name, row in design.software["elementwise_mappings"].items()
+             for _ in design.numerics["elementwise"][row["semantics"]]["operations"]]
+    arms = probe.draw(count=len(lanes), seed=3, kinds=("dispatch_elementwise",), unit=design.name,
+                      manifest=manifest, design=ATLAS)
+    drawn = {}
+    for arm in arms:
+        row, = PlacedProgram(arm.text, design).contracts()
+        drawn[row["mapping"]] = row["elementwise"]["operation"], [str(t) for t in arm_types(arm.text)]
+    assert drawn["peak_exponent"] == ("finite_peak_exponent", ["tensor<32x32xbf16>", "tensor<1x1xi32>"])
+    assert drawn["pack_scaled"] == ("exponent_scaled_e4m3_rne",
+                                    ["tensor<32x32xbf16>", "tensor<1x1xi32>", "tensor<32x32xf8E4M3FN>"])
+    assert drawn["transpose"] == ("transpose_e4m3", ["tensor<32x32xf8E4M3FN>"] * 2)
+
+
+def arm_types(text):
+    entry = ir.entry_function(ir.parse(text))
+    return [*entry.function_type.inputs, *entry.function_type.outputs]
+
+
+@pytest.mark.parametrize(("change", "error"), [
+    ({"numerics": ("peak_exponent", {"rounding": "nearest_even"})}, "supported BF16 lane operations"),
+    ({"numerics": ("pack_scaled", {"rounding": "exact"})}, "supported BF16 lane operations"),
+    ({"numerics": ("pack_scaled", {"exponent": [-128, 127]})}, "supported BF16 lane operations"),
+    ({"numerics": ("peak_exponent", {"exponent": [-127, 127]})}, "supported BF16 lane operations"),
+    ({"software": ("peak_exponent", {"result_shape": [1, 1]})}, "mapping fields"),
+    ({"software": ("pack_scaled", {"instruction": {"id": "VNONE"}})}, "one explicit instruction"),
+])
+def test_malformed_live_pack_lanes_fail_at_design_load(change, error):
+    design = load_design(ATLAS)
+    (view, (name, fields)), = change.items()
+    rows = design.numerics["elementwise"] if view == "numerics" else design.software["elementwise_mappings"]
+    rows = rows | {name: rows[name] | fields}
+    edited = ({"numerics": design.numerics | {"elementwise": rows}} if view == "numerics"
+              else {"software": design.software | {"elementwise_mappings": rows}})
+    with pytest.raises(ValueError, match=error):
+        replace(design, **edited)
+
+
+@pytest.mark.parametrize(("mapping", "operation", "wrong"), [
+    ("peak_exponent", "finite_peak_exponent", "subnormal"), ("peak_exponent", "finite_peak_exponent", "finite"),
+    ("pack_scaled", "exponent_scaled_e4m3_rne", "clamp"), ("pack_scaled", "exponent_scaled_e4m3_rne", "operand"),
+])
+def test_reloaded_live_pack_lanes_are_checked_again(mapping, operation, wrong):
+    design = load_design(ATLAS)
+    text = witness(design, mapping, operation, design.software["configuration"]["tile"])
+    module = ir.parse(text)
+    outlined.verify(module, [design])
+    region, = outlined.dispatches(module)
+    constants = {op.value.value.data: op for op in region.block.walk() if isinstance(op, arith.ConstantOp)
+                 and isinstance(op.value, builtin.IntegerAttr)}
+    if wrong == "operand":
+        generic = next(op for op in region.block.ops if isinstance(op, GenericOp))
+        generic.properties["indexing_maps"] = builtin.ArrayAttr([generic.indexing_maps.data[0]] * 3)
+    else:
+        old = constants[{"subnormal": -102, "finite": 255, "clamp": -127}[wrong]]
+        old.properties["value"] = builtin.IntegerAttr(old.value.value.data + 1, builtin.i32)
+    with pytest.raises(ValueError, match="does not match|exceeds the mapping|invalid standard MLIR"):
+        outlined.verify(ir.parse(ir.print_generic(module)), [design])
+
+
+def test_live_pack_keeps_an_exponent_the_host_rebuilt():
+    from types import SimpleNamespace
+
+    design = load_design(ATLAS)
+    side = design.software["configuration"]["tile"]
+    scale = builtin.TensorType(builtin.i32, (1, 1))
+    body = func.FuncOp("forward", ([builtin.TensorType(builtin.bf16, (side, side)), scale],
+                                   [builtin.TensorType(builtin.Float8E4M3FNType(), (side, side))]))
+    zero = arith.ConstantOp.from_int_and_width(0, builtin.IndexType())
+    scalar = tensor.ExtractOp(body.args[1], [zero.result, zero.result], builtin.i32)
+    rebuilt = tensor.SplatOp(scalar.result, [], scale)
+    empty, codes = emit(body.args[0], "exponent_scaled_e4m3_rne", exponent=rebuilt.result,
+                        limits=design.numerics["elementwise"]["pack_scaled"]["exponent"])
+    body.body.block.add_ops([zero, scalar, rebuilt, empty, codes, func.ReturnOp(codes.results[0])])
+    source = FrontendProgram.from_prepared_ir("pack", ir.print_generic(builtin.ModuleOp([body])))
+    capability = SimpleNamespace(accepts=("dispatch_elementwise",), dispatch_schedules=())
+    lowered = lower_prepared(source, [design], {"schema": "merlin.plan", "placement": {"automatic": {}}}, outlined=True,
+                             supports_region=lambda region: forms.supports_region(capability, region))
+    # The splat is the exponent input of the region, not setup that hides it.
+    assert lowered.placement["dispatches"] == 1
+    assert [row.mapping for row in outlined.dispatches(ir.parse(lowered.text))] == ["pack_scaled"]
+
+
+@pytest.mark.parametrize(("operation", "scale"), [
+    ("scaled_e4m3_rne", 127), ("clear_negative_bf16", None), ("row_max_total", None)])
+def test_only_the_live_pack_and_the_peak_exponent_take_an_exponent_operand(operation, scale):
+    from merlin.compiler.interface import InterfaceError
+
+    tile = builtin.TensorType(builtin.bf16, (32, 32))
+    block = Block(arg_types=[tile, builtin.TensorType(builtin.i32, (1, 1)), builtin.TensorType(builtin.i32, (1, 2))])
+    with pytest.raises(InterfaceError, match="take an exponent operand"):
+        emit(block.args[0], operation, scale_code=scale, exponent=block.args[1])
+    for seed in (block.args[0], block.args[2]):
+        with pytest.raises(InterfaceError, match="seed is one signed tile exponent"):
+            emit(block.args[0], "finite_peak_exponent", exponent=seed)
+
+
+def _expected_peak(tile):
+    """An independent reading of the largest finite word through float32."""
+    magnitude = (tile & 0x7fff).astype(np.uint32)
+    finite = magnitude[(magnitude < 0x7f80) & (magnitude > 0)]
+    return int(np.frexp((finite.max() << 16).view(np.float32))[1]) - 1 if finite.size else -1 << 31
+
+
+def _peak_chain(design, count, *, seeded):
+    """The exponents of `count` tiles, each seeded with the one before it, and optionally a seed for the first."""
+    tile = design.software["configuration"]["tile"]
+    cell = builtin.TensorType(builtin.i32, (1, 1))
+    inputs = [builtin.TensorType(builtin.bf16, (tile, tile))] * count + [cell] * seeded
+    body = func.FuncOp("forward", (inputs, [cell] * count))
+    ops, results, last = [], [], body.args[count] if seeded else None
+    for source in body.args[:count]:
+        least, peak = emit(source, "finite_peak_exponent", exponent=last)
+        ops += [least, peak] if least is not None else [peak]
+        last = peak.results[0]
+        results.append(last)
+    body.body.block.add_ops([*ops, func.ReturnOp(*results)])
+    return FrontendProgram.from_prepared_ir("peaks", ir.print_generic(builtin.ModuleOp([body])))
+
+
+def _place(source, design):
+    from types import SimpleNamespace
+
+    capability = SimpleNamespace(accepts=("dispatch_elementwise",), dispatch_schedules=())
+    return lower_prepared(source, [design], {"schema": "merlin.plan", "placement": {"automatic": {}}}, outlined=True,
+                          supports_region=lambda region: forms.supports_region(capability, region))
+
+
+def test_seeded_peak_exponents_chain_to_the_common_maximum():
+    design = load_design(ATLAS)
+    side = design.software["configuration"]["tile"]
+    source = _peak_chain(design, 3, seeded=False)
+    lowered = _place(source, design)
+    assert lowered.placement["dispatches"] == 3
+    placed = ir.parse(lowered.text)
+    rows = outlined.dispatches(placed)
+    assert [row.mapping for row in rows] == ["peak_exponent"] * 3
+    # Only the first lane starts from the least i32. Each later one reads the exponent before it.
+    assert [len(row.function.function_type.inputs) for row in rows] == [1, 2, 2]
+    tiles = _peak_tiles(side)
+    held = set()
+    for n in range(len(tiles)):
+        chain = [tiles[(n + step) % len(tiles)] for step in (0, 7, 3)]
+        own = [_expected_peak(tile) for tile in chain]
+        expected = [max(own[:k + 1]) for k in range(3)]
+        held.update(zip(own, expected))
+        for module in (source.module, placed):
+            exponents = evaluate(module, [tile.view(storage_dtype("bf16")) for tile in chain])
+            assert [e.tolist() for e in exponents] == [[[value]] for value in expected]
+    # A later tile raised the maximum, kept it, and an absent tile left it alone.
+    assert any(a > b for a, b in held) is False and any(a < b for a, b in held) and any(a == b for a, b in held)
+    assert any(a == -1 << 31 < b for a, b in held)
+
+
+def test_peak_exponent_takes_a_seed_of_either_sign_on_tiles_that_hold_every_bf16_word():
+    design = load_design(ATLAS)
+    side = design.software["configuration"]["tile"]
+    source = _peak_chain(design, 1, seeded=True)
+    lowered = _place(source, design)
+    assert lowered.placement["dispatches"] == 1
+    placed = ir.parse(lowered.text)
+    # Every BF16 word, 1,024 to a tile, each tile holding one binade or one kind of absent word.
+    words = np.arange(65536, dtype=np.uint16).reshape(-1, side, side)
+    words = np.concatenate([words, np.zeros((1, side, side), np.uint16), np.full((1, side, side), 0xffc1, np.uint16)])
+    seen = set()
+    for index, tile in enumerate(words):
+        own = _expected_peak(tile)
+        seeds = [-1 << 31, own - 1, own, own + 1, (2 ** 31 - 1, -200, -1, 0, 1, 127)[index % 6]]
+        for seed in (s for s in seeds if -1 << 31 <= s < 1 << 31):
+            for module in (source.module, placed) if index % 8 == 0 else (placed,):
+                result, = evaluate(module, [tile.view(storage_dtype("bf16")), np.array([[seed]], np.int32)])
+                assert result.tolist() == [[max(seed, own)]]
+            seen.add((seed < 0, seed > own, own == -1 << 31))
+    assert len(seen) == 7  # an absent tile has no smaller seed
+
+
+@pytest.mark.parametrize("wrong", ["minimum", "bias", "no seed"])
+def test_a_wrong_seeded_peak_exponent_is_refused(wrong):
+    from merlin.compiler.interface import InterfaceError
+    from merlin.compiler.interface.unary import match
+
+    design = load_design(ATLAS)
+    side = design.software["configuration"]["tile"]
+    tile, cell = builtin.TensorType(builtin.bf16, (side, side)), builtin.TensorType(builtin.i32, (1, 1))
+
+    def body():
+        block = Block(arg_types=[tile, cell])
+        _, peak = emit(block.args[0], "finite_peak_exponent", exponent=block.args[1])
+        block.add_ops([peak, func.ReturnOp(peak.results[0])])
+        return block, peak
+
+    block, peak = body()
+    assert match(block, "finite_peak_exponent").rounding == "exact"
+    values = [np.full((side, side), 0x4000, np.uint16).view(storage_dtype("bf16")), np.array([[-5]], np.int32)]
+    good, = evaluate(builtin.ModuleOp([func.FuncOp("f", ([tile, cell], [cell]), Region(block))]), values)
+    assert good.tolist() == [[1]]  # 2.0 lies above the seed
+    block, peak = body()
+    inner = peak.body.block
+    if wrong == "minimum":
+        old = next(op for op in inner.ops if isinstance(op, arith.MaxSIOp))
+        Rewriter.replace_op(old, arith.MinSIOp(*old.operands))
+    elif wrong == "bias":
+        old = next(op for op in inner.ops if isinstance(op, arith.ConstantOp) and op.value.value.data == 127)
+        old.properties["value"] = builtin.IntegerAttr(126, builtin.i32)
+    else:
+        # The seed is an argument that the reduction no longer starts from.
+        least, plain = emit(block.args[0], "finite_peak_exponent")
+        block.insert_ops_before([least, plain], peak)
+        block.last_op.operands = [plain.results[0]]
+        block.erase_op(peak)
+    with pytest.raises(InterfaceError):
+        match(block, "finite_peak_exponent")
+    if wrong in ("minimum", "bias"):
+        # The wrong lane also computes a different exponent, so the refusal is not only about its spelling.
+        bad, = evaluate(builtin.ModuleOp([func.FuncOp("f", ([tile, cell], [cell]), Region(block))]), values)
+        assert bad.tolist() != good.tolist()
+
+
+def _packed_transpose(shape):
+    """A literal pack whose codes one transpose reads."""
+    source = builtin.TensorType(builtin.bf16, shape)
+    body = func.FuncOp("forward", ([source], [builtin.TensorType(builtin.Float8E4M3FNType(), shape[::-1])]))
+    empty, codes = emit(body.args[0], "scaled_e4m3_rne", scale_code=127)
+    turned = emit(codes.results[0], "transpose_e4m3")
+    body.body.block.add_ops([empty, codes, *turned, func.ReturnOp(turned[1].results[0])])
+    return FrontendProgram.from_prepared_ir("transpose", ir.print_generic(builtin.ModuleOp([body])))
+
+
+def test_tile_transpose_is_placed_apart_from_its_pack_and_moves_every_code():
+    from types import SimpleNamespace
+
+    design = load_design(ATLAS)
+    side = design.software["configuration"]["tile"]
+    source = _packed_transpose((side, side))
+    capability = SimpleNamespace(accepts=("dispatch_elementwise",), dispatch_schedules=())
+    lowered = lower_prepared(source, [design], {"schema": "merlin.plan", "placement": {"automatic": {}}}, outlined=True,
+                             supports_region=lambda region: forms.supports_region(capability, region))
+    placed = ir.parse(lowered.text)
+    assert [row.mapping for row in outlined.dispatches(placed)] == ["pack_fp8", "transpose"]
+    rng = np.random.default_rng(11)
+    for shape, modules in (((side, side), (source.module, placed)), ((24, 40), (_packed_transpose((24, 40)).module,))):
+        tile = rng.integers(0, 1 << 16, shape, dtype=np.uint16).view(storage_dtype("bf16"))
+        codes = np.asarray(_literal_pack(tile, 127)).view(np.uint8)
+        assert not np.array_equal(codes, codes.T)
+        for module in modules:
+            assert np.array_equal(np.asarray(evaluate(module, [tile])[0]).view(np.uint8), codes.T)
+
+
+@pytest.mark.parametrize("wrong", ["identity", "twice"])
+def test_reloaded_tile_transpose_is_checked_again(wrong):
+    design = load_design(ATLAS)
+    module = ir.parse(witness(design, "transpose", "transpose_e4m3", design.software["configuration"]["tile"]))
+    outlined.verify(module, [design])
+    region, = outlined.dispatches(module)
+    generic = next(op for op in region.block.ops if isinstance(op, GenericOp))
+    if wrong == "identity":
+        generic.properties["indexing_maps"] = builtin.ArrayAttr([generic.indexing_maps.data[1]] * 2)
+    else:
+        again = emit(generic.results[0], "transpose_e4m3")
+        region.block.insert_ops_after(again, generic)
+        region.block.last_op.operands = again[1].results
+    with pytest.raises(ValueError, match="does not match"):
+        outlined.verify(ir.parse(ir.print_generic(module)), [design])
+
+
+def test_only_a_tile_transpose_reads_e4m3_codes():
+    from merlin.compiler.interface import InterfaceError
+
+    codes, lanes = (Block(arg_types=[builtin.TensorType(element, (32, 32))]).args[0]
+                    for element in (builtin.Float8E4M3FNType(), builtin.bf16))
+    for source, operation in ((lanes, "transpose_e4m3"), (codes, "clear_negative_bf16"), (codes, "row_max_total")):
+        with pytest.raises(InterfaceError, match="a unary lane reads a BF16 tensor, and a transpose reads E4M3 codes"):
+            emit(source, operation)
+    with pytest.raises(InterfaceError, match="takes no parameter"):
+        emit(codes, "transpose_e4m3", scale_code=127)
+    design = load_design(ATLAS)
+    for name, fmt in (("transpose", "result"), ("relu", "operand"), ("peak_exponent", "operand")):
+        rows = design.numerics["elementwise"]
+        with pytest.raises(ValueError, match="supported BF16 lane operations"):
+            replace(design, numerics=design.numerics | {"elementwise": rows | {name: rows[name] | {"format": fmt}}})
