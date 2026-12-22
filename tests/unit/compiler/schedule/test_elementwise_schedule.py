@@ -12,8 +12,9 @@ from xdsl.ir.affine import AffineMap
 from xdsl.rewriter import Rewriter
 
 from merlin.compiler.frontend import FrontendProgram, ir
-from merlin.compiler.placement import outlined
+from merlin.compiler.placement import outlined, place
 from merlin.compiler.interface.elementwise import witness
+from merlin.compiler.interface.unary import emit
 from merlin.compiler.pipeline import lower_prepared
 from merlin.contracts import load_design
 from merlin.oot.grading import dispatch_commands, probe
@@ -53,6 +54,22 @@ def placed_chain(spec):
     entry.body.block.insert_op_before(add, return_)
     return_.operands = add.results
     return module
+
+
+def test_placement_covers_all_elementwise_matches():
+    design = load_design(ATLAS)
+    tile = builtin.TensorType(builtin.bf16, (32, 32))
+    entry = func.FuncOp("forward", ([tile], [tile]))
+    module = builtin.ModuleOp([entry])
+    value = entry.args[0]
+    sites = [f"site{i}" for i in range(257)]
+    for site in sites:
+        empty, op = emit(value, "clear_negative_bf16")
+        op.attributes["prov.region_id"] = builtin.StringAttr(site)
+        entry.body.block.add_ops([empty, op])
+        value = op.results[0]
+    entry.body.block.add_op(func.ReturnOp(value))
+    assert [s.site for s in place(ir.print_generic(module), [design], elementwise=True).sites] == sites
 
 
 def test_unary_dispatch_checks_the_lane_equation_and_instruction_policy():

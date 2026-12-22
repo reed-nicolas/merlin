@@ -15,7 +15,7 @@ from .tile_rows import row_candidates
 
 def discover(design, text, *, limit=256, regions_only=False):
     """Inspect the original SSA graph. Only directly dispatchable regions enter partitions."""
-    if type(limit) != int or limit < 1:
+    if not (regions_only and limit is None) and (type(limit) != int or limit < 1):
         raise ValueError("positive enumeration limit required")
     module = ir.parse(text) if isinstance(text, str) else text
     module.verify()
