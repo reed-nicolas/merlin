@@ -4,7 +4,7 @@ from base64 import b64encode
 from dataclasses import dataclass
 from pathlib import Path
 
-from merlin.contracts import floating, scalar
+from merlin.contracts import floating
 
 OPERAND, ACCUMULATOR = floating("fp8.e4m3.raw", 8), floating("bf16.raw", 16)
 
@@ -122,8 +122,6 @@ def _reference(name):
 # in f32 after the output cast, then keeps bits 31:16. Both canonicalize
 # every NaN result, including negative NaNs, and preserve signed zeros.
 NAN = 0x7fc0
-VPU_BF16_RESULT = scalar("vpu_bf16_result", [("word", 16, False)], (16, False),
-                         f"{NAN:#x} if (word & 0x7fff) > 0x7f80 else word")
 
 # Portable names for the lane equations of relu_bf16 and VFP8PACK.
 ELEMENTWISE = {
@@ -149,7 +147,7 @@ def numerics(tile):
     return {
         "schema": "merlin.design.nums", "target": "atlas",
         "formats": {"operand": OPERAND, "partial_sum": ACCUMULATOR, "accumulator": ACCUMULATOR, "result": ACCUMULATOR},
-        "functions": {"vpu_bf16_result": VPU_BF16_RESULT},
+        "functions": {},
         "reductions": {
             "fp8_bf16_systolic": _reduction(
                 unsupported="FP8/BF16 matrix arithmetic is not implemented by the public integer reference."),

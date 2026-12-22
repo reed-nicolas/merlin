@@ -259,6 +259,14 @@ def _binary(block, operation):
     raise InterfaceError("lane body differs from its declared arithmetic")
 
 
+def complete(design, name, result):
+    """A plain scalar operation leaves its NaN word open, so a placed one takes the word of its mapping."""
+    nan = design.numerics["elementwise"][design.software["elementwise_mappings"][name]["semantics"]].get("nan")
+    if nan is None or not isinstance(result, Scalar):
+        return result
+    return Binary(result.operation, result.shape, result.rounding, nan, result.immediate_bits, 1)
+
+
 def mapping(design, name, result):
     """Bind the observed computation to a declaration, never to source labels."""
     declared = design.software.get("elementwise_mappings", {}).get(name)
@@ -268,10 +276,9 @@ def mapping(design, name, result):
     _require(columns == declared["columns"] and rows <= declared["max_rows"]
              and result.operation in arithmetic["operations"]
              and result.rounding == arithmetic["rounding"]
-             and getattr(result, "sha256", None) == arithmetic.get("sha256"),
+             and getattr(result, "sha256", None) == arithmetic.get("sha256")
+             and getattr(result, "nan", None) == arithmetic.get("nan"),
              "elementwise body exceeds the mapping's shape or numerical limits")
-    if not isinstance(result, Scalar):
-        _require(getattr(result, "nan", None) == arithmetic.get("nan"), "lane body and mapping name different NaN words")
     if isinstance(result, Binary):
         _require(set(declared["instruction"]) == {"id"}, "binary lanes require a direct mapping")
     if set(declared["instruction"]) == {"id"}:
@@ -324,18 +331,18 @@ def witness(design, name, operation, rows):
     _require(declared is not None and operation in design.numerics["elementwise"][declared["semantics"]]["operations"],
              "unknown elementwise probe mapping or operation")
     arithmetic = design.numerics["elementwise"][declared["semantics"]]
-    if operation not in PREDICATES or operation == "add" and "nan" in arithmetic:
+    if operation not in PREDICATES or "nan" in arithmetic:
         from xdsl.dialects import builtin
 
         from merlin.compiler.interface.unary import emit
 
         typ = TensorType(bf16, (rows, declared["columns"]))
         inputs = [typ]
-        if operation in BINARY:
+        if operation in BINARY and operation != "multiply":
             inputs.append(TensorType(bf16, (declared["columns"],)) if operation == "add" else typ)
         block = Block(arg_types=inputs)
-        if len(block.args) == 2:
-            empty, compute = emit_binary(arithmetic, *block.args)
+        if operation in BINARY:
+            empty, compute = emit_binary(arithmetic, block.args[0], *(block.args[1:] or [0x3f90]))
         else:
             table = reference_table(arithmetic) if arithmetic["rounding"] == "table" else None
             empty, compute = emit(block.args[0], operation, table=table, nan=arithmetic.get("nan"),
