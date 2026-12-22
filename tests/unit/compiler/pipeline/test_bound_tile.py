@@ -505,6 +505,29 @@ def definitions(module):
     return [op for op in module.ops if isinstance(op, FuncOp) and outlined.PLACEMENT in op.attributes]
 
 
+def test_equal_tiles_share_a_definition_and_keep_every_call():
+    design = load_design(Path(__file__).resolve().parents[4] / "examples/designs/atlas/spec")
+    module = shared_tiles(design)
+    assert len(definitions(module)) == 1 and len(outlined.dispatches(module)) == 2
+    assert outlined.verify(module, [design]) == {"dispatches": {"atlas": 2}, "contractions": {"atlas": 2}, "host_ops": 0}
+    text = ir.print_generic(module)
+    placed = PlacedProgram(text, design)
+    assert len(placed.schedule.dispatch_symbols) == 2 and [row["index"] for row in placed.contracts()] == [0, 1]
+    for selection in ({(0,): "first", (1,): "second"}, {(0, 1): "both"}):
+        graph, slices, hosts = placed.image_graph(selection)
+        assert not hosts and set(slices) == set(selection.values())
+        for symbol, sliced in slices.items():
+            members = next(len(key) for key, value in selection.items() if value == symbol)
+            sliced = ir.parse(sliced)
+            assert outlined.verify(sliced, [design])["dispatches"] == {"atlas": members}
+            assert len(definitions(sliced)) == 1
+    placed.bind(0, "first")
+    assert len(definitions(placed.module)) == 1
+    placed.bind(1, "second")
+    assert not definitions(placed.module) and placed.host_graph()
+    assert len(definitions(shared_tiles(design, control=True))) == 2
+
+
 def test_shared_tiles_refuse_bad_calls_and_definitions():
     design = load_design(Path(__file__).resolve().parents[4] / "examples/designs/atlas/spec")
     text = ir.print_generic(shared_tiles(design))
