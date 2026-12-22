@@ -15,11 +15,16 @@ def evaluator(designs):
     return partial(_evaluate, designs, signatures)
 
 
+def answers_source_tiles_only(evaluate_bound):
+    """Whether this is an :func:`evaluator`, which answers no placed call and nothing in the body of one."""
+    return isinstance(evaluate_bound, partial) and evaluate_bound.func is _evaluate
+
+
 def anchored_words(activation, weight, seed=None, *, m, n, k):
     """Evaluate every cell of an anchored tile at once, equal bit for bit to ``anchored_tile``."""
     a = np.frombuffer(activation, np.uint8).astype(np.int64).reshape(m, 1, k)
     b = np.frombuffer(weight, np.uint8).astype(np.int64).reshape(1, n, k)
-    seed = np.frombuffer(seed or bytes(2 * m * n), "<u2").astype(np.int64).reshape(m, n)
+    seed = np.frombuffer(bytes(2 * m * n) if seed is None else seed, "<u2").astype(np.int64).reshape(m, n)
     for codes in (a, b):
         field = codes >> 3 & 15
         if np.any((codes != 0) & ((field == 0) | (field == 15) & (codes & 7 == 7))):

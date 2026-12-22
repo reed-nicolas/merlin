@@ -796,9 +796,9 @@ def _extract(op, env):
     source = np.asarray(env[id(op.operands[0])])
     indices = tuple(np.asarray(env[id(value)], dtype=np.int64) for value in op.operands[1:])
     if source.ndim > len(indices):  # one operand of several tiles, stacked by _evaluate_tiles
-        if not (rank := max(index.ndim for index in indices)):
-            raise ReferenceError("a shared tile run needs an index of the tile in each tensor.extract")
-        indices = (np.arange(len(source)).reshape(-1, *[1] * rank), *indices)
+        if any(index.ndim >= env["tile"].ndim for index in indices):
+            raise ReferenceError("a shared tile run does not read a tensor at an index taken from data")
+        indices = (env["tile"], *indices)
     return _load(source[indices], _elem(op.operands[0].type))
 
 
@@ -913,6 +913,7 @@ def _evaluate_tiles(function, calls: Sequence[Sequence[Any]]) -> list[list[np.nd
     env = {id(arg): np.stack(values) for arg, values in zip(function.body.block.args, zip(*calls), strict=True)}
     env |= {id(op.results[0]): np.stack(evaluate_op(op, {}) * len(calls)) for op in empties}
     env |= {id(arg): env[id(value)] for arg, value in zip(block.args, generic.operands, strict=True)}
+    env["tile"] = np.arange(len(calls)).reshape(-1, *[1] * len(space))
     for op in list(block.ops)[:-1]:
         _eval_body(op, env, index_of=_index_of(space))
     results = [np.broadcast_to(_store(env[id(value)], _elem(result.type)), (len(calls), *space))
@@ -1170,7 +1171,7 @@ def evaluate(module, arguments: Sequence[np.ndarray], *,
              substitute: Callable[[Any, int, list[Any], Mapping[int, Any]], list[Any] | None] | None = None,
              evaluate_bound: Callable[[Any, Mapping[int, Any]], list[Any] | None] | None = None,
              observe_placed: Callable[[Any], None] | None = None, tile_runs: Counter | None = None,
-             ) -> list[np.ndarray]:
+             share_runs: bool = False) -> list[np.ndarray]:
     """Every result of the module's single function with a body, on ``arguments``.
 
     ``observe(op, index, results)`` is called after each top-level op.
@@ -1181,6 +1182,8 @@ def evaluate(module, arguments: Sequence[np.ndarray], *,
     an explicit numerical contract. Returning ``None`` uses the standard interpreter.
     ``observe_placed`` receives each reached placed call in execution order.
     ``tile_runs`` counts the placed calls that shared a run of their body and those that ran alone.
+    ``share_runs`` lets calls that are ready share runs. Set it only when ``evaluate_bound``
+    answers no placed call and no operation in the body of one, because a shared run does not ask it.
     """
     from merlin.common.placed_ir import PLACEMENT
 
@@ -1190,10 +1193,11 @@ def evaluate(module, arguments: Sequence[np.ndarray], *,
         raise ReferenceError(f"expected one entry function with a body, found {len(entries)}")
     placed = {op.sym_name.data: op for op in functions if PLACEMENT in op.attributes}
     return _evaluate_block(entries[0].body.block, arguments, observe, substitute, evaluate_bound, placed,
-                           observe_placed, Counter() if tile_runs is None else tile_runs)
+                           observe_placed, Counter() if tile_runs is None else tile_runs, share_runs)
 
 
-def _evaluate_block(block, arguments, observe, substitute, evaluate_bound, placed, observe_placed=None, tile_runs=None):
+def _evaluate_block(block, arguments, observe, substitute, evaluate_bound, placed, observe_placed=None, tile_runs=None,
+                    share_runs=False):
     if len(arguments) != len(block.args):
         raise ReferenceError(f"the function takes {len(block.args)} arguments, {len(arguments)} were given")
     env: dict[int, Any] = {id(arg): value for arg, value in zip(block.args, arguments, strict=True)}
@@ -1201,7 +1205,7 @@ def _evaluate_block(block, arguments, observe, substitute, evaluate_bound, place
     for key, index in last_uses(block).items():
         released.setdefault(index, []).append(key)
     # A replaced result must reach its readers, so no call runs early then.
-    stored, shared = _tile_runs(block, placed if substitute is None else {}, env)
+    stored, shared = _tile_runs(block, placed if share_runs and substitute is None else {}, env)
 
     def run(op, local):
         target = placed.get(op.callee.root_reference.data) if op.name == "func.call" else None

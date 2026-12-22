@@ -8,6 +8,7 @@ import pytest
 
 from merlin.common.placed_ir import PLACEMENT
 from merlin.verification import reference
+from merlin.verification.tile import evaluator
 
 CHAINS, DEPTH = 70, 3  # more chains than one run takes, each a sum over three tiles
 
@@ -45,10 +46,10 @@ def body(rhs="%b[%col, %k]", amount="%one32", b="tensor<3x4xi32>"):
 def program(tile=None, chains=CHAINS, b="tensor<3x4xi32>"):
     """Chains one after another, so each call but the first of a chain reads the call right before it."""
     kind, seed = f"(tensor<2x4xi32>, {b}, tensor<2x3xi32>) -> tensor<2x3xi32>", "tensor<2x3xi32>"
-    lines = [f"%r{c}_{k} = func.call @tile(%a{c}, %b{k}, {f'%r{c}_{k - 1}' if k else '%seed'}) : {kind}"
+    lines = [f"%r{c}k{k} = func.call @tile(%a{c}, %b{k}, {f'%r{c}k{k - 1}' if k else '%seed'}) : {kind}"
              for c in range(chains) for k in range(DEPTH)]
     arguments = [f"%a{c}: tensor<2x4xi32>" for c in range(chains)] + [f"%b{k}: {b}" for k in range(DEPTH)]
-    results = ", ".join(f"%r{c}_{DEPTH - 1}" for c in range(chains))
+    results = ", ".join(f"%r{c}k{DEPTH - 1}" for c in range(chains))
     types = ", ".join([seed] * chains)
     return "builtin.module {" + (tile or body()) + f"""
       func.func @forward({", ".join(arguments)}, %seed: {seed}) -> ({types}) {{
@@ -64,14 +65,15 @@ def inputs(chains=CHAINS, b=(3, 4)):
     return [rng.integers(-1 << 31, 1 << 31, shape, np.int64).astype(np.int32) for shape in shapes]
 
 
-def run(text, arguments, **options):
+def run(text, arguments, share_runs=True, **options):
     """Every observed result in order, and how many calls shared a run."""
     seen, runs = [], Counter()
 
     def observe(op, index, values):
         seen.append((op.name, index, [np.asarray(value).tobytes() for value in values]))
 
-    outputs = reference.evaluate(reference.parse(text), arguments, observe=observe, tile_runs=runs, **options)
+    outputs = reference.evaluate(reference.parse(text), arguments, observe=observe, tile_runs=runs,
+                                 share_runs=share_runs, **options)
     return [value.tobytes() for value in outputs], seen, dict(runs)
 
 
@@ -141,6 +143,48 @@ def test_a_body_that_cannot_share_a_run_runs_alone_and_is_counted(change):
         arguments = inputs(b=())
     outputs, seen, runs = run(text, arguments)
     assert (outputs, seen) == alone(text, arguments)[:2] and runs == {"alone": CHAINS * DEPTH}
+
+
+def supplied(op, _env):
+    """Another result than its body gives, for the first call of chain 5, which would join a run before its turn."""
+    return [np.full((2, 3), 7, np.int32)] if op.name == "func.call" and op.results[0].name_hint == "r5k0" else None
+
+
+def inside(op, _env):
+    """Another result than the operation in the body of each call gives."""
+    return [np.full((2, 3), 7, np.int32)] if op.name == "linalg.generic" else None
+
+
+@pytest.mark.parametrize(("evaluate_bound", "calls"), [(supplied, CHAINS * DEPTH - 1), (inside, CHAINS * DEPTH)])
+def test_an_evaluator_that_can_answer_a_call_or_its_body_shares_no_run(monkeypatch, evaluate_bound, calls):
+    from merlin.compiler import pipeline
+    from merlin.verification import numerical
+
+    text, arguments = program(), inputs()
+    expected = run(text, arguments, evaluate_bound=evaluate_bound, substitute=lambda *_: None)
+    assert run(text, arguments, evaluate_bound=evaluate_bound, share_runs=False) == expected
+    assert expected[2] == {"alone": calls} and expected[0][5] != run(text, arguments)[0][5]
+    golden = SimpleNamespace(arguments=arguments, goldens=[np.frombuffer(value, np.int32).reshape(2, 3) for value in expected[0]])
+    monkeypatch.setattr(numerical, "load_program", lambda *_, **__: golden)
+    prepared = SimpleNamespace(name="forward", dialects=(), prepared_text=text)
+    normalized = SimpleNamespace(bind=lambda arguments: arguments)
+    report = pipeline.check(None, prepared, normalized, text, evaluate_bound=evaluate_bound)
+    assert report["ok"] and report["tile_runs"] == {"alone": calls}
+    golden.goldens = [np.frombuffer(value, np.int32).reshape(2, 3) for value in run(text, arguments)[0]]
+    report = pipeline.check(None, prepared, normalized, text, evaluate_bound=evaluator([]))
+    assert report["ok"] and report["tile_runs"] == {"shared": CHAINS * DEPTH}
+
+
+@pytest.mark.parametrize("change", [
+    ("%y = tensor.extract %b[%col, %k]", "%at = arith.andi %x, %one32 : i32\n%i = arith.index_cast %at : i32 to index\n"
+                                         "%y = tensor.extract %b[%i, %k]"),
+    ("%row = linalg.index 0 : index", "%bit = arith.constant 1 : i32\n%at = arith.andi %s, %bit : i32\n"
+                                      "%row = arith.index_cast %at : i32 to index"),
+], ids=["another operand", "the seed"])
+def test_a_body_that_looks_up_an_index_from_data_runs_alone(change):
+    text = program().replace(*change)
+    outputs, seen, runs = run(text, inputs())
+    assert (outputs, seen) == alone(text, inputs())[:2] and runs == {"alone": CHAINS * DEPTH}
 
 
 def test_an_error_in_one_tile_of_a_run_names_its_call():

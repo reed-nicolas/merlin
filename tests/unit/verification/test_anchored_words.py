@@ -71,6 +71,7 @@ def refused(data, reason):
 
 def test_every_code_and_seed_outside_the_domain_is_refused_by_both():
     zeros = bytes(4)
+    refused((zeros, zeros, b""), "expected an optional BF16 seed tile|cannot reshape array")
     for code in set(range(256)) - set(CODES.tolist()):  # negative zero, subnormals, and NaN
         refused((zeros, bytes([0, 0, 0, code])), "finite normal FP8 or positive zero")
         refused((bytes([0, 0, 0, code]), zeros), "finite normal FP8 or positive zero")
