@@ -168,7 +168,9 @@ symbol. An image can hold independent calls, and each external SSA value gets
 one input port in first-use order. The backend must check physical capacity.
 Bare-pointer groups still require connectivity and preserve repeated operands.
 Each slice is placed MLIR with its call's tensor types and port order,
-so the OOT compiler builds one image per slice. Each host span between calls
+so the OOT compiler builds one image per slice. A slice names its functions by
+call position and leaves source sites and provenance to the program, so equal
+images have equal slices and can share one compile. Each host span between calls
 becomes an `outline_host` region. `link_runtime_calls` checks each binding on
 its own, so it accepts two same-typed images bound in swapped order. After
 linking, `verify_image_graph` rebuilds the canonical graph and refuses a call,
