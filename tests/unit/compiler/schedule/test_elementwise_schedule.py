@@ -148,13 +148,21 @@ def test_the_design_chooses_the_rounding_and_the_nan_word(binary_spec):
     # 1 + 3/512 lies above the midpoint of two BF16 words.
     lanes = [np.full((2, 8), 0x3f80, np.uint16), np.array([0x3bc0, 0xffc1] * 4, np.uint16)]
     lanes = [x.view(storage_dtype("bf16")) for x in lanes]
-    truncate, nearest = design(rounding="truncate", nan=0x7fc0), design(rounding="nearest_even", nan=0xffc0)
-    for chosen, other, words in ((truncate, nearest, [0x3f80, 0x7fc0]), (nearest, truncate, [0x3f81, 0xffc0])):
+    # Neighbors in this list differ in the rounding alone or in the word alone.
+    designs = [(design(rounding="truncate", nan=0x7fc0), [0x3f80, 0x7fc0]),
+               (design(rounding="nearest_even", nan=0x7fc0), [0x3f81, 0x7fc0]),
+               (design(rounding="nearest_even", nan=0xffc0), [0x3f81, 0xffc0])]
+    for chosen, words in designs:
         module = ir.parse(witness(chosen, "sum", "add", 2))
         actual, = evaluate(module, lanes)
         assert actual.view(np.uint16).ravel().tolist() == words * 8
-        with pytest.raises(ValueError):
-            mapping(other, "sum", outlined.dispatches(module)[0].elementwise())
+        lane = outlined.dispatches(module)[0].elementwise()
+        for other, _ in designs:
+            if other is chosen:
+                mapping(other, "sum", lane)
+            else:
+                with pytest.raises(ValueError, match="numerical limits"):
+                    mapping(other, "sum", lane)
     for fields in ({"rounding": "truncate"}, {"rounding": "upward", "nan": 0x7fc0},
                    {"rounding": "truncate", "nan": 0x7f80}, {"rounding": "nearest_even", "nan": True}):
         with pytest.raises(ValueError, match="rounding"):
