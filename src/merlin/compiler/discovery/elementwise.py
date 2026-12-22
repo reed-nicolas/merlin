@@ -25,7 +25,9 @@ def _dependencies(root):
         if value in seen:
             continue
         seen.add(value)
-        if isinstance(owner, _SETUP):
+        # An i32 input of the root is a live exponent, however the host built it.
+        live = value in root.inputs and isinstance(value.type, TensorType) and value.type.element_type == i32
+        if isinstance(owner, _SETUP) and not live:
             selected = setup
         elif isinstance(value.type, TensorType) and value.type.element_type in (bf16, i32):
             inputs.append(value)

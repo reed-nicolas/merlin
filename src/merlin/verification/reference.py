@@ -731,9 +731,11 @@ def _generic(op, env: dict[int, Any]) -> list[np.ndarray]:
     # path. That path computes the input-only side, folds it, then combines the initial output once.
     accs = list(block.args[len(inputs) :])
     split = _split_reduction(block, accs)
-    if split is None or _ordered_float_reduction(split):
-        return _sequential_reduction(op, block, env, views, space, reduced, maps, shapes, elements, len(inputs))
     acc_ids = {id(a) for a in accs}
+    # A combined operand that reads any accumulator changes at every step, so it cannot be folded first.
+    if (split is None or _ordered_float_reduction(split)
+            or any(_depends_on(x, acc_ids, block) for _, x in split)):
+        return _sequential_reduction(op, block, env, views, space, reduced, maps, shapes, elements, len(inputs))
     for body in block.ops:
         if body.name == "linalg.yield":
             break

@@ -1037,7 +1037,69 @@ def test_reloaded_live_pack_lanes_are_checked_again(mapping, operation, wrong):
         generic = next(op for op in region.block.ops if isinstance(op, GenericOp))
         generic.properties["indexing_maps"] = builtin.ArrayAttr([generic.indexing_maps.data[0]] * 3)
     else:
-        old = constants[{"subnormal": -133, "finite": 255, "clamp": -127}[wrong]]
+        old = constants[{"subnormal": -102, "finite": 255, "clamp": -127}[wrong]]
         old.properties["value"] = builtin.IntegerAttr(old.value.value.data + 1, builtin.i32)
     with pytest.raises(ValueError, match="does not match|invalid standard MLIR"):
         outlined.verify(ir.parse(ir.print_generic(module)), [design])
+
+
+def test_live_pack_keeps_an_exponent_the_host_rebuilt():
+    from types import SimpleNamespace
+
+    design = load_design(ATLAS)
+    side = design.software["configuration"]["tile"]
+    scale = builtin.TensorType(builtin.i32, (1, 1))
+    body = func.FuncOp("forward", ([builtin.TensorType(builtin.bf16, (side, side)), scale],
+                                   [builtin.TensorType(builtin.Float8E4M3FNType(), (side, side))]))
+    zero = arith.ConstantOp.from_int_and_width(0, builtin.IndexType())
+    scalar = tensor.ExtractOp(body.args[1], [zero.result, zero.result], builtin.i32)
+    rebuilt = tensor.SplatOp(scalar.result, [], scale)
+    empty, codes = emit(body.args[0], "exponent_scaled_e4m3_rne", exponent=rebuilt.result)
+    body.body.block.add_ops([zero, scalar, rebuilt, empty, codes, func.ReturnOp(codes.results[0])])
+    source = FrontendProgram.from_prepared_ir("pack", ir.print_generic(builtin.ModuleOp([body])))
+    capability = SimpleNamespace(accepts=("dispatch_elementwise",), dispatch_schedules=())
+    lowered = lower_prepared(source, [design], {"schema": "merlin.plan", "placement": {"automatic": {}}}, outlined=True,
+                             supports_region=lambda region: forms.supports_region(capability, region))
+    # The splat is the exponent input of the region, not setup that hides it.
+    assert lowered.placement["dispatches"] == 1
+    assert [row.mapping for row in outlined.dispatches(ir.parse(lowered.text))] == ["pack_scaled"]
+
+
+@pytest.mark.parametrize(("operation", "scale"), [
+    ("scaled_e4m3_rne", 127), ("clear_negative_bf16", None), ("finite_peak_exponent", None), ("row_max_total", None)])
+def test_only_the_live_pack_takes_an_exponent_operand(operation, scale):
+    from merlin.compiler.interface import InterfaceError
+
+    tile = builtin.TensorType(builtin.bf16, (32, 32))
+    block = Block(arg_types=[tile, builtin.TensorType(builtin.i32, (1, 1))])
+    with pytest.raises(InterfaceError, match="only the live E4M3 conversion takes an exponent"):
+        emit(block.args[0], operation, scale_code=scale, exponent=block.args[1])
+
+
+def test_reduction_with_coupled_accumulators_runs_in_source_order():
+    from xdsl.dialects.linalg.attrs import IteratorTypeAttr
+    from xdsl.ir import Region
+
+    from merlin.verification.numerical import rewrite_equivalence
+
+    scalar = builtin.TensorType(builtin.i32, [1, 1])
+    body = func.FuncOp("forward", ([builtin.TensorType(builtin.i32, [2]), scalar, scalar], [scalar, scalar]))
+    block = Block(arg_types=[builtin.i32] * 3)
+    x, first, second = block.args
+    peak, lagged = arith.MaxSIOp(x, first), arith.MaxSIOp(first, second)
+    block.add_ops([peak, lagged, YieldOp(peak.result, lagged.result)])
+    origin = builtin.AffineMapAttr(AffineMap.from_callable(lambda j: (0, 0)))
+    reduction = GenericOp([body.args[0]], body.args[1:], Region(block),
+                          [builtin.AffineMapAttr(AffineMap.identity(1)), origin, origin],
+                          [IteratorTypeAttr.reduction()], [scalar, scalar])
+    body.body.block.add_ops([reduction, func.ReturnOp(*reduction.results)])
+    module = builtin.ModuleOp([body])
+    module.verify()
+    before = ir.print_generic(module)
+    arguments = [np.array([2, 2], np.int32), np.zeros((1, 1), np.int32), np.zeros((1, 1), np.int32)]
+    # The second accumulator reads the first one step late, so it ends at 2 and not at its initial 0.
+    assert [v.tolist() for v in evaluate(ir.parse(before), arguments)] == [[[2]], [[2]]]
+    lagged.operands = [second, second]
+    module.verify()
+    assert not rewrite_equivalence(before, ir.print_generic(module), arguments)[0]["ok"]
+

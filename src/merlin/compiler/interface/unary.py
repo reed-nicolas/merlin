@@ -3,7 +3,7 @@
 from dataclasses import dataclass
 from functools import reduce
 
-from xdsl.dialects import arith, builtin, func, tensor
+from xdsl.dialects import arith, builtin, func, math, tensor
 from xdsl.dialects.builtin import AffineMapAttr, Float8E4M3FNType, TensorType, bf16, f32, i8, i16, i32
 from xdsl.dialects.linalg.attrs import IteratorTypeAttr
 from xdsl.dialects.linalg.ops import GenericOp, YieldOp
@@ -79,9 +79,8 @@ def _peak_exponent(source):
     c, e = b.constant, b.emit
     magnitude = e(arith.AndIOp, e(arith.ExtUIOp, e(arith.BitcastOp, block.args[0], i16), i32), c(0x7fff))
     field = e(arith.ShRUIOp, magnitude, c(7))
-    # A subnormal has its leading one below bit 7.
-    leading = reduce(lambda x, k: e(arith.AddiOp, x, e(arith.ExtUIOp, e(
-        arith.CmpiOp, magnitude, c(1 << k), "uge"), i32)), range(1, 7), c(-133))
+    # A subnormal has its leading one below bit 7, at bit 31 less the leading zeros.
+    leading = e(arith.SubiOp, c(-102), e(math.CountLeadingZerosOp, magnitude))
     value = e(arith.SelectOp, e(arith.CmpiOp, field, c(0), "eq"), leading, e(arith.SubiOp, field, c(127)))
     absent = e(arith.OrIOp, e(arith.CmpiOp, field, c(255), "eq"), e(arith.CmpiOp, magnitude, c(0), "eq"))
     value = e(arith.SelectOp, absent, c(-1 << 31), value)
@@ -134,6 +133,9 @@ def emit(source, operation, *, scale_code=None, table=None, exponent=None):
     shape = source.type.get_shape()
     if len(shape) != 2 or min(shape) <= 0 or not isinstance(source.type.encoding, builtin.NoneAttr):
         raise InterfaceError("unary mapping requires a static rank-two tile")
+    live = operation == "exponent_scaled_e4m3_rne"
+    if exponent is not None and not live:
+        raise InterfaceError("only the live E4M3 conversion takes an exponent operand")
     if table_operation(operation):
         if not isinstance(table, bytes) or len(table) != 131072 or scale_code is not None:
             raise InterfaceError("named unary operation needs all BF16 reference words")
@@ -154,7 +156,6 @@ def emit(source, operation, *, scale_code=None, table=None, exponent=None):
         return _row(source, operation)
     if operation == "finite_peak_exponent" and scale_code is None:
         return _peak_exponent(source)
-    live = operation == "exponent_scaled_e4m3_rne"
     if operation == "scaled_e4m3_rne":
         if type(scale_code) is not int or not 0 <= scale_code <= 255:
             raise InterfaceError("scaled E4M3 conversion requires an explicit E8M0 byte")
