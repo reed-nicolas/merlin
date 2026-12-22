@@ -1,6 +1,7 @@
 """Recognize exact BF16 elementwise dispatches from isolated typed tensor bodies."""
 
 from dataclasses import dataclass
+from itertools import product
 import struct
 
 from xdsl.dialects import arith, func, tensor
@@ -10,7 +11,7 @@ from xdsl.ir import Block, Operation, Region
 from xdsl.ir.affine import AffineMap
 
 from merlin.compiler.interface import InterfaceError
-from merlin.contracts.numerics.elementwise import BINARY, PREDICATES, UNARY, reference_table, table_operation
+from merlin.contracts.numerics.elementwise import BINARY, PREDICATES, UNARY, is_nan, reference_table, table_operation
 
 
 @dataclass(frozen=True)
@@ -152,6 +153,7 @@ class Binary:
     operation: str
     shape: tuple[int, int]
     rounding: str
+    nan: int | None = None
     immediate_bits: int | None = None
     immediate_index: int | None = None
 
@@ -168,21 +170,24 @@ def lane_graph(block, *, budget=80):
     return graph
 
 
-def emit_add(lhs, rhs, *, rounding):
-    """Add BF16 lanes in f32, then truncate to BF16 with a canonical NaN."""
-    _require(rounding == "truncate", "unsupported two-input add rounding")
-    return emit_binary("add", lhs, rhs)
+def nan_words(graph):
+    """Return the BF16 NaN words that a lane body names."""
+    words = [op.value.value.data & 0xffff for op in graph.walk()
+             if isinstance(op, arith.ConstantOp) and isinstance(op.value, IntegerAttr)]
+    return list(dict.fromkeys(filter(is_nan, words)))
 
 
-def emit_binary(operation, lhs, rhs):
-    """Build an exact BF16 lane equation with a tile, row, or raw BF16 literal."""
+def emit_binary(semantics, lhs, rhs):
+    """Build the lane equation of one design row with a tile, row, or raw BF16 literal."""
     from xdsl.dialects.builtin import AffineMapAttr, StringAttr, i32
     from xdsl.dialects.linalg.attrs import IteratorTypeAttr
 
     from merlin.compiler.lower.quant.anchored import Scalar as Builder
 
+    operation, = semantics["operations"]
     _require(all(0 <= v <= 65535 for v in (lhs, rhs) if type(v) is int), "invalid BF16 literal")
     inputs = [v for v in (lhs, rhs) if type(v) is not int]
+    _require(operation == "maximum" or "nan" in semantics, f"{operation}: the design names no NaN word")
     _require(operation in BINARY and inputs and all(isinstance(v.type, TensorType)
              and v.type.element_type == bf16 and isinstance(v.type.encoding, NoneAttr) for v in inputs),
              "binary mapping requires dense BF16 inputs")
@@ -212,12 +217,12 @@ def emit_binary(operation, lhs, rhs):
         op = {"add": arith.AddfOp, "subtract": arith.SubfOp, "multiply": arith.MulfOp}[operation]
         total = e(op, e(arith.ExtFOp, x, f32), e(arith.ExtFOp, y, f32))
         nan = e(arith.CmpfOp, total, total, "uno")
-        if BINARY[operation] == "nearest_even":
-            result = e(arith.SelectOp, nan, e(arith.BitcastOp, b.constant(0x7fc0, i16), bf16),
+        if semantics["rounding"] == "nearest_even":
+            result = e(arith.SelectOp, nan, e(arith.BitcastOp, b.constant(semantics["nan"], i16), bf16),
                        e(arith.TruncFOp, total, bf16))
         else:
             high = e(arith.ShRUIOp, e(arith.BitcastOp, total, i32), b.constant(16))
-            bits = e(arith.SelectOp, nan, b.constant(0x7fc0), high)
+            bits = e(arith.SelectOp, nan, b.constant(semantics["nan"]), high)
             result = e(arith.BitcastOp, e(arith.TruncIOp, bits, i16), bf16)
     block.add_op(YieldOp(result))
     doc = None if operation == "add" and len(inputs) == 2 and lhs is not rhs else StringAttr(operation)
@@ -237,17 +242,20 @@ def _binary(block, operation):
         _require(isinstance(literal, arith.ConstantOp) and isinstance(literal.value, IntegerAttr)
                  and literal.value.type == i16 and len(block.args) == 1, "missing BF16 literal")
         bits = literal.value.value.data & 0xffff
-    for index in ((0, 1) if bits is not None else (None,)):
+    rounding = ("exact" if operation == "maximum" else
+                "nearest_even" if any(isinstance(op, arith.TruncFOp) for op in graph.walk()) else "truncate")
+    nans = [None] if operation == "maximum" else nan_words(graph)
+    for nan, index in product(nans, (0, 1) if bits is not None else (None,)):
         expected = Block(arg_types=block.arg_types)
         args = list(expected.args)
         if index is not None:
             args.insert(index, bits)
         elif len(args) == 1:
             args *= 2
-        empty, op = emit_binary(operation, *args)
+        empty, op = emit_binary({"operations": [operation], "rounding": rounding, "nan": nan}, *args)
         expected.add_ops([empty, op, func.ReturnOp(*op.results)])
         if ir.same_typed_graph(expected, graph):
-            return Binary(operation, block.args[0].type.get_shape(), BINARY[operation], bits, index)
+            return Binary(operation, block.args[0].type.get_shape(), rounding, nan, bits, index)
     raise InterfaceError("lane body differs from its declared arithmetic")
 
 
@@ -262,6 +270,8 @@ def mapping(design, name, result):
              and result.rounding == arithmetic["rounding"]
              and getattr(result, "sha256", None) == arithmetic.get("sha256"),
              "elementwise body exceeds the mapping's shape or numerical limits")
+    if not isinstance(result, Scalar):
+        _require(getattr(result, "nan", None) == arithmetic.get("nan"), "lane body and mapping name different NaN words")
     if isinstance(result, Binary):
         _require(set(declared["instruction"]) == {"id"}, "binary lanes require a direct mapping")
     if set(declared["instruction"]) == {"id"}:
@@ -313,7 +323,8 @@ def witness(design, name, operation, rows):
     declared = design.software.get("elementwise_mappings", {}).get(name)
     _require(declared is not None and operation in design.numerics["elementwise"][declared["semantics"]]["operations"],
              "unknown elementwise probe mapping or operation")
-    if operation not in PREDICATES or operation == "add" and set(declared["instruction"]) == {"id"}:
+    arithmetic = design.numerics["elementwise"][declared["semantics"]]
+    if operation not in PREDICATES or operation == "add" and "nan" in arithmetic:
         from xdsl.dialects import builtin
 
         from merlin.compiler.interface.unary import emit
@@ -326,22 +337,14 @@ def witness(design, name, operation, rows):
             inputs.append(TensorType(builtin.i32, (1, 1)))
         block = Block(arg_types=inputs)
         if operation in BINARY:
-            empty, compute = emit_binary(operation, *block.args)
+            empty, compute = emit_binary(arithmetic, *block.args)
         else:
-            arithmetic = design.numerics["elementwise"][declared["semantics"]]
             table = reference_table(arithmetic) if arithmetic["rounding"] == "table" else None
             exponent = block.args[1] if len(block.args) > 1 else None
-            empty, compute = emit(block.args[0], operation, table=table, exponent=exponent,
+            empty, compute = emit(block.args[0], operation, table=table, exponent=exponent, nan=arithmetic.get("nan"),
                                   scale_code=127 if operation == "scaled_e4m3_rne" else None)
         result = compute.results[0]
         block.add_ops([empty, compute, func.ReturnOp(result)])
-        if operation == "add":
-            # A direct add may instead bind a scalar immediate.
-            decoded = recognize(block)
-            try:
-                mapping(design, name, decoded)
-            except InterfaceError:
-                return _scalar_witness(design, name, operation, rows, declared)
         module = builtin.ModuleOp([], {outlined.UNITS: builtin.DictionaryAttr({
             design.name: builtin.StringAttr(design.sha256),
         })})
