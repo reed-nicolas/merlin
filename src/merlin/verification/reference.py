@@ -353,7 +353,9 @@ def _body_op(op, env: dict[int, Any], *, index_of: Callable[[int], np.ndarray] |
     if name in ("arith.extsi", "arith.trunci", "arith.index_cast"):
         dtype = _compute_dtype(element)
         with np.errstate(all="ignore"):
-            return fl(args[0]).astype(np.int64).astype(dtype) if element != "i1" else fl(args[0]).astype(np.bool_)
+            wide = fl(args[0]).astype(np.int64)
+            # A truncation to i1 keeps the low bit.
+            return wide.astype(dtype) if element != "i1" else (wide & 1).astype(np.bool_)
     if name in ("arith.extui", "arith.index_castui"):
         source = _elem(op.operands[0].type)
         return _unsigned(args[0], source).astype(_compute_dtype(element))
@@ -599,7 +601,9 @@ def _depends_on(value, targets: set[int], block) -> bool:
         if owner is None or getattr(owner, "parent", None) is not block or id(owner) in seen:
             continue
         seen.add(id(owner))
-        stack.extend(owner.operands)
+        # An operation also reads what its nested regions capture.
+        for inner in owner.walk():
+            stack.extend(inner.operands)
     return False
 
 
@@ -730,9 +734,11 @@ def _generic(op, env: dict[int, Any]) -> list[np.ndarray]:
     # path. That path computes the input-only side, folds it, then combines the initial output once.
     accs = list(block.args[len(inputs) :])
     split = _split_reduction(block, accs)
-    if split is None or _ordered_float_reduction(split):
-        return _sequential_reduction(op, block, env, views, space, reduced, maps, shapes, elements, len(inputs))
     acc_ids = {id(a) for a in accs}
+    # A combined operand that reads any accumulator changes at every step, so it cannot be folded first.
+    if (split is None or _ordered_float_reduction(split)
+            or any(_depends_on(x, acc_ids, block) for _, x in split)):
+        return _sequential_reduction(op, block, env, views, space, reduced, maps, shapes, elements, len(inputs))
     for body in block.ops:
         if body.name == "linalg.yield":
             break
