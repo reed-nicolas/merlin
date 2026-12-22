@@ -6,8 +6,9 @@ from pathlib import Path
 import numpy as np
 import pytest
 from xdsl.dialects import arith, builtin, func, scf, tensor
+from xdsl.dialects.linalg.attrs import IteratorTypeAttr
 from xdsl.dialects.linalg.ops import GenericOp, YieldOp
-from xdsl.ir import Block
+from xdsl.ir import Block, Region
 from xdsl.ir.affine import AffineMap
 from xdsl.rewriter import Rewriter
 
@@ -17,7 +18,7 @@ from merlin.compiler.placement import PlacementError, outlined, place
 from merlin.compiler.interface.elementwise import mapping, witness
 from merlin.compiler.interface.unary import emit
 from merlin.compiler.pipeline import lower_prepared
-from merlin.contracts import evaluate_scalar, load_design
+from merlin.contracts import load_design
 from merlin.oot.grading import dispatch_commands, probe
 from merlin.oot.placement import PlacedProgram
 from merlin.oot.repository import dispatch_checks, forms
@@ -160,6 +161,11 @@ def test_the_design_chooses_the_rounding_and_the_nan_word(binary_spec):
             design(**fields)
 
 
+def _set_scale(dispatch, word):
+    literal = next(op for op in dispatch.block.walk() if isinstance(op, arith.ConstantOp))
+    literal.properties["value"] = builtin.IntegerAttr(word, builtin.i16)
+
+
 def test_scale_and_bias_bind_distinct_full_tile_instructions():
     design = load_design(ATLAS)
     tile = design.software["configuration"]["tile"]
@@ -170,8 +176,7 @@ def test_scale_and_bias_bind_distinct_full_tile_instructions():
         dispatch, = outlined.dispatches(module)
         assert dispatch.elementwise().rounding == rounding
         if name == "scale":
-            literal = next(op for op in dispatch.block.ops if isinstance(op, arith.ConstantOp))
-            literal.properties["value"] = builtin.FloatAttr(0.125, builtin.bf16)
+            _set_scale(dispatch, 0x3e00)
             outlined.verify(module, [design])
             assert dispatch.elementwise().immediate_bits == 0x3e00
         else:
@@ -180,7 +185,6 @@ def test_scale_and_bias_bind_distinct_full_tile_instructions():
 
 def test_atlas_scale_and_bias_canonicalize_negative_nan():
     design = load_design(ATLAS)
-    result = design.numerics["functions"]["vpu_bf16_result"]
     # Penguin 6184baa, RTL numerics. Scale by 2^-3 or add the broadcast row.
     tile = np.tile(np.array([0xffc1, 0x7f80, 0x8000, 0x0080, 0x3f80, 0x3f80, 0x000c, 0x0014], np.uint16), (32, 4))
     row = np.tile(np.array([0, 0xff80, 0x8000, 0x8080, 0xb080, 0x3bc0, 1, 1], np.uint16), 4)
@@ -192,12 +196,60 @@ def test_atlas_scale_and_bias_canonicalize_negative_nan():
         inputs = [tile] if name == "scale" else [tile, row]
         if name == "scale":
             dispatch, = outlined.dispatches(module)
-            literal = next(op for op in dispatch.block.ops if isinstance(op, arith.ConstantOp))
-            literal.properties["value"] = builtin.FloatAttr(0.125, builtin.bf16)
+            _set_scale(dispatch, 0x3e00)
         outlined.verify(module, [design])
         actual, = evaluate(module, [a.view(storage_dtype("bf16")) for a in inputs])
-        words = [evaluate_scalar(result, int(x)) for x in actual.view(np.uint16).flat]
-        assert words == expected * 128
+        assert actual.view(np.uint16).ravel().tolist() == expected * 128
+
+
+@pytest.mark.parametrize("widened", [False, True])
+def test_a_placed_plain_scale_returns_the_nan_of_its_design(widened):
+    design = load_design(ATLAS)
+    factor = builtin.f32 if widened else builtin.bf16
+    tile = builtin.TensorType(builtin.bf16, (32, 32))
+    entry = func.FuncOp("forward", ([tile], [tile]))
+    body = Block(arg_types=[builtin.bf16, factor, builtin.bf16])
+    if widened:
+        x = arith.ExtFOp(body.args[0], builtin.f32)
+        product = arith.MulfOp(x.result, body.args[1])
+        ops = [x, product, arith.TruncFOp(product.result, builtin.bf16)]
+    else:
+        ops = [arith.MulfOp(*body.args[:2])]
+    body.add_ops([*ops, YieldOp(ops[-1].results[0])])
+    literal = arith.ConstantOp(builtin.FloatAttr(2.0, factor))
+    splat = tensor.SplatOp(literal.result, [], builtin.TensorType(factor, (32, 32)))
+    empty = tensor.EmptyOp([], tile)
+    identity = builtin.AffineMapAttr(AffineMap.identity(2))
+    scale = GenericOp([entry.args[0], splat.result], [empty.tensor], Region(body), [identity] * 3,
+                      [IteratorTypeAttr.parallel()] * 2, [tile])
+    scale.attributes["prov.region_id"] = builtin.StringAttr("restore")
+    entry.body.block.add_ops([literal, splat, empty, scale, func.ReturnOp(*scale.results)])
+    plain = builtin.ModuleOp([entry])
+    source = FrontendProgram.from_prepared_ir("scale", ir.print_generic(plain))
+    plan = {"schema": "merlin.plan", "placement": {"automatic": {}}}
+    module = ir.parse(lower_prepared(source, [design], plan, outlined=True).text)
+    dispatch, = outlined.dispatches(module)
+    lane = dispatch.elementwise()
+    assert (dispatch.mapping, lane.nan, lane.immediate_bits, lane.immediate_index) == ("scale", 0x7fc0, 0x4000, 1)
+
+    words = np.resize(np.array([0xffc1, 0x7f81, 0xff80, 0x8000, 0x8001, 0x3f80, 0x7f7f, 0x007f], np.uint16), (32, 32))
+    inputs = [words.view(storage_dtype("bf16"))]
+    with np.errstate(over="ignore"):
+        (actual,), (before,) = evaluate(module, inputs), evaluate(plain, inputs)
+    actual, before = actual.view(np.uint16), before.view(np.uint16)
+    assert actual[0, :8].tolist() == [0x7fc0, 0x7fc0, 0xff80, 0x8000, 0x8002, 0x4000, 0x7f80, 0x00fe]
+    assert ((actual == before) | (words & 0x7fff > 0x7f80)).all()
+
+    # The plain body itself is no longer Atlas arithmetic.
+    region = dispatch.function.body
+    computed = next(op for op in dispatch.block.ops if isinstance(op, GenericOp))
+    assert computed.attributes["prov.region_id"] == builtin.StringAttr("restore")
+    for op in reversed(tuple(region.block.ops)):
+        region.block.erase_op(op)
+    values = {entry.args[0]: region.block.args[0]}
+    region.block.add_ops([op.clone(values) for op in entry.body.block.ops])
+    with pytest.raises(ValueError, match="numerical limits"):
+        outlined.verify(module, [design])
 
 
 def _relu_chain(count):

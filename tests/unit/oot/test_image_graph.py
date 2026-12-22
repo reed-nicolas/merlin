@@ -284,7 +284,7 @@ def test_equal_images_share_a_slice_until_a_constant_or_an_operand_order_differs
     scale, subtract = (outlined.dispatches(ir.parse(witness(design, *row, 32)))[0].function
                        for row in (("scale", "multiply"), ("subtract", "subtract")))
 
-    def slices(factor=1.125, swap=False):
+    def slices(factor=0x3f90, swap=False):
         """Two images of a scale and a subtraction. Names, sites, and provenance always differ between them."""
         module = ir.parse(witness(design, "scale", "multiply", 32))
         block = ir.entry_function(module).body.block
@@ -295,14 +295,15 @@ def test_equal_images_share_a_slice_until_a_constant_or_an_operand_order_differs
         for image in range(2):
             for step in (scale, subtract):
                 function = step.clone()
-                function.sym_name = name = builtin.StringAttr(f"image_{image}_{step.sym_name.data}")
+                function.sym_name = name = builtin.StringAttr(f"image_{image}_{'scale' if step is scale else 'subtract'}")
                 function.attributes[outlined.PLACEMENT] = builtin.DictionaryAttr(
                     {**function.attributes[outlined.PLACEMENT].data, "sites": builtin.ArrayAttr([name])})
                 for op in function.walk():
                     if op.name == "linalg.generic":
                         op.attributes["prov.original_sites"] = builtin.ArrayAttr([name])
-                    elif op.name == "arith.constant" and step is scale and image:
-                        op.value = builtin.FloatAttr(factor, builtin.bf16)
+                if step is scale and image:
+                    literal = next(op for op in function.walk() if op.name == "arith.constant")
+                    literal.value = builtin.IntegerAttr(factor, builtin.i16)
                 module.body.block.add_op(function)
                 operands = [value] if step is scale else [value, call.operands[0]][::-1 if swap and image else 1]
                 call = func.CallOp(name.data, operands, [value.type])
@@ -314,7 +315,7 @@ def test_equal_images_share_a_slice_until_a_constant_or_an_operand_order_differs
     equal = slices()
     assert equal["first"] == equal["second"] and "prov." not in equal["first"]
     outlined.verify(ir.parse(equal["first"]), [design])
-    for planted in (slices(factor=1.25), slices(swap=True)):
+    for planted in (slices(factor=0x3fa0), slices(swap=True)):
         assert planted["first"] == equal["first"] != planted["second"]
 
 
