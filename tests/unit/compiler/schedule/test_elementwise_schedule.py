@@ -1161,11 +1161,135 @@ def test_live_pack_keeps_an_exponent_the_host_rebuilt():
 
 
 @pytest.mark.parametrize(("operation", "scale"), [
-    ("scaled_e4m3_rne", 127), ("clear_negative_bf16", None), ("finite_peak_exponent", None), ("row_max_total", None)])
-def test_only_the_live_pack_takes_an_exponent_operand(operation, scale):
+    ("scaled_e4m3_rne", 127), ("clear_negative_bf16", None), ("row_max_total", None)])
+def test_only_the_live_pack_and_the_peak_exponent_take_an_exponent_operand(operation, scale):
     from merlin.compiler.interface import InterfaceError
 
     tile = builtin.TensorType(builtin.bf16, (32, 32))
-    block = Block(arg_types=[tile, builtin.TensorType(builtin.i32, (1, 1))])
-    with pytest.raises(InterfaceError, match="only the live E4M3 conversion takes an exponent"):
+    block = Block(arg_types=[tile, builtin.TensorType(builtin.i32, (1, 1)), builtin.TensorType(builtin.i32, (1, 2))])
+    with pytest.raises(InterfaceError, match="take an exponent operand"):
         emit(block.args[0], operation, scale_code=scale, exponent=block.args[1])
+    for seed in (block.args[0], block.args[2]):
+        with pytest.raises(InterfaceError, match="seed is one signed tile exponent"):
+            emit(block.args[0], "finite_peak_exponent", exponent=seed)
+
+
+def _expected_peak(tile):
+    """An independent reading of the largest finite word through float32."""
+    magnitude = (tile & 0x7fff).astype(np.uint32)
+    finite = magnitude[(magnitude < 0x7f80) & (magnitude > 0)]
+    return int(np.frexp((finite.max() << 16).view(np.float32))[1]) - 1 if finite.size else -1 << 31
+
+
+def _peak_chain(design, count, *, seeded):
+    """The exponents of `count` tiles, each seeded with the one before it, and optionally a seed for the first."""
+    tile = design.software["configuration"]["tile"]
+    cell = builtin.TensorType(builtin.i32, (1, 1))
+    inputs = [builtin.TensorType(builtin.bf16, (tile, tile))] * count + [cell] * seeded
+    body = func.FuncOp("forward", (inputs, [cell] * count))
+    ops, results, last = [], [], body.args[count] if seeded else None
+    for source in body.args[:count]:
+        least, peak = emit(source, "finite_peak_exponent", exponent=last)
+        ops += [least, peak] if least is not None else [peak]
+        last = peak.results[0]
+        results.append(last)
+    body.body.block.add_ops([*ops, func.ReturnOp(*results)])
+    return FrontendProgram.from_prepared_ir("peaks", ir.print_generic(builtin.ModuleOp([body])))
+
+
+def _place(source, design):
+    from types import SimpleNamespace
+
+    capability = SimpleNamespace(accepts=("dispatch_elementwise",), dispatch_schedules=())
+    return lower_prepared(source, [design], {"schema": "merlin.plan", "placement": {"automatic": {}}}, outlined=True,
+                          supports_region=lambda region: forms.supports_region(capability, region))
+
+
+def test_seeded_peak_exponents_chain_to_the_common_maximum():
+    design = load_design(ATLAS)
+    side = design.software["configuration"]["tile"]
+    source = _peak_chain(design, 3, seeded=False)
+    lowered = _place(source, design)
+    assert lowered.placement["dispatches"] == 3
+    placed = ir.parse(lowered.text)
+    rows = outlined.dispatches(placed)
+    assert [row.mapping for row in rows] == ["peak_exponent"] * 3
+    # Only the first lane starts from the least i32. Each later one reads the exponent before it.
+    assert [len(row.function.function_type.inputs) for row in rows] == [1, 2, 2]
+    tiles = _peak_tiles(side)
+    held = set()
+    for n in range(len(tiles)):
+        chain = [tiles[(n + step) % len(tiles)] for step in (0, 7, 3)]
+        own = [_expected_peak(tile) for tile in chain]
+        expected = [max(own[:k + 1]) for k in range(3)]
+        held.update(zip(own, expected))
+        for module in (source.module, placed):
+            exponents = evaluate(module, [tile.view(storage_dtype("bf16")) for tile in chain])
+            assert [e.tolist() for e in exponents] == [[[value]] for value in expected]
+    # A later tile raised the maximum, kept it, and an absent tile left it alone.
+    assert any(a > b for a, b in held) is False and any(a < b for a, b in held) and any(a == b for a, b in held)
+    assert any(a == -1 << 31 < b for a, b in held)
+
+
+def test_peak_exponent_takes_a_seed_of_either_sign_on_tiles_that_hold_every_bf16_word():
+    design = load_design(ATLAS)
+    side = design.software["configuration"]["tile"]
+    source = _peak_chain(design, 1, seeded=True)
+    lowered = _place(source, design)
+    assert lowered.placement["dispatches"] == 1
+    placed = ir.parse(lowered.text)
+    # Every BF16 word, 1,024 to a tile, each tile holding one binade or one kind of absent word.
+    words = np.arange(65536, dtype=np.uint16).reshape(-1, side, side)
+    words = np.concatenate([words, np.zeros((1, side, side), np.uint16), np.full((1, side, side), 0xffc1, np.uint16)])
+    seen = set()
+    for index, tile in enumerate(words):
+        own = _expected_peak(tile)
+        seeds = [-1 << 31, own - 1, own, own + 1, (2 ** 31 - 1, -200, -1, 0, 1, 127)[index % 6]]
+        for seed in (s for s in seeds if -1 << 31 <= s < 1 << 31):
+            for module in (source.module, placed) if index % 8 == 0 else (placed,):
+                result, = evaluate(module, [tile.view(storage_dtype("bf16")), np.array([[seed]], np.int32)])
+                assert result.tolist() == [[max(seed, own)]]
+            seen.add((seed < 0, seed > own, own == -1 << 31))
+    assert len(seen) == 7  # an absent tile has no smaller seed
+
+
+@pytest.mark.parametrize("wrong", ["minimum", "bias", "no seed"])
+def test_a_wrong_seeded_peak_exponent_is_refused(wrong):
+    from merlin.compiler.interface import InterfaceError
+    from merlin.compiler.interface.unary import match
+
+    design = load_design(ATLAS)
+    side = design.software["configuration"]["tile"]
+    tile, cell = builtin.TensorType(builtin.bf16, (side, side)), builtin.TensorType(builtin.i32, (1, 1))
+
+    def body():
+        block = Block(arg_types=[tile, cell])
+        _, peak = emit(block.args[0], "finite_peak_exponent", exponent=block.args[1])
+        block.add_ops([peak, func.ReturnOp(peak.results[0])])
+        return block, peak
+
+    block, peak = body()
+    assert match(block, "finite_peak_exponent").rounding == "exact"
+    values = [np.full((side, side), 0x4000, np.uint16).view(storage_dtype("bf16")), np.array([[-5]], np.int32)]
+    good, = evaluate(builtin.ModuleOp([func.FuncOp("f", ([tile, cell], [cell]), Region(block))]), values)
+    assert good.tolist() == [[1]]  # 2.0 lies above the seed
+    block, peak = body()
+    inner = peak.body.block
+    if wrong == "minimum":
+        old = next(op for op in inner.ops if isinstance(op, arith.MaxSIOp))
+        Rewriter.replace_op(old, arith.MinSIOp(*old.operands))
+    elif wrong == "bias":
+        old = next(op for op in inner.ops if isinstance(op, arith.ConstantOp) and op.value.value.data == 127)
+        old.properties["value"] = builtin.IntegerAttr(126, builtin.i32)
+    else:
+        # The seed is an argument that the reduction no longer starts from.
+        least, plain = emit(block.args[0], "finite_peak_exponent")
+        block.insert_ops_before([least, plain], peak)
+        block.last_op.operands = [plain.results[0]]
+        block.erase_op(peak)
+    with pytest.raises(InterfaceError):
+        match(block, "finite_peak_exponent")
+    if wrong in ("minimum", "bias"):
+        # The wrong lane also computes a different exponent, so the refusal is not only about its spelling.
+        bad, = evaluate(builtin.ModuleOp([func.FuncOp("f", ([tile, cell], [cell]), Region(block))]), values)
+        assert bad.tolist() != good.tolist()

@@ -72,9 +72,14 @@ def _pack(b, lane, scale):
     return e(arith.BitcastOp, e(arith.TruncIOp, code, i8), RESULTS["scaled_e4m3_rne"])
 
 
-def _peak_exponent(source):
-    """Reduce a tile to floor(log2) of its largest finite magnitude, or the least i32 if it has none."""
+def _peak_exponent(source, seed=None):
+    """Reduce a tile to floor(log2) of its largest finite magnitude, or the least i32 if it has none.
+
+    A seed starts the reduction in place of the least i32, so a chain of tiles returns their common maximum.
+    """
     result = TensorType(i32, (1, 1))
+    if seed is not None and seed.type != result:
+        raise InterfaceError("a peak exponent seed is one signed tile exponent")
     least = arith.ConstantOp(builtin.DenseIntOrFPElementsAttr(result, builtin.BytesAttr(b"\0\0\0\x80")))
     block = Block(arg_types=[bf16, i32])
     b = Scalar(block)
@@ -88,8 +93,9 @@ def _peak_exponent(source):
     value = e(arith.SelectOp, absent, c(-1 << 31), value)
     block.add_op(YieldOp(e(arith.MaxSIOp, block.args[1], value)))
     maps = [AffineMapAttr(AffineMap.identity(2)), AffineMapAttr(AffineMap.from_callable(lambda i, j: (0, 0)))]
-    return least, GenericOp([source], [least.result], Region(block), maps,
-                            [IteratorTypeAttr.reduction()] * 2, [result])
+    return None if seed is not None else least, GenericOp(
+        [source], [least.result if seed is None else seed], Region(block), maps,
+        [IteratorTypeAttr.reduction()] * 2, [result])
 
 
 def _row(source, operation, nan):
@@ -134,8 +140,8 @@ def emit(source, operation, *, scale_code=None, table=None, exponent=None, nan=N
     if len(shape) != 2 or min(shape) <= 0 or not isinstance(source.type.encoding, builtin.NoneAttr):
         raise InterfaceError("unary mapping requires a static rank-two tile")
     live = operation == "exponent_scaled_e4m3_rne"
-    if exponent is not None and not live:
-        raise InterfaceError("only the live E4M3 conversion takes an exponent operand")
+    if exponent is not None and not live and operation != "finite_peak_exponent":
+        raise InterfaceError("only the live E4M3 conversion and the peak exponent take an exponent operand")
     if table_operation(operation):
         if not isinstance(table, bytes) or len(table) != 131072 or scale_code is not None:
             raise InterfaceError("named unary operation needs all BF16 reference words")
@@ -155,7 +161,7 @@ def emit(source, operation, *, scale_code=None, table=None, exponent=None, nan=N
     if operation in ROWS and scale_code is None:
         return _row(source, operation, nan)
     if operation == "finite_peak_exponent" and scale_code is None:
-        return _peak_exponent(source)
+        return _peak_exponent(source, exponent)
     if operation == "scaled_e4m3_rne":
         if type(scale_code) is not int or not 0 <= scale_code <= 255:
             raise InterfaceError("scaled E4M3 conversion requires an explicit E8M0 byte")
@@ -190,13 +196,14 @@ def _body(types, operation, scale, table=None, nan=None):
     block = Block(arg_types=types)
     exponent = block.args[1] if len(block.args) > 1 else None
     empty, op = emit(block.args[0], operation, scale_code=scale, table=table, exponent=exponent, nan=nan)
-    block.add_ops((empty, op, func.ReturnOp(op.results[0])))
+    block.add_ops((*[empty] * (empty is not None), op, func.ReturnOp(op.results[0])))
     return block
 
 
 def match(block, operation):
     """Check the complete typed computation, allowing only provenance differences."""
-    if (len(block.args) != 1 + (operation == "exponent_scaled_e4m3_rne") or not isinstance(block.last_op, func.ReturnOp)
+    exponents = {"exponent_scaled_e4m3_rne": (1,), "finite_peak_exponent": (0, 1)}.get(operation, (0,))
+    if (len(block.args) - 1 not in exponents or not isinstance(block.last_op, func.ReturnOp)
             or len(block.last_op.operands) != 1):
         raise InterfaceError("expected a single-input single-result unary body")
     from merlin.compiler.interface.elementwise import lane_graph, nan_words
