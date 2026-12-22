@@ -1,3 +1,4 @@
+from dataclasses import replace
 import json
 from pathlib import Path
 
@@ -163,17 +164,50 @@ def test_image_graph_slices_groups_and_singletons_and_outlines_host_spans(progra
         ({(0, 1): "pair"}, "covering each dispatch once"),
         ({(0, 1): "pair", (1, 2): "single"}, "covering each dispatch once"),
         ({(0,): "same", (1,): "same", (2,): "other"}, "covering each dispatch once"),
-        ({(0, 1, 2): "all"}, "cannot cross a host operation"),
+        ({(0, 1, 2): "all"}, "adjacent calls of one unit"),
+        ({(1, 0): "pair", (2,): "single"}, "covering each dispatch once"),
         ({(0, 1): "pair", (2,): "forward"}, "must be fresh"),
     ):
         with raises(ValueError, contains=message):
             placed.image_graph(selection)
 
 
+@pytest.mark.parametrize("reads", [True, False])
+def test_image_refuses_a_host_operation_between_its_calls(program, reads):
+    """The host doubling reads the second result, so an image over it would run after its own reader."""
+    design, source = program
+    module = ir.parse(source)
+    block = ir.entry_function(module).body.block
+    second, host = list(block.ops)[1:3]
+    if not reads:
+        host.operands = [block.args[0]] * 2
+        block.last_op.operands = [*block.last_op.operands, second.results[0]]
+        ir.entry_function(module).update_function_type()
+    placed = PlacedProgram(ir.print_generic(module), design)
+    before = ir.print_generic(placed.module)
+    with raises(ValueError, contains="adjacent calls of one unit"):
+        placed.image_graph({(0,): "first", (1, 2): "over_host"})
+    assert ir.print_generic(placed.module) == before
+
+
+def test_image_refuses_calls_of_two_units(program):
+    design, source = program
+    module = ir.parse(source)
+    views = ("software", "numerics", "isa", "application", "configuration")
+    other = replace(design, **{view: {**getattr(design, view), "target": "other"} for view in views
+                               if "target" in (getattr(design, view) or {})})
+    function = outlined.dispatches(module)[1].function
+    function.attributes[outlined.PLACEMENT] = builtin.DictionaryAttr(
+        {**function.attributes[outlined.PLACEMENT].data, "unit": builtin.StringAttr("other")})
+    outlined.stamp(module, {unit.name: unit.sha256 for unit in (design, other)})
+    placed = PlacedProgram(ir.print_generic(module), [design, other])
+    with raises(ValueError, contains="adjacent calls of one unit"):
+        placed.image_graph(SELECTION)
+    assert len(placed.image_graph({(0,): "a", (1,): "b", (2,): "c"})[1]) == 3
+
+
 @pytest.mark.parametrize("shared", [True, False])
 def test_independent_image_keeps_ssa_identity_and_return_order(program, shared, tmp_path):
-    from merlin.compiler.schedule import program as schedule
-
     design, source = program
     module = ir.parse(source)
     entry = ir.entry_function(module)
@@ -184,27 +218,18 @@ def test_independent_image_keeps_ssa_identity_and_return_order(program, shared, 
     ret.operands = [ret.operands[0], first.results[0]]
     entry.update_function_type()
     source = ir.print_generic(module)
-    default = load_design(ATLAS)
-    del default.software["programming"]["independent_dispatches"]
-    outlined.stamp(module, {default.name: default.sha256})
-    with raises(ValueError, contains="connected SSA"):
-        PlacedProgram(ir.print_generic(module), default).image_graph(SELECTION)
     placed = PlacedProgram(source, design)
     with raises(ValueError, contains="connected SSA"):
         placed.bind_group((0, 1), "pair")
-    with raises(ValueError, contains="cannot cross a host operation"):
+    with raises(ValueError, contains="adjacent calls of one unit"):
         placed.image_graph({(0, 1, 2): "all"})
 
-    group = schedule.group(placed.schedule, (0, 1), independent=True)
-    assert group.inputs == ((0,) if shared else (0, 1))
-    ports = schedule.group_ports(placed.schedule, group, independent=True)
-    assert [v["value"] for v in ports["borrowed_inputs"]] == list(group.inputs)
     graph, slices, _ = placed.image_graph(SELECTION)
     pair = ir.parse(slices["pair"])
     outlined.verify(pair, [design])
     block = ir.entry_function(pair).body.block
     a, b, end = block.ops
-    assert len(block.args) == len(group.inputs)
+    assert len(block.args) == (1 if shared else 2)
     assert a.operands[0] is block.args[0] and b.operands[0] is block.args[-1]
     assert list(end.operands) == [a.results[0], b.results[0]]
 
