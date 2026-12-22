@@ -1,4 +1,4 @@
-import ctypes
+import re
 import shutil
 import subprocess
 
@@ -6,7 +6,8 @@ import pytest
 
 from tests.assertions import raises
 
-from merlin.runtime.abi import Param, signature
+from merlin.runtime.abi import POINTER_LIST_ABI, Param, signature
+from merlin.runtime.artifact import link_input
 from merlin.runtime.graph import link_regions
 from merlin.runtime.static import HOST_TEMPORARY_ALIGNMENT, static_driver
 
@@ -43,18 +44,21 @@ def test_static_driver_compiles_native_prototypes_and_empty_slots(tmp_path, size
     subprocess.run([cc, "-std=c11", "-pedantic-errors", "-fsyntax-only", source], check=True)
 
 
-def test_pointer_lists_stay_out_of_the_host_stack(tmp_path):
-    """One callback splits an input into 768 tiles, and one maps them to 1,536 results, 2,304 pointers in one call."""
+@pytest.mark.parametrize("target", ["device", "host"])
+def test_pointer_lists_stay_out_of_the_host_stack(tmp_path, target):
+    """One callback splits an input into 768 tiles, and one region maps them to 1,536 results, 2,304 pointers in one call."""
     cc = shutil.which("gcc")
     if cc is None:
         pytest.skip("GCC is required for -fstack-usage")
     tiles = [f"tile{i}" for i in range(768)]
     results = [f"result{i}" for i in range(1536)]
-    regions = [dict(target="device", inputs=["input"], outputs=tiles), dict(target="device", inputs=tiles, outputs=results)]
+    regions = [dict(target="device", inputs=["input"], outputs=tiles), dict(target=target, inputs=tiles, outputs=results)]
     graph = link_regions(regions, ["result0"], lambda _: None, inputs=["input"])
     types = {slot: Param(slot, "i32", (4,)) for slot in ("input", *tiles, *results)}
+    params = [Param(slot, "i32", (4,), output=slot in results) for slot in (*tiles, *results)]
     driver = static_driver(graph, inputs=["input"], returns=["result0"], types=types,
-                           entries=[("split", None), ("map", None)])
+                           entries=[("split", None), ("map", params if target == "host" else None)],
+                           pointer_lists=True)
     source = tmp_path / "driver.c"
     source.write_text(driver.source.replace("static int merlin_forward(", "int merlin_forward("))
     subprocess.run([cc, "-std=c11", "-Os", "-ffunction-sections", "-fdata-sections", "-fstack-usage", "-c", source],
@@ -264,3 +268,140 @@ int main(void) {
     binary = tmp_path / "driver"
     subprocess.run([cc, "-std=c11", "-pedantic-errors", "-O2", source, *objects, "-o", binary], check=True)
     subprocess.run([binary], check=True, timeout=30)
+
+
+@pytest.mark.parametrize(("recorded", "asked"), [(POINTER_LIST_ABI, "merlin.c"), ("merlin.c", POINTER_LIST_ABI)])
+def test_a_region_links_only_as_the_abi_it_records(tmp_path, recorded, asked):
+    with raises(ValueError, contains=(f"must declare abi {asked}",)):
+        link_input(tmp_path, {"abi": recorded, "stages": [{"level": "llvm", "ir": "host.llvm.mlir"}]},
+                   parameter_count=2, abi=asked)
+
+
+def _tools():
+    from merlin.infra.toolchains import ToolNotFound
+    from merlin.runtime.artifact import llvm_tool
+
+    try:
+        return {name: llvm_tool(name) for name in ("mlir-opt", "mlir-translate", "llc", "llvm-objcopy", "llvm-readobj")}
+    except ToolNotFound as error:
+        pytest.skip(str(error))
+
+
+def _compile_buffers(directory, text, profile, *, listed):
+    """Compile bufferized IR in one of the two forms. Return the object and the bytes of its temporary storage."""
+    import json
+
+    from xdsl.dialects.memref import MemRef
+
+    from merlin.compiler.frontend import ir
+    from merlin.runtime.host_phase import compile_host, list_pointers, place_host_temporaries
+
+    directory.mkdir()
+    module = ir.parse(text, dialects=(MemRef,))
+    function = ir.entry_function(module)
+    if listed:
+        list_pointers(function)
+    temporary = place_host_temporaries(function)
+    module.verify()
+    (directory / "host.mlir").write_text(ir.print_generic(module))
+    abi = POINTER_LIST_ABI if listed else "merlin.c"
+    artifact = compile_host(directory / "host.mlir", directory, len(function.body.block.args), 60, profile=profile, abi=abi)
+    assert json.loads((directory / "compile.json").read_text())["abi"] == abi
+    return artifact, temporary
+
+
+def test_a_region_loads_each_pointer_where_it_uses_it(tmp_path):
+    """With all loads at the entry, the compiler spills the 512 pointers of these 256 copies."""
+    from merlin.runtime.host_phase import HostProfile
+
+    tools, count = _tools(), 256
+    arguments = ", ".join(f"%{name}{i}: memref<4xf32>" for name in "xy" for i in range(count))
+    copies = "\n".join(f"linalg.copy ins(%x{i} : memref<4xf32>) outs(%y{i} : memref<4xf32>)" for i in range(count))
+    text = f"func.func @forward({arguments}) {{\n{copies}\nfunc.return\n}}"
+    # The default target is RV64.
+    artifact, _ = _compile_buffers(tmp_path / "region", text, HostProfile(object_flags=("-stack-size-section",)), listed=True)
+    sizes = subprocess.check_output([tools["llvm-readobj"], "--stack-sizes", artifact], text=True)
+    frame, = re.findall(r"Size: (0x[0-9a-fA-F]+)", sizes)
+    assert int(frame, 16) < 512
+
+
+_BUFFERS = """
+func.func @forward(%x: memref<4xf32>, %w: memref<4xf32>, %a: memref<4xf32>, %none: memref<0xf32>,
+                   %y: memref<4xf32>, %z: memref<4xf32>) {
+  %c0 = arith.constant 0 : index
+  %c1 = arith.constant 1 : index
+  %c4 = arith.constant 4 : index
+  %t = memref.alloc() : memref<4xf32>
+  scf.for %i = %c0 to %c4 step %c1 {
+    %l = memref.load %x[%i] : memref<4xf32>
+    %r = memref.load %a[%i] : memref<4xf32>
+    %d = arith.subf %l, %r : f32
+    memref.store %d, %t[%i] : memref<4xf32>
+  }
+  scf.for %i = %c0 to %c4 step %c1 {
+    %l = memref.load %t[%i] : memref<4xf32>
+    %r = memref.load %w[%i] : memref<4xf32>
+    %d = arith.divf %l, %r : f32
+    memref.store %d, %y[%i] : memref<4xf32>
+    memref.store %l, %z[%i] : memref<4xf32>
+  }
+  func.return
+}
+"""
+
+
+def test_both_forms_of_a_region_compute_the_same_bytes(tmp_path):
+    """The list holds a public input, a constant, a workspace slot, and an empty slot, beside a temporary."""
+    from merlin.runtime.host_phase import HostProfile
+    from merlin.runtime.native import rename_phase
+
+    cc = shutil.which("cc")
+    if cc is None:
+        pytest.skip("C compiler is required")
+    tools = _tools()
+    profile = HostProfile(target_triple=subprocess.check_output([cc, "-dumpmachine"], text=True).strip())
+    regions = [dict(target="device", inputs=["x"], outputs=["a", "none"]),
+               dict(target="host", inputs=["x", "w", "a", "none"], outputs=["y", "z"])]
+    graph = link_regions(regions, ["y", "z"], lambda _: None, inputs=["x", "w"])
+    types = {slot: Param(slot, "f32", (0 if slot == "none" else 4,)) for slot in ("x", "w", "a", "none", "y", "z")}
+    params = [Param(slot, *(types[slot].element, types[slot].shape), output=slot in "yz")
+              for slot in ("x", "w", "a", "none", "y", "z")]
+
+    def build(name, source, artifact, capacity):
+        (tmp_path / f"{name}.c").write_text(source + f"""
+#include <stdio.h>
+int make(void *context, const void *const *inputs, void *const *outputs) {{
+    const float *x = inputs[0];
+    float *a = outputs[0];
+    for (int i = 0; i < 4; ++i) a[i] = 3 * x[i] + 1;
+    return !outputs[1];
+}}
+int main(void) {{
+    static const float x[4] = {{-2.0f, 0.5f, 3.0f, 7.0f}}, w[4] = {{3.0f, -7.0f, 11.0f, 0.1f}};
+    float out[2][4];
+    const void *inputs[] = {{x, w}};
+    void *outputs[] = {{out[0], out[1]}};
+    _Alignas(64) static unsigned char workspace[{capacity}];
+    if (merlin_forward(NULL, inputs, outputs, workspace, {capacity - 1}) != -1) return 1;
+    if (merlin_forward(NULL, inputs, outputs, workspace, {capacity})) return 2;
+    return fwrite(out, sizeof out, 1, stdout) != 1;
+}}
+""")
+        subprocess.run([cc, "-std=c11", "-O2", tmp_path / f"{name}.c", artifact, "-o", tmp_path / name], check=True)
+        return subprocess.check_output([tmp_path / name], timeout=30)
+
+    outputs = {}
+    for name, listed in (("typed", False), ("listed", True)):
+        artifact, temporary = _compile_buffers(tmp_path / f"{name}-region", _BUFFERS, profile, listed=listed)
+        assert temporary == 16
+        artifact = rename_phase(artifact, tmp_path / f"{name}-region", "phase", tools["llvm-objcopy"])
+        driver = static_driver(graph, inputs=["x", "w"], returns=["y", "z"], types=types,
+                               entries=[("make", None), ("phase", params)], host_temporaries={"phase": temporary},
+                               pointer_lists=listed)
+        outputs[name] = build(name, driver.source, artifact, driver.workspace_bytes)
+    assert outputs["listed"] == outputs["typed"]
+
+    # Two swapped entries of the region's table, the input and the constant, must show in the bytes.
+    assert driver.source.count("{1u, 3u, ") == 1
+    swapped = build("swapped", driver.source.replace("{1u, 3u, ", "{3u, 1u, "), artifact, driver.workspace_bytes)
+    assert swapped != outputs["typed"]

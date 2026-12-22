@@ -18,11 +18,14 @@ class StaticDriver:
     workspace_bytes: int
 
 
-def static_driver(graph, *, inputs, returns, types, entries, host_temporaries=None):
+def static_driver(graph, *, inputs, returns, types, entries, host_temporaries=None, pointer_lists=False):
     """Emit calls and allocate scratch using the linked graph's release schedule.
 
     A callback must finish with its two pointer lists before it returns. The lists of all calls share one place in
     the workspace, so the stack does not hold them.
+
+    With ``pointer_lists``, host regions take such a list too and need POINTER_LIST_ABI. Otherwise they are merlin.c
+    functions with one C argument for each pointer. ``link_input`` refuses an object of the other ABI.
     """
     slots = {slot: 2 * i + 1 for i, slot in enumerate(inputs)}
     host_temporaries = host_temporaries or {}
@@ -52,29 +55,34 @@ def static_driver(graph, *, inputs, returns, types, entries, host_temporaries=No
                 free.remove(block)
             frames[slot] = block
             slots[slot] = block[0]
+        table = [slots[slot] for slot in (*step.inputs, *step.outputs)]
+        if table and (native is None or pointer_lists):
+            list_length = max(list_length, len(table))
+            calls.append(f"  {{ static const uint32_t table[] = {{{', '.join(f'{value}u' for value in table)}}};\n"
+                         f"    merlin_list(list, table, {len(table)}u, inputs, scratch); }}")
         if native is not None:
             native = tuple(native)
             expected = [(types[slot].element, types[slot].shape, False) for slot in step.inputs]
             expected += [(types[slot].element, types[slot].shape, True) for slot in step.outputs]
             if [(param.element, param.shape, param.output) for param in native] != expected:
                 raise ValueError(f"{entry}: native signature differs from the ordered graph slots")
-            pointers = [f"(const void *)({pointer(slot)})" for slot in step.inputs]
-            pointers += [f"(void *)({pointer(slot)})" for slot in step.outputs]
-            if size := host_temporaries.get(entry):
-                native = (*native, Param("temporary", "i8", (size,), output=True))
-                pointers.append("host_temporary")
-            declarations.append(prototype(native, named=False).replace("forward(", f"{entry}(", 1) + ";")
-            calls.append(f"  {entry}({', '.join(pointers)});")
+            size = host_temporaries.get(entry)
+            if pointer_lists:
+                declarations.append('_Static_assert(sizeof(void *) == 8, "a region reads its list as 64-bit pointers");')
+                declarations.append(f"void {entry}(void *, void *const *{', void *' if size else ''});")
+                calls.append(f"  {entry}(NULL, {'list' if table else 'NULL'}{', host_temporary' if size else ''});")
+            else:
+                pointers = [f"(const void *)({pointer(slot)})" for slot in step.inputs]
+                pointers += [f"(void *)({pointer(slot)})" for slot in step.outputs]
+                if size:
+                    native = (*native, Param("temporary", "i8", (size,), output=True))
+                    pointers.append("host_temporary")
+                declarations.append(prototype(native, named=False).replace("forward(", f"{entry}(", 1) + ";")
+                calls.append(f"  {entry}({', '.join(pointers)});")
         else:
             has_callbacks = True
-            table = [slots[slot] for slot in (*step.inputs, *step.outputs)]
-            list_length = max(list_length, len(table))
             declarations.append(f"int {entry}(void *, const void *const *, void *const *);")
-            lists = "NULL, NULL"
-            if table:
-                lists = f"(const void *const *)list, list + {len(step.inputs)}"
-                calls.append(f"  {{ static const uint32_t table[] = {{{', '.join(f'{value}u' for value in table)}}};\n"
-                             f"    merlin_list(list, table, {len(table)}u, inputs, scratch); }}")
+            lists = f"(const void *const *)list, list + {len(step.inputs)}" if table else "NULL, NULL"
             calls.append(f"  if ((status = {entry}(context, {lists}))) return status;")
         for slot in step.release:
             if slot in frames:
