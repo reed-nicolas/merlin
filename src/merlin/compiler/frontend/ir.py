@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import io
 from collections import Counter
+from hashlib import sha256
 from typing import Any
 
 from xdsl.context import Context
@@ -25,7 +26,7 @@ from xdsl.printer import Printer
 from xdsl.traits import SymbolTable
 from xdsl.utils.symbol_table import SymbolTableCollection
 
-from merlin.common.xdsl_parse import parse_module
+from merlin.common.xdsl_parse import IR_LOCK, parse_module
 
 
 def context(*, dialects: tuple[Dialect, ...] = ()) -> Context:
@@ -35,8 +36,22 @@ def context(*, dialects: tuple[Dialect, ...] = ()) -> Context:
     return ctx
 
 
+_KEPT: dict[tuple, ModuleOp] = {}  # the last two programs that were read, oldest first
+
+
 def parse(text: str, *, dialects: tuple[Dialect, ...] = ()) -> ModuleOp:
-    return parse_module(context(dialects=dialects), text)
+    """Read a module. A text that was read just before is not read again, and each caller gets its own copy."""
+    # Two dialects can share a name and differ in their operations.
+    key = (len(text), sha256(text.encode()).digest(),
+           *((dialect.name, *dialect.operations, *dialect.attributes) for dialect in dialects))
+    with IR_LOCK:
+        module = _KEPT.pop(key, None) or parse_module(context(dialects=dialects), text)
+        if any(size > 2 * len(text) for size, *_ in _KEPT):
+            return module  # The parts of a program do not displace the whole.
+        _KEPT[key] = module
+        if len(_KEPT) > 2:
+            del _KEPT[next(iter(_KEPT))]
+        return module.clone()
 
 
 def generic_form(text: str, *, timeout: float = 120) -> str:
