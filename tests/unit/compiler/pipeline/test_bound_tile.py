@@ -564,6 +564,34 @@ def test_shared_tiles_refuse_bad_calls_and_definitions():
     refuse(placement("sites", ArrayAttr([StringAttr("site")])), "one direct entry-block call site")
     refuse(placement("resident_results", DenseArrayBase.from_list(i64, [0])), "one direct entry-block call site")
     refuse(placement("kind", StringAttr("elementwise")), "one direct entry-block call site")
+    refuse(placement("retain", StringAttr("weight")), "one direct entry-block call site")
+    refuse(placement("schedule", StringAttr("direct_convolution")), "one direct entry-block call site")
+    refuse(lambda _module, first, *_: first.attributes.update(extra=first.callee), "one direct entry-block call site")
+
+
+def test_lowering_refuses_a_call_moved_to_another_live_tile(monkeypatch):
+    from merlin.compiler.interface.tiles import tile_op
+
+    design = load_design(Path(__file__).resolve().parents[4] / "examples/designs/atlas/spec")
+    module = ir.parse(tile_program(design, "mxu0_matmul"))
+    block = ir.entry_function(module).body.block
+    tile, end = block.ops
+    block.insert_ops_before([tile.clone(), tile_op(design, "mxu1_matmul", block.args)], end)
+    recipe = {"schema": RECIPE_SET, "contracts": [reference_recipe(design, name) for name in ("mxu0_matmul", "mxu1_matmul")]}
+    prepared = FrontendProgram.from_prepared_ir("forward", ir.print_generic(module).replace(TILE, SOURCE))
+    assert lower_prepared(prepared, [design], tile_recipe=recipe).placement["dispatches"] == 3
+    place = outlined.materialize_tiles
+
+    def moved(module, *args, **kwargs):
+        tiles = place(module, *args, **kwargs)
+        first, second, third = (row.call for row in outlined.dispatches(module))
+        assert first.callee == second.callee != third.callee
+        first.callee = third.callee
+        return tiles
+
+    monkeypatch.setattr(outlined, "materialize_tiles", moved)
+    with raises(InterfaceError, contains="differ from the source tiles"):
+        lower_prepared(prepared, [design], tile_recipe=recipe)
 
 
 def test_connect_checks_every_descriptor_before_it_changes_a_shared_program():

@@ -104,7 +104,9 @@ Each placed program has a `program-schedule.mlir` alongside its
 the placed payload. Host steps preserve operation order, effects, and captured
 SSA values. A device step has a checked unit, mapping, and ordered argument and
 result ports. Every outlined device function has one lexical call site, except that equal
-bound tiles of an entry without control flow share one definition.
+bound tiles share one definition. Each call of a shared definition is directly
+in the entry block, never inside `scf.if` or `scf.for`. Placement shares
+definitions only when the entry has no such operation.
 
 Opt-in structured placement admits checked operations inside `scf.if` and
 eligible `scf.for` loops. New schedule artifacts use the same upstream SCF
