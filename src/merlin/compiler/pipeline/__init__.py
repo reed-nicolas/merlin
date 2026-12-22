@@ -254,7 +254,7 @@ def check(bundle_dir: Path, prepared: Any, normalized: Any, text: str, *, before
         outputs = [exact_words(a, b) for a, b in zip(before[0], after[0], strict=True)]
         against_golden = [exact_words(a, b) and exact_words(a, c)
                           for a, b, c in zip(golden.goldens, before[0], after[0], strict=True)]
-    read = read_conversions(prepared.prepared_text, dialects=prepared.dialects)
+    read = read_conversions(prepared.prepared_text, dialects=prepared.dialects) if before[1] else set()
     differing = sorted(k for k in read | (set(after[1]) & set(before[1]))
                        if k not in after[1] or not np.array_equal(before[1][k], after[1][k]))
     return {"ok": all(outputs) and not differing and (against_golden is None or all(against_golden)),

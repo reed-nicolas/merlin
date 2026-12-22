@@ -191,6 +191,26 @@ def test_pointwise_fusion_preserves_linalg_index_coordinates(source_map, consume
     assert _same_values(prepared, normalized, [np.arange(16, dtype=np.float32).reshape(4, 4)])
 
 
+@pytest.mark.parametrize("name", ["prov.int8_conversion", r'"prov\2Eint8_conversion"'])
+def test_a_lost_read_conversion_is_refused_under_any_spelling_of_its_name(monkeypatch, name):
+    from merlin.compiler import pipeline
+    from merlin.compiler.normalize import check as module
+
+    body = _pointwise("%a", "%x", "arith.negf", "neg", attrs="3 : i64") + "\n  return %a : tensor<4x4xf32>"
+    prepared = _program(body, "%x: tensor<4x4xf32>, %e: tensor<4x4xf32>", "tensor<4x4xf32>", ["input", "input"])
+    prepared.dialects = ()
+    kept = SimpleNamespace(text=prepared.prepared_text, bind=lambda arguments: arguments)
+    lost = SimpleNamespace(text=kept.text.replace("prov.int8_conversion", "prov.other"), bind=kept.bind)
+    assert lost.text != kept.text
+    prepared.prepared_text = kept.text.replace("prov.int8_conversion", name)
+    monkeypatch.setattr(module, "_arguments", lambda *_: [np.ones((4, 4), np.float32)] * 2)
+    for normalized, ok in ((kept, True), (lost, False)):
+        differing = [] if ok else [3]
+        first, second = check("", prepared, normalized), pipeline.check(Path(), prepared, normalized, normalized.text)
+        assert first["ok"] is second["ok"] is ok
+        assert first["differing_conversions"] == second["differing_conversions"] == differing
+
+
 @pytest.mark.parametrize("name", ["fp32", "attention-int8"])
 def test_fixture_programs_are_bit_exact(name):
     bundle = open_bundle(FIXTURES / name)
