@@ -224,6 +224,10 @@ def test_independent_image_keeps_ssa_identity_and_return_order(program, shared, 
     with raises(ValueError, contains="adjacent calls of one unit"):
         placed.image_graph({(0, 1, 2): "all"})
 
+    default = load_design(ATLAS)
+    del default.software["programming"]["image_capacity"]
+    outlined.stamp(module, {default.name: default.sha256})
+    assert PlacedProgram(ir.print_generic(module), default).image_graph(SELECTION)[1].keys() == {"pair", "single"}
     graph, slices, _ = placed.image_graph(SELECTION)
     pair = ir.parse(slices["pair"])
     outlined.verify(pair, [design])

@@ -7,14 +7,13 @@ from itertools import pairwise
 
 from xdsl.dialects import builtin, func
 from xdsl.ir import Block, Region
-from xdsl.rewriter import InsertPoint, Rewriter
+from xdsl.rewriter import Rewriter
 
 from merlin.compiler.frontend import ir
 from merlin.compiler.placement import outlined
 from merlin.compiler.schedule import program
 from merlin.contracts import Design
-from merlin.runtime.device_calls import bind_dispatch, bind_group as bind_group_calls
-from merlin.runtime.graph import assemble_regions
+from merlin.runtime.device_calls import bind_dispatch, bind_group as bind_group_calls, group_ports, typed_call
 from merlin.runtime.host_phase import outline_host
 
 
@@ -79,9 +78,11 @@ class PlacedProgram:
         self._bound.update(checked.indices)
         return checked
 
-    def image_ports(self, rows):
-        """Return external operands and escaping results in the unit's image ABI order."""
-        return _image_ports(rows)
+    @staticmethod
+    def image_ports(rows):
+        """Return external operands, each once, and escaping results in the unit's image ABI order."""
+        arguments, exported = group_ports([row.call for row in rows])
+        return list(dict.fromkeys(arguments)), exported
 
     def image_graph(self, selection: Mapping[tuple[int, ...], str]) -> tuple[str, dict[str, str], dict[str, str]]:
         """Return a typed call graph, its placed image slices, and its outlined host regions.
@@ -106,42 +107,21 @@ class PlacedProgram:
         taken = {op.sym_name.data for op in module.ops if isinstance(op, func.FuncOp)}
         if taken.intersection(symbols):
             raise ValueError("image symbols must be fresh")
-        declarations, slices, hosts, devices = [], {}, {}, set()
-
-        def call(symbol, inputs, outputs, before):
-            types = [value.type for value in inputs], [value.type for value in outputs]
-            declarations.append(func.FuncOp.external(symbol, *types))
-            site = func.CallOp(symbol, inputs, types[1])
-            Rewriter.insert_op(site, InsertPoint.before(before))
-            return site
-
+        slices, hosts = {}, {}
         for indices, symbol in ordered:
             members = [rows[index] for index in indices]
             if any(b.call.prev_op is not a.call or b.unit != a.unit for a, b in pairwise(members)):
                 raise ValueError("an image requires adjacent calls of one unit")
-            text, inputs, outputs = _typed_slice(module, members, entry.sym_name.data)
-            slices[symbol] = text
-            calls = {row.call for row in members}
-            devices.add(site := call(symbol, inputs, outputs, members[-1].call))
-            for old, new in zip(outputs, site.results, strict=True):
-                old.replace_uses_with_if(new, lambda use: use.operation not in calls)
-            for row in reversed(members):
-                Rewriter.erase_op(row.call)
+            slices[symbol], *ports = _typed_slice(module, members, entry.sym_name.data)
+            bind_group_calls(module, entry, [row.call for row in members], symbol, image_ports=ports)
         for function in dict.fromkeys(row.function for row in rows):
             Rewriter.erase_op(function)
+        if len(module.ops) != 1 + len(slices):
+            raise ValueError("an image graph supports only placed calls and host operations in its entry")
 
-        operations = list(block.ops)[:-1]
-        slots = {value: index for index, value in enumerate(block.args)}
-        commands = []
-        for key, op in enumerate(operations):
-            reads = [slots[value] for nested in op.walk() for value in nested.operands if value in slots]
-            writes = list(range(len(slots), len(slots) + len(op.results)))
-            slots.update(zip(op.results, writes, strict=True))
-            target = "device" if op in devices else "host"
-            commands.append({"key": key, "reads": reads, "writes": writes, "target": target})
-        values = list(slots)
-        returns = [slots[value] for value in block.last_op.operands]
-        for region in assemble_regions(commands, returns, inputs=range(len(block.args))):
+        devices = {op for op in block.ops if isinstance(op, func.CallOp)}
+        operations, values, _, _, regions = program.block_graph(block, block.args, devices, ())
+        for region in regions:
             if region["target"] == "device":
                 continue
             symbol = f"__merlin_host_{len(hosts)}"
@@ -150,18 +130,17 @@ class PlacedProgram:
             spans = [operations[key] for key in region["operations"]]
             inputs, outputs = ([values[slot] for slot in region[port]] for port in ("inputs", "outputs"))
             hosts[symbol] = outline_host(inputs, outputs, spans)
-            site = call(symbol, inputs, outputs, spans[0])
-            for slot, old, new in zip(region["outputs"], outputs, site.results, strict=True):
+            results = typed_call(module, spans[0], symbol, inputs, outputs)
+            for slot, old, new in zip(region["outputs"], outputs, results, strict=True):
                 old.replace_all_uses_with(new)
                 values[slot] = new
             for op in reversed(spans):
                 Rewriter.erase_op(op)
-        if any(op is not entry for op in module.ops):
-            raise ValueError("an image graph supports only placed calls and host operations in its entry")
         entry.detach()
-        graph = builtin.ModuleOp([*declarations, entry])
-        graph.verify()
-        return ir.print_generic(graph), slices, hosts
+        module.body.block.add_op(entry)
+        module.attributes.clear()
+        module.verify()
+        return ir.print_generic(module), slices, hosts
 
     def contracts(self) -> list[dict]:
         """Describe the checked dispatches for a compiler running in a separate sandbox."""
@@ -187,23 +166,13 @@ class PlacedProgram:
         return row
 
 
-def _image_ports(rows):
-    """Return external operands and escaping results in image ABI order."""
-    calls = {row.call for row in rows}
-    produced = [value for row in rows for value in row.call.results]
-    local = set(produced)
-    inputs = list(dict.fromkeys(value for row in rows for value in row.call.operands if value not in local))
-    outputs = [value for value in produced if not value.uses or any(use.operation not in calls for use in value.uses)]
-    return inputs, outputs
-
-
 def _typed_slice(module, rows, entry):
     """Return the calls of one image as placed MLIR with its call's ports.
 
     The text states only the computation, so equal images are equal text. Functions are named by
     call position, and source sites and provenance stay with the program.
     """
-    inputs, outputs = _image_ports(rows)
+    inputs, outputs = PlacedProgram.image_ports(rows)
     names = {}
     for index, row in enumerate(rows):
         names.setdefault(row.function, f"__merlin_dispatch_{index}")
