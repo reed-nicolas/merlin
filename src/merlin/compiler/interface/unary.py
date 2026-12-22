@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass
 from functools import reduce
+from itertools import product
 
 from xdsl.dialects import arith, builtin, func, math, tensor
 from xdsl.dialects.builtin import AffineMapAttr, Float8E4M3FNType, TensorType, bf16, f32, i8, i16, i32
@@ -27,6 +28,7 @@ class Unary:
     shape: tuple[int, ...]
     scale_code: int | None = None
     rounding: str = "nearest_even"
+    nan: int | None = None
 
 
 @dataclass(frozen=True)
@@ -90,7 +92,7 @@ def _peak_exponent(source):
                             [IteratorTypeAttr.reduction()] * 2, [result])
 
 
-def _row(source, operation):
+def _row(source, operation, nan):
     _, width = source.type.get_shape()
     if width & (width - 1):
         raise InterfaceError("expected a power-of-two row width")
@@ -103,8 +105,8 @@ def _row(source, operation):
         while len(level) > 1:
             level = [e(arith.AddfOp, x, y) for x, y in zip(level[::2], level[1::2], strict=True)]
         total, = level
-        nan = e(arith.CmpfOp, total, total, "uno")
-        value = e(arith.SelectOp, nan, e(arith.BitcastOp, b.constant(0x7fc0, i16), bf16),
+        invalid = e(arith.CmpfOp, total, total, "uno")
+        value = e(arith.SelectOp, invalid, e(arith.BitcastOp, b.constant(nan, i16), bf16),
                   e(arith.TruncFOp, total, bf16))
     else:
         shift, mask = b.constant(15, i16), b.constant(0x7fff, i16)
@@ -124,7 +126,7 @@ def _row(source, operation):
                             [IteratorTypeAttr.parallel()] * 2, [source.type])
 
 
-def emit(source, operation, *, scale_code=None, table=None, exponent=None):
+def emit(source, operation, *, scale_code=None, table=None, exponent=None, nan=None):
     """Build the admitted lane body with no target instructions."""
     if not isinstance(source.type, TensorType) or source.type.element_type != bf16:
         raise InterfaceError("unary mapping requires a BF16 tensor input")
@@ -151,7 +153,7 @@ def emit(source, operation, *, scale_code=None, table=None, exponent=None):
     if table is not None:
         raise InterfaceError("unexpected unary table")
     if operation in ROWS and scale_code is None:
-        return _row(source, operation)
+        return _row(source, operation, nan)
     if operation == "finite_peak_exponent" and scale_code is None:
         return _peak_exponent(source)
     if operation == "scaled_e4m3_rne":
@@ -184,10 +186,10 @@ def emit(source, operation, *, scale_code=None, table=None, exponent=None):
     return empty, generic
 
 
-def _body(types, operation, scale, table=None):
+def _body(types, operation, scale, table=None, nan=None):
     block = Block(arg_types=types)
     exponent = block.args[1] if len(block.args) > 1 else None
-    empty, op = emit(block.args[0], operation, scale_code=scale, table=table, exponent=exponent)
+    empty, op = emit(block.args[0], operation, scale_code=scale, table=table, exponent=exponent, nan=nan)
     block.add_ops((empty, op, func.ReturnOp(op.results[0])))
     return block
 
@@ -197,7 +199,7 @@ def match(block, operation):
     if (len(block.args) != 1 + (operation == "exponent_scaled_e4m3_rne") or not isinstance(block.last_op, func.ReturnOp)
             or len(block.last_op.operands) != 1):
         raise InterfaceError("expected a single-input single-result unary body")
-    from merlin.compiler.interface.elementwise import lane_graph
+    from merlin.compiler.interface.elementwise import lane_graph, nan_words
 
     typ = block.args[0].type
     # A row body holds at most five operations for each lane it reads.
@@ -215,13 +217,14 @@ def match(block, operation):
                       and isinstance(op.rhs.owner.value, builtin.IntegerAttr)]
     else:
         candidates = [None]
-    for scale in dict.fromkeys(candidates):
+    nans = nan_words(graph) if operation == "row_sum_f32_tree_broadcast" else [None]
+    for scale, nan in product(dict.fromkeys(candidates), nans):
         if scale is not None and not 0 <= scale <= 254:
             continue
-        expected = _body(block.arg_types, operation, scale)
+        expected = _body(block.arg_types, operation, scale, nan=nan)
         if ir.same_typed_graph(expected, graph):
             return Unary(operation, block.args[0].type.get_shape(), scale,
-                         "exact" if operation in EXACT else "nearest_even")
+                         "exact" if operation in EXACT else "nearest_even", nan)
     raise InterfaceError("unary body differs from its declared arithmetic")
 
 

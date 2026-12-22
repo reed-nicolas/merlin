@@ -14,7 +14,7 @@ from xdsl.rewriter import Rewriter
 from merlin.compiler.discovery import discover
 from merlin.compiler.frontend import FrontendProgram, ir
 from merlin.compiler.placement import PlacementError, outlined, place
-from merlin.compiler.interface.elementwise import witness
+from merlin.compiler.interface.elementwise import mapping, witness
 from merlin.compiler.interface.unary import emit
 from merlin.compiler.pipeline import lower_prepared
 from merlin.contracts import evaluate_scalar, load_design
@@ -83,7 +83,7 @@ def test_direct_scalar_instruction_binds_one_operation_and_a_full_tile(spec):
 
 @pytest.fixture
 def binary_spec(spec):
-    semantics = {"format": "bf16", "rounding": "truncate", "operations": ["add"]}
+    semantics = {"format": "bf16", "rounding": "truncate", "nan": 0x7fc0, "operations": ["add"]}
     mapping = {"semantics": "sum", "columns": 8, "max_rows": 2, "instruction": {"id": "VPU_EXEC"}}
     return replace(spec, numerics=spec.numerics | {"elementwise": {"sum": semantics}},
                    software=spec.software | {"elementwise_mappings": {"sum": mapping}})
@@ -91,12 +91,12 @@ def binary_spec(spec):
 
 @pytest.mark.parametrize("broadcast", [True, False])
 def test_truncating_add_preserves_both_inputs_and_rounds_in_f32(binary_spec, broadcast):
-    from merlin.compiler.interface.elementwise import emit_add
+    from merlin.compiler.interface.elementwise import emit_binary
 
     tile = builtin.TensorType(builtin.bf16, (2, 8))
     rhs = builtin.TensorType(builtin.bf16, (8,)) if broadcast else tile
     body = func.FuncOp("forward", ([tile, rhs], [tile]))
-    empty, add = emit_add(*body.args, rounding="truncate")
+    empty, add = emit_binary(binary_spec.numerics["elementwise"]["sum"], *body.args)
     body.body.block.add_ops([empty, add, func.ReturnOp(*add.results)])
     source = FrontendProgram.from_prepared_ir("sum", ir.print_generic(builtin.ModuleOp([body])))
     plan = {"schema": "merlin.plan", "placement": {"automatic": {}}}
@@ -120,7 +120,7 @@ def test_truncating_add_preserves_both_inputs_and_rounds_in_f32(binary_spec, bro
 
 
 def test_truncating_add_checks_the_rounding_and_row(binary_spec):
-    from merlin.compiler.interface.elementwise import emit_add
+    from merlin.compiler.interface.elementwise import emit_binary
 
     module = ir.parse(witness(binary_spec, "sum", "add", 2))
     dispatch, = outlined.dispatches(module)
@@ -137,10 +137,27 @@ def test_truncating_add_checks_the_rounding_and_row(binary_spec):
         outlined.verify(module, [binary_spec])
     wrong = Block(arg_types=[dispatch.block.args[0].type, builtin.TensorType(builtin.bf16, (2,))])
     with pytest.raises(ValueError, match="matching tile or row"):
-        emit_add(*wrong.args, rounding="truncate")
-    with pytest.raises(ValueError, match="rounding"):
-        replace(binary_spec, numerics=binary_spec.numerics | {"elementwise": {
-            "sum": binary_spec.numerics["elementwise"]["sum"] | {"operations": ["multiply"]}}})
+        emit_binary(binary_spec.numerics["elementwise"]["sum"], *wrong.args)
+
+def test_the_design_chooses_the_rounding_and_the_nan_word(binary_spec):
+    def design(**fields):
+        row = {"format": "bf16", "operations": ["add"], **fields}
+        return replace(binary_spec, numerics=binary_spec.numerics | {"elementwise": {"sum": row}})
+
+    # 1 + 3/512 lies above the midpoint of two BF16 words.
+    lanes = [np.full((2, 8), 0x3f80, np.uint16), np.array([0x3bc0, 0xffc1] * 4, np.uint16)]
+    lanes = [x.view(storage_dtype("bf16")) for x in lanes]
+    truncate, nearest = design(rounding="truncate", nan=0x7fc0), design(rounding="nearest_even", nan=0xffc0)
+    for chosen, other, words in ((truncate, nearest, [0x3f80, 0x7fc0]), (nearest, truncate, [0x3f81, 0xffc0])):
+        module = ir.parse(witness(chosen, "sum", "add", 2))
+        actual, = evaluate(module, lanes)
+        assert actual.view(np.uint16).ravel().tolist() == words * 8
+        with pytest.raises(ValueError):
+            mapping(other, "sum", outlined.dispatches(module)[0].elementwise())
+    for fields in ({"rounding": "truncate"}, {"rounding": "upward", "nan": 0x7fc0},
+                   {"rounding": "truncate", "nan": 0x7f80}, {"rounding": "nearest_even", "nan": True}):
+        with pytest.raises(ValueError, match="rounding"):
+            design(**fields)
 
 
 def test_scale_and_bias_bind_distinct_full_tile_instructions():

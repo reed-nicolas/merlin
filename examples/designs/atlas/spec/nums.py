@@ -121,18 +121,19 @@ def _reference(name):
 # VMUL_BF16 restores the scale after the last readout. VADD_BF16 adds bias
 # in f32 after the output cast, then keeps bits 31:16. Both canonicalize
 # every NaN result, including negative NaNs, and preserve signed zeros.
+NAN = 0x7fc0
 VPU_BF16_RESULT = scalar("vpu_bf16_result", [("word", 16, False)], (16, False),
-                         "0x7fc0 if (word & 0x7fff) > 0x7f80 else word")
+                         f"{NAN:#x} if (word & 0x7fff) > 0x7f80 else word")
 
 # Portable names for the lane equations of relu_bf16 and VFP8PACK.
 ELEMENTWISE = {
     **{name: _reference(name) for name in TABLES},
     "peak": {"format": "result", "rounding": "exact", "operations": ["row_max_total_broadcast"]},
-    "sum": {"format": "result", "rounding": "nearest_even", "operations": ["row_sum_f32_tree_broadcast"]},
+    "sum": {"format": "result", "rounding": "nearest_even", "nan": NAN, "operations": ["row_sum_f32_tree_broadcast"]},
     "maximum": {"format": "result", "rounding": "exact", "operations": ["maximum"]},
-    "subtract": {"format": "result", "rounding": "truncate", "operations": ["subtract"]},
-    "scale": {"format": "result", "rounding": "nearest_even", "operations": ["multiply"]},
-    "bias": {"format": "result", "rounding": "truncate", "operations": ["add"]},
+    "subtract": {"format": "result", "rounding": "truncate", "nan": NAN, "operations": ["subtract"]},
+    "scale": {"format": "result", "rounding": "nearest_even", "nan": NAN, "operations": ["multiply"]},
+    "bias": {"format": "result", "rounding": "truncate", "nan": NAN, "operations": ["add"]},
     "relu": {"format": "result", "rounding": "nearest_even", "operations": ["clear_negative_bf16"]},
     "pack_fp8": {"format": "result", "rounding": "nearest_even", "operations": ["scaled_e4m3_rne"]},
     "peak_exponent": {"format": "result", "rounding": "exact", "operations": ["finite_peak_exponent"]},
