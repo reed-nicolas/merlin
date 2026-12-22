@@ -896,7 +896,9 @@ def _scf_for(op, env, *, index_of=None, evaluate=None) -> list[Any]:
 def _shares_runs(function) -> bool:
     """Whether calls can share a run: one looped elementwise body that reads tensors only by tensor.extract."""
     ops = list(function.body.block.ops)
-    generic, end = ops[-2:][0], ops[-1]
+    if len(ops) < 2:
+        return False
+    generic, end = ops[-2:]
     inner = [op for op in generic.walk() if op is not generic]
     read = [value for op in inner if op.name != "tensor.extract" for value in op.operands]
     return (generic.name == "linalg.generic" and all(op.name == "tensor.empty" for op in ops[:-2])
@@ -946,9 +948,10 @@ def _tile_runs(block, placed, env):
                 done.update(zip(group, _evaluate_tiles(shared[name], calls), strict=True))
             except ReferenceError:
                 return None  # each call of the group runs alone, so the error names its call
-            for result, value in [pair for call in group for pair in zip(call.results, done[call], strict=True)]:
-                env[id(result)] = value
-                stored(id(result))
+            for call in group:
+                for result, value in zip(call.results, done[call], strict=True):
+                    env[id(result)] = value
+                    stored(id(result))
         return done.pop(op, None)
 
     for key in list(env):
@@ -1204,7 +1207,6 @@ def _evaluate_block(block, arguments, observe, substitute, evaluate_bound, place
     released: dict[int, list[int]] = {}
     for key, index in last_uses(block).items():
         released.setdefault(index, []).append(key)
-    # A replaced result must reach its readers, so no call runs early then.
     stored, shared = _tile_runs(block, placed if share_runs and substitute is None else {}, env)
 
     def run(op, local):

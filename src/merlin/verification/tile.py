@@ -17,7 +17,7 @@ def evaluator(designs):
 
 def answers_source_tiles_only(evaluate_bound):
     """Whether this is an :func:`evaluator`, which answers no placed call and nothing in the body of one."""
-    return isinstance(evaluate_bound, partial) and evaluate_bound.func is _evaluate
+    return type(evaluate_bound) is partial and evaluate_bound.func is _evaluate
 
 
 def anchored_words(activation, weight, seed=None, *, m, n, k):
@@ -38,7 +38,6 @@ def anchored_words(activation, weight, seed=None, *, m, n, k):
     terms = np.dstack([product << 1 - carry, np.where(seed, 128 | seed & 127, 0)])
     exponent = np.dstack([(a >> 3 & 15) + (b >> 3 & 15) - 14 + carry, field - 127])
     anchor = np.where(terms, exponent, -1024).max(axis=2) + (k + 1).bit_length() + 1
-    # A shift past 63 bits leaves zero, as the unbounded shift of the scalar form does.
     aligned = terms << 24 >> np.minimum(anchor[:, :, None] - np.where(terms, exponent, -1024), 63)
     total = np.where(np.dstack([(a ^ b) >> 7, seed >> 15]), -aligned, aligned).sum(axis=2)
     magnitude = np.abs(total)
