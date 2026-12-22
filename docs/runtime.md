@@ -8,6 +8,8 @@ The [runtime and execution notebook](../examples/tutorials/10-runtime-and-execut
 
 A compiler that implements the native `merlin.c` ABI writes a `compile.json` containing the conversion passes, intermediate stages, and final LLVM-dialect MLIR. The generated OOT driver sets `"abi": "merlin.c"`. The last stage names the file that defines `forward`. Arguments are pointers to dense input arrays followed by pointers to caller-owned results in signature order. The device must finish writing the results before returning. The [OOT format](oot-repository-format.md) describes the stage and ABI checks.
 
+The host regions of a static driver can take one list of pointers from the workspace instead, so that a region with thousands of tensors needs no large stack. [`list_pointers`](../src/merlin/runtime/host_phase.py) gives a bufferized region this form, `compile_host` records it as `merlin.c.list`, and the `host_abis` option of `static_driver` asks for it. An OOT compiler still returns `merlin.c`.
+
 Merlin validates the returned stages, translates LLVM-dialect MLIR, checks the entry signature, emits an object for the selected toolchain and links the executable. An OOT that emits a relocatable object or assembly can return its path in the same record. In that case the compiler is responsible for the binary calling convention. A device with its own instruction format supplies an adapter that binds its compiled image and ABI to an executable graph region. [Artifact handling](../src/merlin/runtime/artifact.py) · [Native linker](../src/merlin/runtime/toolchain.py)
 
 For a self-checking RV64 ELF, `merlin runtime trace-grouped-elf ELF PLACED BUILD
