@@ -14,7 +14,7 @@ from merlin.common.digest import sha256_bytes
 from merlin.compiler.frontend import ir
 from merlin.compiler.interface import InterfaceError
 from merlin.compiler.lower.quant.anchored import Scalar
-from merlin.contracts.numerics.elementwise import BROADCAST, EXACT, PREDICATES, ROWS, UNARY, table_operation
+from merlin.contracts.numerics.elementwise import EXACT, PREDICATES, ROWS, UNARY, table_operation
 
 
 RESULTS = {"clear_negative_bf16": bf16, "scaled_e4m3_rne": Float8E4M3FNType(),
@@ -91,16 +91,14 @@ def _peak_exponent(source):
 
 
 def _row(source, operation):
-    rows, width = source.type.get_shape()
-    if width < 2 or width > 32 or width & (width - 1):
-        raise InterfaceError("expected a power-of-two row width from 2 to 32")
-    result = source.type if operation in BROADCAST else TensorType(bf16, (rows, 1))
-    operation = BROADCAST.get(operation, operation)
-    empty = tensor.EmptyOp([], result)
+    _, width = source.type.get_shape()
+    if width & (width - 1):
+        raise InterfaceError("expected a power-of-two row width")
+    empty = tensor.EmptyOp([], source.type)
     block = Block(arg_types=[bf16] * (width + 1))
     b = Scalar(block)
     e = b.emit
-    if operation == "row_sum_f32_tree":
+    if operation == "row_sum_f32_tree_broadcast":
         level = [e(arith.ExtFOp, x, f32) for x in block.args[:-1]]
         while len(level) > 1:
             level = [e(arith.AddfOp, x, y) for x, y in zip(level[::2], level[1::2], strict=True)]
@@ -123,7 +121,7 @@ def _row(source, operation):
     maps = [AffineMapAttr(AffineMap.from_callable(lambda i, j: (i, k))) for k in range(width)]
     return empty, GenericOp([source] * width, [empty.tensor], Region(block),
                             [*maps, AffineMapAttr(AffineMap.identity(2))],
-                            [IteratorTypeAttr.parallel()] * 2, [result])
+                            [IteratorTypeAttr.parallel()] * 2, [source.type])
 
 
 def emit(source, operation, *, scale_code=None, table=None, exponent=None):
@@ -152,7 +150,7 @@ def emit(source, operation, *, scale_code=None, table=None, exponent=None):
                                 [IteratorTypeAttr.parallel()] * 2, [source.type], doc=builtin.StringAttr(operation))
     if table is not None:
         raise InterfaceError("unexpected unary table")
-    if (operation in ROWS or operation in BROADCAST) and scale_code is None:
+    if operation in ROWS and scale_code is None:
         return _row(source, operation)
     if operation == "finite_peak_exponent" and scale_code is None:
         return _peak_exponent(source)
@@ -201,11 +199,10 @@ def match(block, operation):
         raise InterfaceError("expected a single-input single-result unary body")
     from merlin.compiler.interface.elementwise import lane_graph
 
-    if operation in ROWS:
-        typ = block.args[0].type
-        if not isinstance(typ, TensorType) or block.last_op.operands[0].type != TensorType(bf16, (*typ.get_shape()[:-1], 1)):
-            raise InterfaceError("row result must retain the reduced axis")
-    graph = lane_graph(block, budget=180 if operation in ROWS or operation in BROADCAST else 80)
+    typ = block.args[0].type
+    # A row body holds at most five operations for each lane it reads.
+    graph = lane_graph(block, budget=80 + 5 * typ.get_shape()[-1]
+                       if operation in ROWS and isinstance(typ, TensorType) else 80)
     if table_operation(operation):
         tables = [op.value.data.data for op in graph.walk() if isinstance(op, arith.ConstantOp)
                   and isinstance(op.value, builtin.DenseIntOrFPElementsAttr)]

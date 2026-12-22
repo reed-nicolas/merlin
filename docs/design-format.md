@@ -16,7 +16,7 @@ Address units carry byte sizes. Gemmini local rows contain 16 operand bytes or 6
 
 `SOFTWARE.storage_resources` optionally declares physical storage controlled by hardware, such as MX-Gemmini's scale memory. Each record gives `bytes`, `banks`, `row_bytes`, and the exact `rtl_fact` identifier in the CIRCT extraction. When RTL is supplied, Merlin requires the named storage fact and compares capacity, bank count, row width and bank depth. The schedule machine records the comparison in its provenance. These resources are outside the allocatable memories used for tile placement. Logical windows, banking conflicts and timing require their own checks.
 
-A row reduction in `SOFTWARE.elementwise_mappings` declares `result_shape` as `[max_rows, 1]`. The input tile has `max_rows` rows and a power-of-two `columns` count from 2 through 32. The result retains the reduced axis. Other elementwise mappings omit `result_shape`.
+A row reduction in `SOFTWARE.elementwise_mappings` fills each output row with the reduced value. Its `columns` count is a power of two.
 
 A `NUMERICS.elementwise` row with `rounding` set to `table` names one unary operation in `operations` and uses a raw BF16 `format`. Its identifier must be distinct from the built-in operations. `words_xz` is a base64-encoded XZ stream of 65,536 little-endian BF16 output words indexed by the unsigned input word. `sha256` is the hexadecimal digest of the uncompressed bytes. Merlin checks the length and digest and binds the operation to one instruction in `SOFTWARE.elementwise_mappings`.
 

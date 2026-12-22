@@ -8,12 +8,10 @@ from merlin.contracts.isa.policy import forbidden, refuse
 
 
 PREDICATES = {"add": "arith.addf", "multiply": "arith.mulf"}
-ROWS = frozenset({"row_sum_f32_tree", "row_max_total"})
-BROADCAST = {op + "_broadcast": op for op in ROWS}
+ROWS = frozenset({"row_sum_f32_tree_broadcast", "row_max_total_broadcast"})
 BINARY = {"add": "truncate", "subtract": "truncate", "multiply": "nearest_even", "maximum": "exact"}
-UNARY = ROWS | frozenset(BROADCAST) | {"clear_negative_bf16", "scaled_e4m3_rne", "exponent_scaled_e4m3_rne",
-                                       "finite_peak_exponent"}
-EXACT = {"row_max_total", "row_max_total_broadcast", "maximum", "finite_peak_exponent"}
+UNARY = ROWS | {"clear_negative_bf16", "scaled_e4m3_rne", "exponent_scaled_e4m3_rne", "finite_peak_exponent"}
+EXACT = {"row_max_total_broadcast", "maximum", "finite_peak_exponent"}
 
 
 def table_operation(op):
@@ -65,25 +63,15 @@ def validate_elementwise(design, instructions):
 
     for name, mapping in mappings.items():
         if (not isinstance(name, str) or not name.isidentifier() or name in design.software["mappings"]
-                or not isinstance(mapping, dict) or set(mapping) - {"result_shape"} != {"semantics", "columns", "max_rows", "instruction"}):
+                or not isinstance(mapping, dict) or set(mapping) != {"semantics", "columns", "max_rows", "instruction"}):
             raise ValueError(f"{name}: invalid elementwise mapping fields or name")
         if (not isinstance(mapping["semantics"], str) or mapping["semantics"] not in semantics
                 or any(type(mapping[key]) is not int or mapping[key] <= 0 for key in ("columns", "max_rows"))):
             raise ValueError(f"{name}: an elementwise mapping requires semantics and positive row limits")
         arithmetic = semantics[mapping["semantics"]]
         operations = arithmetic["operations"]
-        if set(operations) & BROADCAST.keys():
-            width = mapping["columns"]
-            if width < 2 or width > 32 or width & (width - 1):
-                raise ValueError(f"{name}: row broadcast requires a power-of-two width from 2 to 32")
-        if set(operations) & ROWS:
-            shape = mapping.get("result_shape")
-            width = mapping["columns"]
-            if (shape != [mapping["max_rows"], 1] or any(type(d) is not int for d in shape)
-                    or width < 2 or width > 32 or width & (width - 1)):
-                raise ValueError(f"{name}: row reduction requires a power-of-two width up to 32 and [rows, 1] result")
-        elif "result_shape" in mapping:
-            raise ValueError(f"{name}: only row reductions declare a result shape")
+        if set(operations) & ROWS and mapping["columns"] & (mapping["columns"] - 1):
+            raise ValueError(f"{name}: row broadcast requires a power-of-two width")
         binding = mapping["instruction"]
         if (arithmetic["rounding"] == "table" or set(operations) <= UNARY
                 or isinstance(binding, dict) and set(binding) == {"id"}):
