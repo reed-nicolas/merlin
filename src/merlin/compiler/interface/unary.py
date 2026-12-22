@@ -30,6 +30,7 @@ class Unary:
     scale_code: int | None = None
     rounding: str = "nearest_even"
     nan: int | None = None
+    exponent: tuple[int, int] | None = None
 
 
 @dataclass(frozen=True)
@@ -145,7 +146,7 @@ def _transpose(source):
                             [IteratorTypeAttr.parallel()] * 2, [result])
 
 
-def emit(source, operation, *, scale_code=None, table=None, exponent=None, nan=None):
+def emit(source, operation, *, scale_code=None, table=None, exponent=None, nan=None, limits=None):
     """Build the admitted lane body with no target instructions."""
     if not isinstance(source.type, TensorType) or source.type.element_type != SOURCES.get(operation, bf16):
         raise InterfaceError("a unary lane reads a BF16 tensor, and a transpose reads E4M3 codes")
@@ -185,6 +186,8 @@ def emit(source, operation, *, scale_code=None, table=None, exponent=None, nan=N
     elif live:
         if scale_code is not None or exponent is None or exponent.type != TensorType(i32, (1, 1)):
             raise InterfaceError("live E4M3 conversion requires one signed tile exponent")
+        if limits is None:
+            raise InterfaceError(f"{operation}: the design names no exponent range")
     elif operation != "clear_negative_bf16" or scale_code is not None:
         raise InterfaceError("invalid unary operation or scale parameter")
     element = RESULTS[operation]
@@ -193,9 +196,9 @@ def emit(source, operation, *, scale_code=None, table=None, exponent=None, nan=N
     block = Block(arg_types=[bf16, *[i32] * live, element])
     builder = Scalar(block)
     if live:
-        # The E8M0 byte saturates. The exponent operand itself is not changed.
-        clamped = builder.emit(arith.MinSIOp, builder.emit(arith.MaxSIOp, block.args[1], builder.constant(-127)),
-                               builder.constant(127))
+        # The scale saturates at the limits of the design. The exponent operand itself is not changed.
+        low, high = map(builder.constant, limits)
+        clamped = builder.emit(arith.MinSIOp, builder.emit(arith.MaxSIOp, block.args[1], low), high)
         value = _pack(builder, block.args[0], builder.emit(arith.AddiOp, clamped, builder.constant(127)))
     else:
         value = (_clear_negative(builder, block.args[0]) if scale_code is None
@@ -209,12 +212,20 @@ def emit(source, operation, *, scale_code=None, table=None, exponent=None, nan=N
     return empty, generic
 
 
-def _body(types, operation, scale, table=None, nan=None):
+def _body(types, operation, scale, table=None, nan=None, limits=None):
     block = Block(arg_types=types)
     exponent = block.args[1] if len(block.args) > 1 else None
-    empty, op = emit(block.args[0], operation, scale_code=scale, table=table, exponent=exponent, nan=nan)
+    empty, op = emit(block.args[0], operation, scale_code=scale, table=table, exponent=exponent, nan=nan,
+                     limits=limits)
     block.add_ops((*[empty] * (empty is not None), op, func.ReturnOp(op.results[0])))
     return block
+
+
+def _literals(graph, kind):
+    """Return the integer literals on the right of each operation of one kind."""
+    return dict.fromkeys(op.rhs.owner.value.value.data for op in graph.walk()
+                         if isinstance(op, kind) and isinstance(op.rhs.owner, arith.ConstantOp)
+                         and isinstance(op.rhs.owner.value, builtin.IntegerAttr))
 
 
 def match(block, operation):
@@ -235,20 +246,17 @@ def match(block, operation):
         if len(tables) == 1 and ir.same_typed_graph(_body(block.arg_types, operation, None, tables[0]), graph):
             return TableUnary(operation, block.args[0].type.get_shape(), sha256_bytes(tables[0]))
         raise InterfaceError("body differs from the named unary operation")
-    if operation == "scaled_e4m3_rne":
-        candidates = [op.rhs.owner.value.value.data for op in graph.walk()
-                      if isinstance(op, arith.SubiOp) and isinstance(op.rhs.owner, arith.ConstantOp)
-                      and isinstance(op.rhs.owner.value, builtin.IntegerAttr)]
-    else:
-        candidates = [None]
+    candidates = _literals(graph, arith.SubiOp) if operation == "scaled_e4m3_rne" else [None]
+    limits = (product(_literals(graph, arith.MaxSIOp), _literals(graph, arith.MinSIOp))
+              if operation == "exponent_scaled_e4m3_rne" else [None])
     nans = nan_words(graph) if operation == "row_sum_f32_tree_broadcast" else [None]
-    for scale, nan in product(dict.fromkeys(candidates), nans):
+    for scale, nan, exponent in product(candidates, nans, limits):
         if scale is not None and not 0 <= scale <= 254:
             continue
-        expected = _body(block.arg_types, operation, scale, nan=nan)
+        expected = _body(block.arg_types, operation, scale, nan=nan, limits=exponent)
         if ir.same_typed_graph(expected, graph):
             return Unary(operation, block.args[0].type.get_shape(), scale,
-                         "exact" if operation in EXACT else "nearest_even", nan)
+                         "exact" if operation in EXACT else "nearest_even", nan, exponent)
     raise InterfaceError("unary body differs from its declared arithmetic")
 
 

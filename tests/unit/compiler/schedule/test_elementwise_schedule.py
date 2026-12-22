@@ -1015,7 +1015,8 @@ def _live_pack(design):
     results = [builtin.TensorType(builtin.Float8E4M3FNType(), (tile, tile)), builtin.TensorType(builtin.i32, (1, 1))]
     body = func.FuncOp("forward", ([source], results))
     least, peak = emit(body.args[0], "finite_peak_exponent")
-    empty, codes = emit(body.args[0], "exponent_scaled_e4m3_rne", exponent=peak.results[0])
+    empty, codes = emit(body.args[0], "exponent_scaled_e4m3_rne", exponent=peak.results[0],
+                        limits=design.numerics["elementwise"]["pack_scaled"]["exponent"])
     body.body.block.add_ops([least, peak, empty, codes, func.ReturnOp(codes.results[0], peak.results[0])])
     return FrontendProgram.from_prepared_ir("pack", ir.print_generic(builtin.ModuleOp([body])))
 
@@ -1103,6 +1104,8 @@ def arm_types(text):
 @pytest.mark.parametrize(("change", "error"), [
     ({"numerics": ("peak_exponent", {"rounding": "nearest_even"})}, "supported BF16 lane operations"),
     ({"numerics": ("pack_scaled", {"rounding": "exact"})}, "supported BF16 lane operations"),
+    ({"numerics": ("pack_scaled", {"exponent": [-128, 127]})}, "supported BF16 lane operations"),
+    ({"numerics": ("peak_exponent", {"exponent": [-127, 127]})}, "supported BF16 lane operations"),
     ({"software": ("peak_exponent", {"result_shape": [1, 1]})}, "mapping fields"),
     ({"software": ("pack_scaled", {"instruction": {"id": "VNONE"}})}, "one explicit instruction"),
 ])
@@ -1135,7 +1138,7 @@ def test_reloaded_live_pack_lanes_are_checked_again(mapping, operation, wrong):
     else:
         old = constants[{"subnormal": -102, "finite": 255, "clamp": -127}[wrong]]
         old.properties["value"] = builtin.IntegerAttr(old.value.value.data + 1, builtin.i32)
-    with pytest.raises(ValueError, match="does not match|invalid standard MLIR"):
+    with pytest.raises(ValueError, match="does not match|exceeds the mapping|invalid standard MLIR"):
         outlined.verify(ir.parse(ir.print_generic(module)), [design])
 
 
@@ -1150,7 +1153,8 @@ def test_live_pack_keeps_an_exponent_the_host_rebuilt():
     zero = arith.ConstantOp.from_int_and_width(0, builtin.IndexType())
     scalar = tensor.ExtractOp(body.args[1], [zero.result, zero.result], builtin.i32)
     rebuilt = tensor.SplatOp(scalar.result, [], scale)
-    empty, codes = emit(body.args[0], "exponent_scaled_e4m3_rne", exponent=rebuilt.result)
+    empty, codes = emit(body.args[0], "exponent_scaled_e4m3_rne", exponent=rebuilt.result,
+                        limits=design.numerics["elementwise"]["pack_scaled"]["exponent"])
     body.body.block.add_ops([zero, scalar, rebuilt, empty, codes, func.ReturnOp(codes.results[0])])
     source = FrontendProgram.from_prepared_ir("pack", ir.print_generic(builtin.ModuleOp([body])))
     capability = SimpleNamespace(accepts=("dispatch_elementwise",), dispatch_schedules=())

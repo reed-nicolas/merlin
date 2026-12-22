@@ -20,6 +20,8 @@ MXU0_PRESERVE_SIGNED_ZERO = True
 PACK_EXPONENT_RANGE = (-6, 7)
 PACK_DROPPED_FRACTION_BITS = 4
 E8M0_MAX_FINITE = 254
+# A pack scale of 2^e saturates in this range, which an E8M0 byte holds as e + 127.
+SCALE_EXPONENT_RANGE = (-127, 127)
 
 
 @dataclass(frozen=True)
@@ -62,7 +64,7 @@ class AtlasMath:
             "operand_dtype": "fp8_e4m3", "accumulator_dtype": "bf16", "readout_dtype": "bf16",
             "encoding": {"admitted_codes": [[0, 0], [8, 126], [136, 254]], "finite_max": 448,
                          "rounding": "rne", "underflow": "flush_after_rounding", "zero": "positive"},
-            "scale": {"kind": "power_of_two", "exponent": [-127, 127], "sum": [-133, 127],
+            "scale": {"kind": "power_of_two", "exponent": list(SCALE_EXPONENT_RANGE), "sum": [-133, 127],
                       "constant_over": "reduction", "restore": "after_last_readout",
                       "restored_domain": "finite_normal_or_zero", "bias": "after_output_cast"},
             "reduction_order": "index_sequential", "reduction_cadence": "per_instruction",
@@ -135,7 +137,8 @@ ELEMENTWISE = {
     "relu": {"format": "result", "rounding": "nearest_even", "operations": ["clear_negative_bf16"]},
     "pack_fp8": {"format": "result", "rounding": "nearest_even", "operations": ["scaled_e4m3_rne"]},
     "peak_exponent": {"format": "result", "rounding": "exact", "operations": ["finite_peak_exponent"]},
-    "pack_scaled": {"format": "result", "rounding": "nearest_even", "operations": ["exponent_scaled_e4m3_rne"]},
+    "pack_scaled": {"format": "result", "rounding": "nearest_even", "exponent": list(SCALE_EXPONENT_RANGE),
+                    "operations": ["exponent_scaled_e4m3_rne"]},
     "transpose": {"format": "operand", "rounding": "exact", "operations": ["transpose_e4m3"]},
 }
 
