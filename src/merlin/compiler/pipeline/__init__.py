@@ -232,6 +232,7 @@ def check(bundle_dir: Path, prepared: Any, normalized: Any, text: str, *, before
           evaluate_bound=None) -> dict[str, Any]:
     """``text`` (on the normalized signature) against the prepared program, bit for bit."""
     from merlin.compiler.normalize.check import _arguments, read_conversions
+    from merlin.verification.tile import answers_source_tiles_only
 
     share_runs = evaluate_bound is None or answers_source_tiles_only(evaluate_bound)
     if evaluate_bound is None:
@@ -253,7 +254,7 @@ def check(bundle_dir: Path, prepared: Any, normalized: Any, text: str, *, before
         outputs = [exact_words(a, b) for a, b in zip(before[0], after[0], strict=True)]
         against_golden = [exact_words(a, b) and exact_words(a, c)
                           for a, b, c in zip(golden.goldens, before[0], after[0], strict=True)]
-    read = read_conversions(prepared.prepared_text, dialects=prepared.dialects)
+    read = read_conversions(prepared.prepared_text, dialects=prepared.dialects) if before[1] else set()
     differing = sorted(k for k in read | (set(after[1]) & set(before[1]))
                        if k not in after[1] or not np.array_equal(before[1][k], after[1][k]))
     return {"ok": all(outputs) and not differing and (against_golden is None or all(against_golden)),
@@ -287,12 +288,12 @@ def _dispatch_benchmark(runner, bundle, prepared, normalized, text, kinds, refer
 
                 materialize_tiles(trial, designs, tile_recipe, host=candidate.host_tiles)
             stamp(trial, prepared.name, candidate.units)
-        trial.verify()
         if outlined:
             from merlin.compiler.placement.outlined import verify as verify_outlined
 
-            verify_outlined(trial, designs)
+            verify_outlined(trial, designs)  # also runs the standard MLIR verifier
         else:
+            trial.verify()
             verify(trial)
         trial_text = ir.print_generic(trial)
         pin = hashlib.sha256(trial_text.encode()).hexdigest()
@@ -431,7 +432,7 @@ def _lower_programs(programs, bundle, designs, plan, *, intake_s, check_level, k
         stages: dict[str, str] = {}
         units = plan["placement"].get("units", [design.name for design in designs])
         elementwise_designs = [design for design in designs if outlined and design.name in units]
-        normalized = normalize(prepared, elementwise_designs=elementwise_designs,
+        normalized = normalize(prepared, trace_origins=outlined, elementwise_designs=elementwise_designs,
                                supports_region=supports_region)
         lap("normalize")
         if keep_stages:
@@ -480,7 +481,8 @@ def _lower_programs(programs, bundle, designs, plan, *, intake_s, check_level, k
                     raise ValueError(f"{prepared.name}: {name} changed a value: {report}")
         lap("transform")
         function = ir.entry_function(module)
-        cleanup = {"canonicalize": canonicalize(function), "eliminate-common": eliminate_common(function),
+        cleanup = {"canonicalize": canonicalize(function),
+                   "eliminate-common": eliminate_common(function, trace_origins=outlined),
                    "eliminate-dead": eliminate_dead(function)}
         text = ir.print_generic(module)
         lap("cleanup")
@@ -564,14 +566,15 @@ def _lower_programs(programs, bundle, designs, plan, *, intake_s, check_level, k
                 placement.search["tile_reuse_candidates"] = options
                 placement.search["selected_tile_reuse"] = selected_reuse
                 placement.search["tile_reuse_search"] = study
-        module.verify()
+        if not outlined:
+            module.verify()
         lap("materialize")
         schedule = None
         if outlined:
             from merlin.compiler.placement.outlined import verify as verify_outlined
             from merlin.compiler.schedule import program as program_schedule
 
-            census = verify_outlined(module, designs)
+            census = verify_outlined(module, designs, tiles=tiles)  # also runs the standard MLIR verifier
             schedule = program_schedule.build(module, verified=True)
         else:
             census = verify_interface(module, designs)
