@@ -10,9 +10,9 @@ from xdsl.dialects.builtin import (
     ArrayAttr, BoolAttr, CompileTimeFixedBitwidthType, DictionaryAttr, IndexType, ModuleOp, NoneAttr, i8,
 )
 from xdsl.dialects.func import FuncOp, ReturnOp
-from xdsl.dialects.memref import AllocOp, MemRefType, ViewOp
+from xdsl.dialects.memref import AllocOp, LoadOp, MemRefType, ViewOp
 from xdsl.ir import Block, Region
-from xdsl.rewriter import Rewriter
+from xdsl.rewriter import InsertPoint, Rewriter
 
 from merlin.common.paths import env as config_env
 from merlin.compiler.discovery import discover
@@ -137,8 +137,8 @@ def phase_placement(program, contract, forms):
 
 
 def compile_host(source, directory, count, timeout, *, profile=HostProfile(), stack_limit=None,
-                 entry="forward", destination=None):
-    """Compile standard MLIR, with the bare-pointer buffer ABI when count is given."""
+                 entry="forward", destination=None, abi="merlin.c"):
+    """Compile standard MLIR, with the bare-pointer buffer ABI when count is given. Record that ABI by its name."""
     from merlin.compiler.global_opt.host_contraction import block_host_contractions
     from merlin.compiler.ir.certificates import ir_text
     from merlin.runtime.host_recurrence import lower_tensor_recurrences
@@ -164,7 +164,7 @@ def compile_host(source, directory, count, timeout, *, profile=HostProfile(), st
                              target_triple=profile.target_triple, object_flags=profile.object_flags,
                              compatible_triples=profile.compatible_triples, timeout=timeout,
                              optimize_host_ir=profile.optimize_host_ir)
-    record = {"schema": "merlin.runtime.host-phase.v1", "abi": "merlin.c" if count is not None else "target.c",
+    record = {"schema": "merlin.runtime.host-phase.v1", "abi": abi if count is not None else "target.c",
               "entry": entry,
               "pipeline": pipeline, "stages": [{"level": "llvm", "ir": llvm.name}]}
     if profile.optimize_host_ir:
@@ -194,6 +194,35 @@ def outline_host(inputs, outputs, operations):
     module = ModuleOp([function])
     module.verify()
     return print_generic(module)
+
+
+def list_pointers(function: FuncOp) -> None:
+    """Give a bufferized phase the signature of POINTER_LIST_ABI, a base and one list in place of its arguments.
+
+    Each operation of the entry block loads the pointers that it uses. A load at the entry would keep every pointer
+    live, and the compiler would spill them all to the stack. One operation that uses many arguments still keeps its
+    own pointers live, at about 8 stack bytes for each. The base is an argument, so LLVM knows nothing about it. A
+    null constant here would let it treat every access as undefined.
+    """
+    block, index = function.body.block, IndexType()
+    arguments = list(block.args)
+    base = block.insert_arg(MemRefType(i8, ((1 << 63) - 1,)), len(arguments))
+    pointers = block.insert_arg(MemRefType(index, (len(arguments),)), len(arguments) + 1)
+    for position, argument in enumerate(arguments):
+        views = {}
+        for use in list(argument.uses):
+            user = use.operation
+            while user.parent is not block:
+                user = user.parent_op()
+            if user not in views:
+                place = ConstantOp.from_int_and_width(position, index)
+                pointer = LoadOp.get(pointers, [place])
+                views[user] = ViewOp(base, pointer, [], argument.type)
+                Rewriter.insert_op([place, pointer, views[user]], InsertPoint.before(user))
+            use.operation.operands[use.index] = views[user].results[0]
+        block.erase_arg(argument)
+    function.arg_attrs = None
+    function.update_function_type()
 
 
 def place_host_temporaries(function: FuncOp, *, reuse=False) -> int:
