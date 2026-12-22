@@ -144,18 +144,104 @@ def _lookup(op, words):
     return np.frombuffer(reference_table(ELEMENTWISE[op]), dtype="<u2")[words]
 
 
+def lanes():
+    """The tile of lane indices that a spanned row program reads."""
+    import numpy as np
+
+    tile = AtlasConfig().tile
+    return np.tile(_bits(np.arange(tile, dtype=np.float32)), (tile, 1))
+
+
+def span(program, width):
+    """Spell a row program over the complete tiles that hold one logical row of width lanes.
+
+    Padded lanes hold +0. Each sum reduces every tile, places the partials one
+    per lane of a further tile, and reduces that, as evaluate does for a wide
+    row. Masks come from the lanes tile and keep every word: a negated maximum
+    with -inf on kept lanes acts as a minimum, so the other lanes read one word.
+    """
+    from .isa import atlas
+
+    tile = AtlasConfig().tile
+    count, tail = -(-width // tile), width % tile
+    spec = PROGRAMS[program]
+    first, *rest = spec["inputs"]
+    if "inv_n" not in rest:
+        raise ValueError(f"{program} is not a normalized row")
+    if width < 2:  # evaluate adds no +0 to a one-lane sum, so LayerNorm of -0 would differ in sign
+        raise ValueError(f"{program}: a padded row of one lane can change the sign of zero")
+    stages, memo = [], {}
+
+    def emit(instruction, *args):
+        if (instruction, *args) not in memo:
+            memo[instruction, *args] = f"t{len(stages)}"
+            stages.append([memo[instruction, *args], instruction, *args])
+        return memo[instruction, *args]
+
+    def word(value):
+        return int(_bits(value))
+
+    def masks(apart):
+        """-inf where apart is +0, and -0 then +0 where it is at least 1/2."""
+        huge = emit("VMUL_BF16", emit("VMUL_BF16", apart, 0x7f00), 0x7f00)
+        below = emit("VRECIP_BF16", emit("VMUL_BF16", huge, 0xbf80))
+        return below, emit("VADD_BF16", below, 0)
+
+    def select(value, kept, other):
+        """Keep the lanes where kept is -inf, and read the other lanes of other."""
+        flipped = emit("VMAX_BF16", emit("VMUL_BF16", value, 0xbf80), kept)
+        return emit("VMAX_BF16", emit("VMUL_BF16", flipped, 0xbf80), other)
+
+    def place(partial, lane):  # the partial at lane, and -0 elsewhere
+        offset = emit("VSUB_BF16", "lanes", word(lane))
+        below, above = masks(emit("VMUL_BF16", offset, offset))
+        return select(partial, above, below)
+
+    def reduce(instruction, parts, pad):
+        if atlas.vector_operations[instruction] != "row_sum" or pad != 0:
+            raise ValueError(f"{program}: a spelled row reduces sums only")
+        parts = list(parts)
+        if tail:  # padded lanes read +0
+            below, above = masks(emit("VMAX_BF16", emit("VSUB_BF16", "lanes", word(tail - 0.5)), 0))
+            parts[-1] = select(parts[-1], below, above)
+        partials = [emit(instruction, part, pad) for part in parts]
+        while len(partials) > 1:
+            groups, partials = [partials[i:i + tile] for i in range(0, len(partials), tile)], []
+            for group in groups:
+                total = place(group[0], 0)
+                for lane, partial in enumerate(group[1:], 1):
+                    total = emit("VADD_BF16", total, place(partial, lane))
+                if len(group) < tile:
+                    total = emit("VADD_BF16", total, 0)  # unused lanes read +0
+                partials.append(emit(instruction, total, pad))
+        return partials[0]
+
+    values = {first: [f"{first}{i}" for i in range(count)], "inv_n": [word(1.0 / width)] * count}
+    values.update((name, [name] * count) for name in rest if name != "inv_n")
+    for name, instruction, *args in spec["stages"]:
+        operands = [values[v] if isinstance(v, str) else [v] * count for v in args]
+        if atlas.vector_operations[instruction] in ("row_sum", "row_max"):
+            values[name] = [reduce(instruction, operands[0], args[1])] * count
+        else:
+            values[name] = [emit(instruction, *column) for column in zip(*operands)]
+    used = {v for stage in stages for v in stage[2:]}
+    inputs = [*values[first], *(["lanes"] if "lanes" in used else []),
+              *(name for name in rest if name != "inv_n")]
+    return {"inputs": inputs, "stages": stages, "outputs": values[spec["stages"][-1][0]]}
+
+
 def evaluate(program, data, **operands):
-    """Execute a row program or unary table on CPU FP32 or raw BF16 rows."""
+    """Execute a row program, a spelled program from span, or a unary table on CPU FP32 or raw BF16 rows."""
     import numpy as np
 
     from .isa import atlas
     from .nums import TABLES
 
-    if program in TABLES:
+    if isinstance(program, str) and program in TABLES:
         if operands:
             raise ValueError(f"{program} expects one input")
         return _lookup(program, _operand("x", data))
-    spec = PROGRAMS[program]
+    spec = program if isinstance(program, dict) else PROGRAMS[program]
     first, *rest = spec["inputs"]
     expected = set(rest) - {"inv_n"}
     if operands.keys() != expected:
@@ -179,4 +265,4 @@ def evaluate(program, data, **operands):
             else:
                 value = _lookup(op, a)
             values[name] = value
-    return value
+    return tuple(values[name] for name in spec["outputs"]) if "outputs" in spec else value

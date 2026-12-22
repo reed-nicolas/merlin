@@ -62,6 +62,7 @@ For a sinusoidal embedding, compute `angle = evaluate("phase", steps, frequencie
 VMUL rounds both operands before multiplication.
 Pass the BF16 words to the unary tables with `evaluate("sin", angle)` and `evaluate("cos", angle)`.
 The software view lists each program's inputs and ordered instructions in `row_programs`.
+For a row that does not fill one tile, `rows.span(program, width)` generates the program for that width from the same declared stages.
 Each reduction produces one BF16 word per register pair before reducing the partials.
 The unary references contain every little-endian BF16 output in input word order, compressed with XZ.
 With the pinned reference submodules of atlas-torchao `eea3fae` initialized and its `src` on `PYTHONPATH`, run `python examples/designs/atlas/check_tables.py` to compare all words.
