@@ -9,10 +9,12 @@ from xdsl.dialects.linalg.ops import GenericOp, YieldOp
 from xdsl.ir import Block, Region
 from xdsl.ir.affine import AffineMap
 
+from merlin.common.digest import sha256_bytes
 from merlin.compiler.frontend import ir
 from merlin.compiler.interface import InterfaceError
 from merlin.compiler.interface.elementwise import lane_graph
 from merlin.compiler.lower.quant.anchored import Scalar
+from merlin.contracts.numerics.elementwise import PREDICATES, UNARY, table_operation
 
 
 RESULTS = {"clear_negative_bf16": bf16, "scaled_e4m3_rne": Float8E4M3FNType()}
@@ -24,6 +26,14 @@ class Unary:
     shape: tuple[int, ...]
     scale_code: int | None = None
     rounding: str = "nearest_even"
+
+
+@dataclass(frozen=True)
+class TableUnary:
+    operation: str
+    shape: tuple[int, ...]
+    sha256: str
+    rounding: str = "table"
 
 
 def _clear_negative(b, lane):
@@ -59,13 +69,29 @@ def _pack(b, lane, scale):
     return e(arith.BitcastOp, e(arith.TruncIOp, code, i8), RESULTS["scaled_e4m3_rne"])
 
 
-def emit(source, operation, *, scale_code=None):
+def emit(source, operation, *, scale_code=None, table=None):
     """Build the admitted lane body with no target instructions."""
     if not isinstance(source.type, TensorType) or source.type.element_type != bf16:
         raise InterfaceError("unary mapping requires a BF16 tensor input")
     shape = source.type.get_shape()
     if len(shape) != 2 or min(shape) <= 0 or not isinstance(source.type.encoding, builtin.NoneAttr):
         raise InterfaceError("unary mapping requires a static rank-two tile")
+    if table_operation(operation):
+        if not isinstance(table, bytes) or len(table) != 131072 or scale_code is not None:
+            raise InterfaceError("named unary operation needs all BF16 reference words")
+        block = Block(arg_types=[bf16, bf16])
+        e = Scalar(block).emit
+        words = builtin.DenseIntOrFPElementsAttr(TensorType(i16, [65536]), builtin.BytesAttr(table))
+        data = e(arith.ConstantOp, words)
+        bits = e(arith.ExtUIOp, e(arith.BitcastOp, block.args[0], i16), i32)
+        index = e(arith.IndexCastOp, bits, builtin.IndexType())
+        block.add_op(YieldOp(e(arith.BitcastOp, e(tensor.ExtractOp, data, [index], i16), bf16)))
+        empty = tensor.EmptyOp([], source.type)
+        return empty, GenericOp([source], [empty.tensor], Region(block),
+                                [AffineMapAttr(AffineMap.identity(2))] * 2,
+                                [IteratorTypeAttr.parallel()] * 2, [source.type], doc=builtin.StringAttr(operation))
+    if table is not None:
+        raise InterfaceError("unexpected unary table")
     if operation == "scaled_e4m3_rne":
         if type(scale_code) is not int or not 0 <= scale_code <= 255:
             raise InterfaceError("scaled E4M3 conversion requires an explicit E8M0 byte")
@@ -85,9 +111,9 @@ def emit(source, operation, *, scale_code=None):
     return empty, generic
 
 
-def _body(argument, operation, scale):
+def _body(argument, operation, scale, table=None):
     block = Block(arg_types=[argument.type])
-    empty, op = emit(block.args[0], operation, scale_code=scale)
+    empty, op = emit(block.args[0], operation, scale_code=scale, table=table)
     block.add_ops((empty, op, func.ReturnOp(op.results[0])))
     return block
 
@@ -98,6 +124,12 @@ def match(block, operation):
             or len(block.last_op.operands) != 1):
         raise InterfaceError("expected a single-input single-result unary body")
     graph = lane_graph(block)
+    if table_operation(operation):
+        tables = [op.value.data.data for op in graph.walk() if isinstance(op, arith.ConstantOp)
+                  and isinstance(op.value, builtin.DenseIntOrFPElementsAttr)]
+        if len(tables) == 1 and ir.same_typed_graph(_body(block.args[0], operation, None, tables[0]), graph):
+            return TableUnary(operation, block.args[0].type.get_shape(), sha256_bytes(tables[0]))
+        raise InterfaceError("body differs from the named unary operation")
     if operation == "scaled_e4m3_rne":
         candidates = [op.rhs.owner.value.value.data for op in graph.walk()
                       if isinstance(op, arith.SubiOp) and isinstance(op.rhs.owner, arith.ConstantOp)
@@ -116,14 +148,14 @@ def match(block, operation):
 def verified_values(module, designs):
     """Admit types from exact unary graphs declared by the selected designs."""
     from merlin.compiler.discovery.elementwise import regions
-    from merlin.contracts.numerics.elementwise import UNARY
 
     selected = [design for design in designs if any(
-        set(semantics["operations"]) & UNARY for semantics in design.numerics.get("elementwise", {}).values()
+        semantics["rounding"] == "table" or set(semantics["operations"]) & UNARY
+        for semantics in design.numerics.get("elementwise", {}).values()
     )]
     if not selected:
         return frozenset()
     ops = tuple(ir.entry_function(module).body.block.ops)
     return frozenset(value for design in selected for row in regions(design, ops)
-                     if row["parameters"]["elementwise"]["operation"] in UNARY
+                     if row["parameters"]["elementwise"]["operation"] not in PREDICATES
                      for index in row["ops"] for value in (*ops[index].operands, *ops[index].results))

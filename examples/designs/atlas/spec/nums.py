@@ -1,6 +1,8 @@
 """Atlas lane equations for FP8 conversion and BF16 matrix accumulation."""
 
+from base64 import b64encode
 from dataclasses import dataclass
+from pathlib import Path
 
 from merlin.contracts import floating
 
@@ -98,11 +100,32 @@ class AtlasMath:
         }
 
 
+# Raw little-endian BF16 words indexed by the input encoding, from Penguin
+# 6184baa rtl-math. check_tables.py compares each against atlas-torchao eea3fae.
+TABLES = {
+    "sin": ("sin", "4d79d2af9d2cf5fe6f843356e3fd35dd76414dbd6990c2666c2ddda4b1e9e925"),
+    "cos": ("cos", "0e3fd07a75e0c0dd99727787e388a956fb74b2493da2dc5a47116796692e754d"),
+    "tanh": ("tanh", "b3aa936ac8b5591f3cf38ded8b7d383b9c6729a3ab304d0b53f029af55accbc6"),
+    "square": ("square", "6f08614d1fe61cbfd7b4f4275808cf1b5e79c4da403194fb08b9a98965ddba17"),
+    "sqrt": ("sqrt", "7bd5222d1e3af2b82b6a5fc56c3c763fc8d1aa231bd8104790368c663148eed9"),
+    "exp": ("exp", "2a7c2926e33679d733be4da69c15e9bdd790c9399dcefdbfaa4bc5059a34b59c"),
+    "reciprocal": ("rcp", "c61286dc1754fcd6be2cb578042df5162395050ae300f064206863060e2c0109"),
+}
+
+
+def _reference(name):
+    file, digest = TABLES[name]
+    compressed = (Path(__spec__.origin).parent / "tables" / f"{file}.bin.xz").read_bytes()
+    return {"format": "result", "rounding": "table", "operations": [name],
+            "sha256": digest, "words_xz": b64encode(compressed).decode("ascii")}
+
+
 # VMUL_BF16 restores the scale after the last readout. VADD_BF16 adds bias
 # in f32 after the output cast, then keeps bits 31:16. Both return 0x7fc0
 # for every NaN result, including negative NaNs, and preserve signed zeros.
 # Portable names for the lane equations of relu_bf16 and VFP8PACK.
 ELEMENTWISE = {
+    **{name: _reference(name) for name in TABLES},
     "maximum": {"format": "result", "rounding": "exact", "operations": ["maximum"]},
     "subtract": {"format": "result", "rounding": "truncate", "operations": ["subtract"]},
     "scale": {"format": "result", "rounding": "nearest_even", "operations": ["multiply"]},

@@ -36,3 +36,12 @@ CIRCT extraction identifies decoder masks, operand fields, memories and compute 
 For aligned DMA and vector moves, the analysis reports exact VMEM and matrix-register row ranges. A DMA command reaches a consumer only after the wait for its channel. The modeled MXU commands expose their matrix-register operands while marking weight and accumulator slots unresolved, so the analysis stops any retention claim at those instructions. [Atlas effect bindings and RTL provenance](cca.json)
 
 [Simulator configuration](sims/) · [Source provenance](provenance/)
+
+## Check the unary tables
+
+The unary references contain every little-endian BF16 output in input word order.
+Each `spec/tables/NAME.bin.xz` is `lzma.compress` of `rtl-math/src/tables/NAME.bin` in Penguin `6184baa`, with Python's default settings.
+With the pinned reference submodules of atlas-torchao `eea3fae` initialized and its `src` on `PYTHONPATH`, run `python examples/designs/atlas/check_tables.py` to compare all words.
+For VSIN and VCOS, atlas-torchao differs on 1,024 encodings per table starting at magnitude 65,536.
+The RTL's `SinCos.scala` keeps the shifted angle and its negation as signed 29-bit values, and atlas-torchao does not. Penguin agrees with the RTL.
+The check pins the exact differences across all inputs.

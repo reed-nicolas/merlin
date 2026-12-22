@@ -14,7 +14,7 @@ from xdsl.ir.affine import AffineMap
 
 from merlin.compiler.interface import InterfaceError
 from merlin.compiler.lower.quant.anchored import Scalar as Builder
-from merlin.contracts.numerics.elementwise import BINARY, PREDICATES, UNARY
+from merlin.contracts.numerics.elementwise import BINARY, PREDICATES, UNARY, reference_table, table_operation
 
 
 @dataclass(frozen=True)
@@ -252,7 +252,8 @@ def mapping(design, name, result):
     rows, columns = result.shape
     _require(columns == declared["columns"] and rows <= declared["max_rows"]
              and result.operation in arithmetic["operations"]
-             and result.rounding == arithmetic["rounding"],
+             and result.rounding == arithmetic["rounding"]
+             and getattr(result, "sha256", None) == arithmetic.get("sha256"),
              "elementwise body exceeds the mapping's shape or numerical limits")
     if isinstance(result, Binary):
         _require(set(declared["instruction"]) == {"id"}, "binary lanes require a direct mapping")
@@ -270,6 +271,9 @@ def recognize(block, operations=None):
         return _binary(block, operation)
     if operations is None:
         operations = (*PREDICATES, *sorted(UNARY))
+        # Without a selected mapping the body suggests a name. Match still checks the full graph.
+        if isinstance(body, GenericOp) and body.doc is not None and table_operation(body.doc.data):
+            operations = (body.doc.data,)
     if len(block.args) == 2 and "add" in operations:
         return _binary(block, "add")
     rejection = None
@@ -280,11 +284,11 @@ def recognize(block, operations=None):
                 return result
         except InterfaceError as error:
             rejection = error
-    if set(operations) & UNARY:
+    if set(operations) - PREDICATES.keys():
         from merlin.compiler.interface.unary import match
 
         for operation in operations:
-            if operation in UNARY:
+            if operation not in PREDICATES:
                 try:
                     return match(block, operation)
                 except InterfaceError:
@@ -315,7 +319,10 @@ def witness(design, name, operation, rows):
         if len(block.args) == 2:
             empty, compute = emit_binary(operation, *block.args)
         else:
-            empty, compute = emit(block.args[0], operation, scale_code=127 if operation == "scaled_e4m3_rne" else None)
+            arithmetic = design.numerics["elementwise"][declared["semantics"]]
+            table = reference_table(arithmetic) if arithmetic["rounding"] == "table" else None
+            empty, compute = emit(block.args[0], operation, table=table,
+                                  scale_code=127 if operation == "scaled_e4m3_rne" else None)
         result = compute.results[0]
         block.add_ops([empty, compute, func.ReturnOp(result)])
         if operation == "add":
