@@ -4,6 +4,7 @@ from merlin.contracts.isa.policy import forbidden, refuse
 
 
 PREDICATES = {"add": "arith.addf", "multiply": "arith.mulf"}
+BINARY = {"add": "truncate", "subtract": "truncate", "multiply": "nearest_even", "maximum": "exact"}
 UNARY = frozenset({"clear_negative_bf16", "scaled_e4m3_rne"})
 
 
@@ -20,10 +21,12 @@ def validate_elementwise(design, instructions):
         fmt = formats.get(row["format"], {}) if isinstance(row["format"], str) else {}
         operations = row["operations"]
         if ((fmt.get("name"), fmt.get("bits"), fmt.get("kind")) != ("bf16.raw", 16, "floating")
-                or row["rounding"] != "nearest_even"
                 or not isinstance(operations, list) or not operations
-                or any(not isinstance(op, str) or op not in PREDICATES.keys() | UNARY for op in operations)
-                or len(set(operations)) != len(operations)):
+                or any(not isinstance(op, str) for op in operations)
+                or len(set(operations)) != len(operations)
+                or not (row["rounding"] == "nearest_even" and set(operations) <= PREDICATES.keys() | UNARY
+                        or row["rounding"] == "exact" and operations == ["maximum"]
+                        or row["rounding"] == "truncate" and operations in (["add"], ["subtract"]))):
             raise ValueError(f"{name}: expected supported BF16 lane operations and their rounding")
 
     for name, mapping in mappings.items():
@@ -33,16 +36,19 @@ def validate_elementwise(design, instructions):
         if (not isinstance(mapping["semantics"], str) or mapping["semantics"] not in semantics
                 or any(type(mapping[key]) is not int or mapping[key] <= 0 for key in ("columns", "max_rows"))):
             raise ValueError(f"{name}: an elementwise mapping requires semantics and positive row limits")
-        operations = semantics[mapping["semantics"]]["operations"]
-        if set(operations) <= UNARY:
-            binding = mapping["instruction"]
+        arithmetic = semantics[mapping["semantics"]]
+        operations = arithmetic["operations"]
+        binding = mapping["instruction"]
+        if set(operations) <= UNARY or isinstance(binding, dict) and set(binding) == {"id"}:
             if (len(operations) != 1 or not isinstance(binding, dict) or set(binding) != {"id"}
                     or not isinstance(binding["id"], str) or binding["id"] not in instructions):
-                raise ValueError(f"{name}: a unary lane mapping requires one explicit instruction")
+                raise ValueError(f"{name}: a direct lane mapping requires one operation and one explicit instruction")
             refuse(forbidden(design), [binding["id"]], f"elementwise mapping {name}")
         else:
-            if set(operations) & UNARY:
+            if set(operations) - PREDICATES.keys():
                 raise ValueError(f"{name}: cannot mix unary and scalar-immediate operations")
+            if arithmetic["rounding"] != "nearest_even":
+                raise ValueError(f"{name}: scalar-immediate instructions require nearest-even rounding")
             _validate_instruction(name, mapping["instruction"], instructions, operations,
                                   mapping["max_rows"], forbidden(design))
 

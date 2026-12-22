@@ -251,7 +251,7 @@ def _elementwise_dispatch(module, unit, region, sites, members, positions):
     from merlin.compiler.discovery.elementwise import computation
     from merlin.compiler.placement.outlined import insert
 
-    source, recovered, body = computation(members[-1], positions)
+    sources, recovered, body = computation(members[-1], positions)
     if recovered != tuple(members):
         raise OutlineError(f"{sites}: the selected elementwise region changed before outlining")
     attrs = {
@@ -259,7 +259,7 @@ def _elementwise_dispatch(module, unit, region, sites, members, positions):
         "sites": _strings(sites), "resident": DenseArrayBase.from_list(i64, []),
         "resident_results": DenseArrayBase.from_list(i64, []),
     }
-    return insert(module, [source], [members[-1].results[0].type], body, attrs)
+    return insert(module, sources, [members[-1].results[0].type], body, attrs)
 
 
 def outline(function: Any, placed: list[tuple[str, dict[str, Any], list[str]]], kinds: dict[int, str],

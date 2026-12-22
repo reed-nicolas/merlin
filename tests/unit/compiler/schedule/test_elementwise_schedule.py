@@ -13,7 +13,8 @@ from xdsl.rewriter import Rewriter
 
 from merlin.compiler.frontend import FrontendProgram, ir
 from merlin.compiler.placement import outlined, place
-from merlin.compiler.interface.elementwise import witness
+from merlin.compiler.interface import InterfaceError
+from merlin.compiler.interface.elementwise import emit_binary, recognize, witness
 from merlin.compiler.interface.unary import emit
 from merlin.compiler.pipeline import lower_prepared
 from merlin.contracts import load_design
@@ -54,6 +55,148 @@ def placed_chain(spec):
     entry.body.block.insert_op_before(add, return_)
     return_.operands = add.results
     return module
+
+
+def test_direct_scalar_instruction_binds_one_operation_and_a_full_tile(spec):
+    row = spec.software["elementwise_mappings"]["vpu_scalar"]
+    semantics = spec.numerics["elementwise"]["scalar_bf16"]
+
+    def direct(operations, instruction):
+        return replace(spec, numerics=spec.numerics | {"elementwise": {
+            "scalar_bf16": semantics | {"operations": operations}}},
+            software=spec.software | {"elementwise_mappings": {
+                "vpu_scalar": row | {"instruction": {"id": instruction}}}})
+
+    design = direct(["multiply"], "VPU_EXEC")
+    source = witness(design, "vpu_scalar", "multiply", 64)
+    assert PlacedProgram(source, design).contracts()[0]["elementwise"]["immediate_bits"] == 0x3f90
+    add = direct(["add"], "VPU_EXEC")
+    dispatch, = outlined.dispatches(ir.parse(witness(add, "vpu_scalar", "add", 64)))
+    assert len(dispatch.block.args) == 1 and dispatch.elementwise().immediate_bits == 0x3f90
+    with pytest.raises(ValueError, match="complete declared tile"):
+        witness(design, "vpu_scalar", "multiply", 63)
+    with pytest.raises(ValueError, match="one operation"):
+        direct(["add", "multiply"], "VPU_EXEC")
+    with pytest.raises(ValueError, match="explicit instruction"):
+        direct(["multiply"], "missing")
+
+
+@pytest.fixture
+def binary_spec(spec):
+    semantics = {"format": "bf16", "rounding": "truncate", "operations": ["add"]}
+    mapping = {"semantics": "sum", "columns": 8, "max_rows": 2, "instruction": {"id": "VPU_EXEC"}}
+    return replace(spec, numerics=spec.numerics | {"elementwise": {"sum": semantics}},
+                   software=spec.software | {"elementwise_mappings": {"sum": mapping}})
+
+
+@pytest.mark.parametrize("broadcast", [True, False])
+def test_truncating_add_preserves_both_inputs_and_rounds_in_f32(binary_spec, broadcast):
+    tile = builtin.TensorType(builtin.bf16, (2, 8))
+    rhs = builtin.TensorType(builtin.bf16, (8,)) if broadcast else tile
+    body = func.FuncOp("forward", ([tile, rhs], [tile]))
+    empty, add = emit_binary("add", *body.args)
+    body.body.block.add_ops([empty, add, func.ReturnOp(*add.results)])
+    source = FrontendProgram.from_prepared_ir("sum", ir.print_generic(builtin.ModuleOp([body])))
+    plan = {"schema": "merlin.plan", "placement": {"automatic": {}}}
+    placed = lower_prepared(source, [binary_spec], plan, outlined=True)
+    module = ir.parse(placed.text)
+    dispatch, = outlined.dispatches(module)
+    assert tuple(dispatch.call.operand_types) == (tile, rhs)
+    assert dispatch.elementwise().rounding == "truncate"
+
+    # 1 - 2^-30 rounds back to 1 in f32. 1 + 3/512 distinguishes truncation from BF16 RNE.
+    x = [0x3f80, 0x3f80, 0x8000, 0x8000, 0x7f80, 0xff80, 0xffc1, 0x0001]
+    y = [0xb080, 0x3bc0, 0x8000, 0x0000, 0xff80, 0x3f80, 0x0000, 0x0001]
+    expected = [0x3f80, 0x3f80, 0x8000, 0x0000, 0x7fc0, 0xff80, 0x7fc0, 0x0002]
+    left = np.array([x, [0] * 8], dtype=np.uint16)
+    right = np.array(y if broadcast else [y, x], dtype=np.uint16)
+    inputs = [a.view(storage_dtype("bf16")) for a in (left, right)]
+    actual, = evaluate(module, inputs)
+    second = [0xb080, 0x3bc0, 0, 0, 0xff80, 0x3f80, 0, 1] if broadcast else [
+        0x3f80, 0x3f80, 0, 0, 0x7f80, 0xff80, 0x7fc0, 1]
+    np.testing.assert_array_equal(actual.view(np.uint16), [expected, second])
+
+
+def test_truncating_add_checks_the_rounding_and_row(binary_spec):
+    module = ir.parse(witness(binary_spec, "sum", "add", 2))
+    dispatch, = outlined.dispatches(module)
+    shift = next(op for op in dispatch.block.walk() if isinstance(op, arith.ShRUIOp))
+    shift.rhs.owner.properties["value"] = builtin.IntegerAttr(15, builtin.i32)
+    with pytest.raises(ValueError, match="declared arithmetic"):
+        outlined.verify(module, [binary_spec])
+    inner = next(op for op in dispatch.block.ops if isinstance(op, GenericOp)).body.block
+    for op in reversed(tuple(inner.ops)):
+        inner.erase_op(op)
+    plain = arith.AddfOp(*inner.args[:2])
+    inner.add_ops([plain, YieldOp(plain.result)])
+    with pytest.raises(ValueError, match="declared arithmetic"):
+        outlined.verify(module, [binary_spec])
+    wrong = Block(arg_types=[dispatch.block.args[0].type, builtin.TensorType(builtin.bf16, (2,))])
+    with pytest.raises(ValueError, match="matching tile or row"):
+        emit_binary("add", *wrong.args)
+    with pytest.raises(ValueError, match="rounding"):
+        replace(binary_spec, numerics=binary_spec.numerics | {"elementwise": {
+            "sum": binary_spec.numerics["elementwise"]["sum"] | {"operations": ["multiply"]}}})
+
+
+def test_scale_and_bias_bind_distinct_full_tile_instructions():
+    design = load_design(ATLAS)
+    tile = design.software["configuration"]["tile"]
+    for name, op, mnemonic, rounding in (("scale", "multiply", "VMUL_BF16", "nearest_even"),
+                                         ("bias", "add", "VADD_BF16", "truncate")):
+        assert design.software["elementwise_mappings"][name]["instruction"] == {"id": mnemonic}
+        module = ir.parse(witness(design, name, op, tile))
+        dispatch, = outlined.dispatches(module)
+        assert dispatch.elementwise().rounding == rounding
+        if name == "scale":
+            literal = next(op for op in dispatch.block.ops if isinstance(op, arith.ConstantOp))
+            literal.properties["value"] = builtin.FloatAttr(0.125, builtin.bf16)
+            outlined.verify(module, [design])
+            assert dispatch.elementwise().immediate_bits == 0x3e00
+        else:
+            assert dispatch.block.args[1].type.get_shape() == (tile,)
+
+
+def test_atlas_scale_and_bias_canonicalize_negative_nan():
+    design = load_design(ATLAS)
+    # Penguin 6184baa, RTL numerics. Scale by 2^-3 or add the broadcast row.
+    tile = np.tile(np.array([0xffc1, 0x7f80, 0x8000, 0x0080, 0x3f80, 0x3f80, 0x000c, 0x0014], np.uint16), (32, 4))
+    row = np.tile(np.array([0, 0xff80, 0x8000, 0x8080, 0xb080, 0x3bc0, 1, 1], np.uint16), 4)
+    bf16 = builtin.TensorType(builtin.bf16, (32, 32))
+    scale = func.FuncOp("forward", ([bf16], [bf16]))
+    empty, op = emit_binary("multiply", scale.args[0], 0x3e00)
+    scale.body.block.add_ops([empty, op, func.ReturnOp(*op.results)])
+    for module, inputs, expected in (
+        (builtin.ModuleOp([scale]), [tile], [0x7fc0, 0x7f80, 0x8000, 0x0010, 0x3e00, 0x3e00, 2, 2]),
+        (ir.parse(witness(design, "bias", "add", 32)), [tile, row],
+         [0x7fc0, 0x7fc0, 0x8000, 0, 0x3f80, 0x3f80, 0x000d, 0x0015]),
+    ):
+        actual, = evaluate(module, [a.view(storage_dtype("bf16")) for a in inputs])
+        np.testing.assert_array_equal(actual.view(np.uint16), np.tile(expected, (32, 4)))
+
+
+def test_subtract_truncates_and_maximum_keeps_the_total_order():
+    design = load_design(ATLAS)
+    # 1 - 2^-10 distinguishes truncation from BF16 RNE. The maximum orders negative NaN below every number.
+    x, y = (np.tile(np.array(words, np.uint16), (32, 4)).view(storage_dtype("bf16")) for words in (
+        [0x3f80, 0x7f80, 0x8000, 0xffc1, 0x7fc1, 0x0000, 0xbf80, 0xc000],
+        [0x3a80, 0x7f80, 0x0000, 0x3f80, 0x7f80, 0x8000, 0xc000, 0xbf80]))
+    for name, expected in (("subtract", [0x3f7f, 0x7fc0, 0x8000, 0x7fc0, 0x7fc0, 0x0000, 0x3f80, 0xbf80]),
+                           ("maximum", [0x3f80, 0x7f80, 0x0000, 0x3f80, 0x7fc1, 0x0000, 0xbf80, 0xbf80])):
+        actual, = evaluate(ir.parse(witness(design, name, name, 32)), [x, y])
+        np.testing.assert_array_equal(actual.view(np.uint16), np.tile(expected, (32, 4)))
+
+
+def test_binary_lane_checks_the_graph_and_the_literal_side():
+    tile = builtin.TensorType(builtin.bf16, (32, 32))
+    f = func.FuncOp("forward", ([tile], [tile]))
+    empty, op = emit_binary("subtract", 0xc300, f.args[0])
+    f.body.block.add_ops([empty, op, func.ReturnOp(*op.results)])
+    decoded = recognize(f.body.block)
+    assert (decoded.immediate_bits, decoded.immediate_index) == (0xc300, 0)
+    op.properties["doc"] = builtin.StringAttr("multiply")
+    with pytest.raises(InterfaceError, match="declared arithmetic"):
+        recognize(f.body.block)
 
 
 def test_placement_covers_all_elementwise_matches():

@@ -4,13 +4,17 @@ from dataclasses import dataclass
 import struct
 
 from xdsl.dialects import arith, func, tensor
-from xdsl.dialects.builtin import FloatAttr, NoneAttr, TensorType, bf16, f32
+from xdsl.dialects.builtin import (
+    AffineMapAttr, FloatAttr, IntegerAttr, NoneAttr, StringAttr, TensorType, bf16, f32, i16, i32,
+)
+from xdsl.dialects.linalg.attrs import IteratorTypeAttr
 from xdsl.dialects.linalg.ops import GenericOp, YieldOp
-from xdsl.ir import Operation
+from xdsl.ir import Block, Operation, Region
 from xdsl.ir.affine import AffineMap
 
 from merlin.compiler.interface import InterfaceError
-from merlin.contracts.numerics.elementwise import PREDICATES, UNARY
+from merlin.compiler.lower.quant.anchored import Scalar as Builder
+from merlin.contracts.numerics.elementwise import BINARY, PREDICATES, UNARY
 
 
 @dataclass(frozen=True)
@@ -147,6 +151,99 @@ def scalar(block):
     return Scalar(operation, bits >> 16, shape)
 
 
+@dataclass(frozen=True)
+class Binary:
+    operation: str
+    shape: tuple[int, int]
+    rounding: str
+    immediate_bits: int | None = None
+    immediate_index: int | None = None
+
+
+def lane_graph(block):
+    """Compare exact lane bodies independently of source provenance."""
+    if len(tuple(block.walk())) > 80:
+        raise InterfaceError("lane body exceeds the scalar proof budget")
+    graph = Block(arg_types=block.arg_types)
+    values = dict(zip(block.args, graph.args, strict=True))
+    graph.add_ops(op.clone(values) for op in block.ops)
+    for op in graph.walk():
+        op.attributes = {key: attr for key, attr in op.attributes.items() if not key.startswith("prov.")}
+    return graph
+
+
+def emit_binary(operation, lhs, rhs):
+    """Build an exact BF16 lane equation with a tile, row, or raw BF16 literal."""
+    _require(all(0 <= v <= 65535 for v in (lhs, rhs) if type(v) is int), "invalid BF16 literal")
+    inputs = [v for v in (lhs, rhs) if type(v) is not int]
+    _require(operation in BINARY and inputs and all(isinstance(v.type, TensorType)
+             and v.type.element_type == bf16 and isinstance(v.type.encoding, NoneAttr) for v in inputs),
+             "binary mapping requires dense BF16 inputs")
+    typ = inputs[0].type
+    shape = typ.get_shape()
+    _require(len(shape) == 2 and min(shape) > 0 and (inputs[-1].type == typ or
+             operation == "add" and inputs[-1].type.get_shape() == shape[1:]),
+             "expected a tile and a matching tile or row")
+    identity = AffineMapAttr(AffineMap.identity(2))
+    maps = [identity if v.type == typ else AffineMapAttr(AffineMap.from_callable(lambda i, j: (j,)))
+            for v in inputs]
+    empty = tensor.EmptyOp([], typ)
+    block = Block(arg_types=[bf16] * (len(inputs) + 1))
+    b = Builder(block)
+    e = b.emit
+    args = iter(block.args)
+    x, y = [e(arith.BitcastOp, b.constant(v, i16), bf16) if type(v) is int else next(args)
+            for v in (lhs, rhs)]
+    if operation == "maximum":
+        def key(value):
+            bits = e(arith.BitcastOp, value, i16)
+            sign = e(arith.ShRSIOp, bits, b.constant(15, i16))
+            return e(arith.XOrIOp, bits, e(arith.AndIOp, sign, b.constant(0x7fff, i16)))
+
+        result = e(arith.SelectOp, e(arith.CmpiOp, key(x), key(y), "sgt"), x, y)
+    else:
+        op = {"add": arith.AddfOp, "subtract": arith.SubfOp, "multiply": arith.MulfOp}[operation]
+        total = e(op, e(arith.ExtFOp, x, f32), e(arith.ExtFOp, y, f32))
+        nan = e(arith.CmpfOp, total, total, "uno")
+        if BINARY[operation] == "nearest_even":
+            result = e(arith.SelectOp, nan, e(arith.BitcastOp, b.constant(0x7fc0, i16), bf16),
+                       e(arith.TruncFOp, total, bf16))
+        else:
+            high = e(arith.ShRUIOp, e(arith.BitcastOp, total, i32), b.constant(16))
+            bits = e(arith.SelectOp, nan, b.constant(0x7fc0), high)
+            result = e(arith.BitcastOp, e(arith.TruncIOp, bits, i16), bf16)
+    block.add_op(YieldOp(result))
+    doc = None if operation == "add" and len(inputs) == 2 and lhs is not rhs else StringAttr(operation)
+    return empty, GenericOp(inputs, [empty.tensor], Region(block), [*maps, identity],
+                            [IteratorTypeAttr.parallel()] * 2, [typ], doc=doc)
+
+
+def _binary(block, operation):
+    from merlin.compiler.frontend import ir
+
+    body = block.last_op.prev_op
+    _require(isinstance(body, GenericOp) and len(block.args) in (1, 2), "expected binary lane operands")
+    graph = lane_graph(block)
+    bits = None
+    if len(body.inputs) == 1:
+        literal = body.body.block.first_op
+        _require(isinstance(literal, arith.ConstantOp) and isinstance(literal.value, IntegerAttr)
+                 and literal.value.type == i16 and len(block.args) == 1, "missing BF16 literal")
+        bits = literal.value.value.data & 0xffff
+    for index in ((0, 1) if bits is not None else (None,)):
+        expected = Block(arg_types=block.arg_types)
+        args = list(expected.args)
+        if index is not None:
+            args.insert(index, bits)
+        elif len(args) == 1:
+            args *= 2
+        empty, op = emit_binary(operation, *args)
+        expected.add_ops([empty, op, func.ReturnOp(*op.results)])
+        if ir.same_typed_graph(expected, graph):
+            return Binary(operation, block.args[0].type.get_shape(), BINARY[operation], bits, index)
+    raise InterfaceError("lane body differs from its declared arithmetic")
+
+
 def mapping(design, name, result):
     """Bind the observed computation to a declaration, never to source labels."""
     declared = design.software.get("elementwise_mappings", {}).get(name)
@@ -157,15 +254,24 @@ def mapping(design, name, result):
              and result.operation in arithmetic["operations"]
              and result.rounding == arithmetic["rounding"],
              "elementwise body exceeds the mapping's shape or numerical limits")
-    if result.operation in UNARY:
-        _require(rows == declared["max_rows"], "unary mapping requires the complete declared tile")
+    if isinstance(result, Binary):
+        _require(set(declared["instruction"]) == {"id"}, "binary lanes require a direct mapping")
+    if set(declared["instruction"]) == {"id"}:
+        _require(rows == declared["max_rows"], "direct mapping requires the complete declared tile")
     return declared
 
 
 def recognize(block, operations=None):
     """Recognize strict numerical semantics from the isolated computation."""
+    body = block.last_op.prev_op if isinstance(block.last_op, func.ReturnOp) else None
+    if isinstance(body, GenericOp) and body.doc is not None and body.doc.data in BINARY:
+        operation = body.doc.data
+        _require(operations is None or operation in operations, "binary operation differs from mapping")
+        return _binary(block, operation)
     if operations is None:
         operations = (*PREDICATES, *sorted(UNARY))
+    if len(block.args) == 2 and "add" in operations:
+        return _binary(block, "add")
     rejection = None
     if set(operations) & PREDICATES.keys():
         try:
@@ -194,23 +300,35 @@ def witness(design, name, operation, rows):
     from merlin.compiler.placement import outlined
 
     declared = design.software.get("elementwise_mappings", {}).get(name)
-    _require(declared is not None and operation in PREDICATES.keys() | UNARY,
+    _require(declared is not None and operation in design.numerics["elementwise"][declared["semantics"]]["operations"],
              "unknown elementwise probe mapping or operation")
-    if operation in UNARY:
+    if operation not in PREDICATES or operation == "add" and set(declared["instruction"]) == {"id"}:
         from xdsl.dialects import builtin
-        from xdsl.ir import Block, Region
 
         from merlin.compiler.interface.unary import emit
 
         typ = TensorType(bf16, (rows, declared["columns"]))
-        block = Block(arg_types=[typ])
-        empty, compute = emit(block.args[0], operation, scale_code=127 if operation == "scaled_e4m3_rne" else None)
+        inputs = [typ]
+        if operation in BINARY:
+            inputs.append(TensorType(bf16, (declared["columns"],)) if operation == "add" else typ)
+        block = Block(arg_types=inputs)
+        if len(block.args) == 2:
+            empty, compute = emit_binary(operation, *block.args)
+        else:
+            empty, compute = emit(block.args[0], operation, scale_code=127 if operation == "scaled_e4m3_rne" else None)
         result = compute.results[0]
         block.add_ops([empty, compute, func.ReturnOp(result)])
+        if operation == "add":
+            # A direct add may instead bind a scalar immediate.
+            decoded = recognize(block)
+            try:
+                mapping(design, name, decoded)
+            except InterfaceError:
+                return _scalar_witness(design, name, operation, rows, declared)
         module = builtin.ModuleOp([], {outlined.UNITS: builtin.DictionaryAttr({
             design.name: builtin.StringAttr(design.sha256),
         })})
-        entry = func.FuncOp("forward", ([typ], [result.type]))
+        entry = func.FuncOp("forward", (block.arg_types, [result.type]))
         module.body.block.add_op(entry)
         attributes = {key: builtin.StringAttr(value) for key, value in
                       {"unit": design.name, "mapping": name, "kind": "elementwise"}.items()}
@@ -221,6 +339,13 @@ def witness(design, name, operation, rows):
         entry.body.block.add_ops((call, func.ReturnOp(*call.results)))
         outlined.verify(module, [design])
         return ir.print_generic(module)
+    return _scalar_witness(design, name, operation, rows, declared)
+
+
+def _scalar_witness(design, name, operation, rows, declared):
+    from merlin.compiler.frontend import ir
+    from merlin.compiler.placement import outlined
+
     shape = f"tensor<{rows}x{declared['columns']}xbf16>"
     alu = PREDICATES[operation]
     direct_body = f"""

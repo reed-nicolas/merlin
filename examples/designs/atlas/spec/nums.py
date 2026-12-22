@@ -98,8 +98,15 @@ class AtlasMath:
         }
 
 
+# VMUL_BF16 restores the scale after the last readout. VADD_BF16 adds bias
+# in f32 after the output cast, then keeps bits 31:16. Both return 0x7fc0
+# for every NaN result, including negative NaNs, and preserve signed zeros.
 # Portable names for the lane equations of relu_bf16 and VFP8PACK.
 ELEMENTWISE = {
+    "maximum": {"format": "result", "rounding": "exact", "operations": ["maximum"]},
+    "subtract": {"format": "result", "rounding": "truncate", "operations": ["subtract"]},
+    "scale": {"format": "result", "rounding": "nearest_even", "operations": ["multiply"]},
+    "bias": {"format": "result", "rounding": "truncate", "operations": ["add"]},
     "relu": {"format": "result", "rounding": "nearest_even", "operations": ["clear_negative_bf16"]},
     "pack_fp8": {"format": "result", "rounding": "nearest_even", "operations": ["scaled_e4m3_rne"]},
 }
