@@ -198,12 +198,19 @@ def _image_ports(rows):
 
 
 def _typed_slice(module, rows, entry):
-    """Return the calls of one image as placed MLIR with its call's ports."""
+    """Return the calls of one image as placed MLIR with its call's ports.
+
+    The text states only the computation, so equal images are equal text. Functions are named by
+    call position, and source sites and provenance stay with the program.
+    """
     inputs, outputs = _image_ports(rows)
+    names = {}
+    for index, row in enumerate(rows):
+        names.setdefault(row.function, f"__merlin_dispatch_{index}")
     block = Block(arg_types=[value.type for value in inputs])
     mapped = dict(zip(inputs, block.args, strict=True))
     for row in rows:
-        clone = func.CallOp(row.call.callee, [mapped[value] for value in row.call.operands], row.call.result_types)
+        clone = func.CallOp(names[row.function], [mapped[value] for value in row.call.operands], row.call.result_types)
         mapped.update(zip(row.call.results, clone.results, strict=True))
         block.add_op(clone)
     block.add_op(func.ReturnOp(*(mapped[value] for value in outputs)))
@@ -215,7 +222,11 @@ def _typed_slice(module, rows, entry):
         kept = [index for index in attributes["resident_results"].get_values()
                 if row.call.results[index] not in outputs]
         attributes["resident_results"] = builtin.DenseArrayBase.from_list(builtin.i64, kept)
+        attributes["sites"] = builtin.ArrayAttr([])
         functions.append(row.function.clone())
+        functions[-1].sym_name = builtin.StringAttr(names[row.function])
+        for op in functions[-1].walk():
+            op.attributes = {key: value for key, value in op.attributes.items() if not key.startswith("prov.")}
         functions[-1].attributes[outlined.PLACEMENT] = builtin.DictionaryAttr(attributes)
     sliced = builtin.ModuleOp([function, *functions])
     sliced.attributes.update(module.attributes)

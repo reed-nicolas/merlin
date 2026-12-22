@@ -279,6 +279,45 @@ def test_image_graph_refuses_a_program_with_residency_requests():
         PlacedProgram(lowered.text, design).image_graph({(0,): "first", (1,): "second"})
 
 
+def test_equal_images_share_a_slice_until_a_constant_or_an_operand_order_differs():
+    design = load_design(ATLAS)
+    scale, subtract = (outlined.dispatches(ir.parse(witness(design, *row, 32)))[0].function
+                       for row in (("scale", "multiply"), ("subtract", "subtract")))
+
+    def slices(factor=1.125, swap=False):
+        """Two images of a scale and a subtraction. Names, sites, and provenance always differ between them."""
+        module = ir.parse(witness(design, "scale", "multiply", 32))
+        block = ir.entry_function(module).body.block
+        call, ret = block.ops
+        block.erase_op(call, safe_erase=False)
+        module.body.block.erase_op(module.body.block.last_op)
+        value = block.args[0]
+        for image in range(2):
+            for step in (scale, subtract):
+                function = step.clone()
+                function.sym_name = name = builtin.StringAttr(f"image_{image}_{step.sym_name.data}")
+                function.attributes[outlined.PLACEMENT] = builtin.DictionaryAttr(
+                    {**function.attributes[outlined.PLACEMENT].data, "sites": builtin.ArrayAttr([name])})
+                for op in function.walk():
+                    if op.name == "linalg.generic":
+                        op.attributes["prov.original_sites"] = builtin.ArrayAttr([name])
+                    elif op.name == "arith.constant" and step is scale and image:
+                        op.value = builtin.FloatAttr(factor, builtin.bf16)
+                module.body.block.add_op(function)
+                operands = [value] if step is scale else [value, call.operands[0]][::-1 if swap and image else 1]
+                call = func.CallOp(name.data, operands, [value.type])
+                block.insert_op_before(call, ret)
+                value = call.results[0]
+        ret.operands = [value]
+        return PlacedProgram(ir.print_generic(module), design).image_graph({(0, 1): "first", (2, 3): "second"})[1]
+
+    equal = slices()
+    assert equal["first"] == equal["second"] and "prov." not in equal["first"]
+    outlined.verify(ir.parse(equal["first"]), [design])
+    for planted in (slices(factor=1.25), slices(swap=True)):
+        assert planted["first"] == equal["first"] != planted["second"]
+
+
 def test_group_slice_returns_a_live_exit_in_producer_order():
     design, source = placed_program(live_exit=True)
     graph, slices, _ = PlacedProgram(source, design).image_graph(SELECTION)
