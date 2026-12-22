@@ -3,7 +3,7 @@
 from dataclasses import asdict
 
 from xdsl.dialects import arith, func, tensor
-from xdsl.dialects.builtin import Float8E4M3FNType, TensorType, bf16
+from xdsl.dialects.builtin import Float8E4M3FNType, TensorType, bf16, i32
 from xdsl.dialects.linalg.ops import GenericOp
 from xdsl.ir import Block, Region
 
@@ -25,9 +25,11 @@ def _dependencies(root):
         if value in seen:
             continue
         seen.add(value)
-        if isinstance(owner, _SETUP):
+        # An i32 input of the root is a live exponent, however the host built it.
+        live = value in root.inputs and isinstance(value.type, TensorType) and value.type.element_type == i32
+        if isinstance(owner, _SETUP) and not live:
             selected = setup
-        elif isinstance(value.type, TensorType) and value.type.element_type == bf16:
+        elif isinstance(value.type, TensorType) and value.type.element_type in (bf16, i32):
             inputs.append(value)
             continue
         elif isinstance(owner, GenericOp):
@@ -68,7 +70,7 @@ def regions(design, ops, *, limit=None):
     for root in ops:
         if (not isinstance(root, GenericOp) or len(root.results) != 1 or not root.results[0].uses
                 or not isinstance(typ := root.results[0].type, TensorType)
-                or typ.element_type not in (bf16, Float8E4M3FNType())
+                or typ.element_type not in (bf16, Float8E4M3FNType(), i32)
                 or len(typ.get_shape()) != 2):
             continue
         try:
