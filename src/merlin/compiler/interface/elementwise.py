@@ -277,7 +277,8 @@ def mapping(design, name, result):
              and result.operation in arithmetic["operations"]
              and result.rounding == arithmetic["rounding"]
              and getattr(result, "sha256", None) == arithmetic.get("sha256")
-             and getattr(result, "nan", None) == arithmetic.get("nan"),
+             and getattr(result, "nan", None) == arithmetic.get("nan")
+             and list(getattr(result, "exponent", None) or ()) == arithmetic.get("exponent", []),
              "elementwise body exceeds the mapping's shape or numerical limits")
     if isinstance(result, Binary):
         _require(set(declared["instruction"]) == {"id"}, "binary lanes require a direct mapping")
@@ -349,6 +350,7 @@ def witness(design, name, operation, rows):
             table = reference_table(arithmetic) if arithmetic["rounding"] == "table" else None
             exponent = block.args[1] if len(block.args) > 1 else None
             empty, compute = emit(block.args[0], operation, table=table, exponent=exponent, nan=arithmetic.get("nan"),
+                                  limits=arithmetic.get("exponent"),
                                   scale_code=127 if operation == "scaled_e4m3_rne" else None)
         result = compute.results[0]
         block.add_ops([empty, compute, func.ReturnOp(result)])

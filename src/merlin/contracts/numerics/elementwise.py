@@ -28,11 +28,16 @@ def is_nan(word):
 def _rounds(row):
     """A row with a NaN word names one operation that computes in f32 and then rounds once."""
     operations, rounding = row["operations"], row["rounding"]
+    if "exponent" in row:
+        limits = row["exponent"]
+        return (rounding == "nearest_even" and operations == ["exponent_scaled_e4m3_rne"] and "nan" not in row
+                and isinstance(limits, list) and len(limits) == 2 and all(type(v) is int for v in limits)
+                and -127 <= limits[0] <= limits[1] <= 127)
     if "nan" in row:
         return (type(row["nan"]) is int and is_nan(row["nan"]) and len(operations) == 1
                 and (rounding in ("nearest_even", "truncate") and operations[0] in ROUNDED
                      or rounding == "nearest_even" and operations[0] == "row_sum_f32_tree_broadcast"))
-    plain = (PREDICATES.keys() | UNARY) - EXACT - {"row_sum_f32_tree_broadcast"}
+    plain = (PREDICATES.keys() | UNARY) - EXACT - {"row_sum_f32_tree_broadcast", "exponent_scaled_e4m3_rne"}
     return (rounding == "nearest_even" and set(operations) <= plain
             or rounding == "exact" and len(operations) == 1 and operations[0] in EXACT)
 
@@ -60,8 +65,8 @@ def validate_elementwise(design, instructions):
         table = isinstance(row, dict) and row.get("rounding") == "table"
         if table:
             fields.update({"sha256", "words_xz"})
-        elif isinstance(row, dict) and "nan" in row:
-            fields.add("nan")
+        elif isinstance(row, dict):
+            fields |= {"nan", "exponent"} & row.keys()
         if (not isinstance(name, str) or not name.isidentifier()
                 or not isinstance(row, dict) or set(row) != fields):
             raise ValueError("invalid elementwise numerical semantics")
@@ -74,7 +79,7 @@ def validate_elementwise(design, instructions):
                 or any(not isinstance(op, str) for op in operations)
                 or len(set(operations)) != len(operations)
                 or not (table or _rounds(row))):
-            raise ValueError(f"{name}: expected supported BF16 lane operations, rounding, and NaN word")
+            raise ValueError(f"{name}: expected supported BF16 lane operations, rounding, NaN word, and exponent range")
         if table:
             if len(operations) != 1 or not table_operation(operations[0]):
                 raise ValueError(f"{name}: expected one distinct unary table operation")
