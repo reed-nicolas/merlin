@@ -76,6 +76,44 @@ def test_a_workspace_beyond_the_offsets_of_a_pointer_list_is_refused():
         static_driver(graph, inputs=["x"], returns=["y"], types=types, entries=[("fill", None)])
 
 
+def test_static_driver_refuses_a_null_pointer_in_any_place(tmp_path):
+    cc = shutil.which("cc")
+    if cc is None:
+        pytest.skip("C compiler is required")
+    names = [f"x{i}" for i in range(5000)]
+    graph = link_regions([dict(target="device", inputs=names, outputs=["y"])], ["y"], lambda _: None, inputs=names)
+    types = {slot: Param(slot, "i8", (1,)) for slot in (*names, "y")}
+    driver = static_driver(graph, inputs=names, returns=["y"], types=types, entries=[("call", None)])
+    source = tmp_path / "null.c"
+    source.write_text(driver.source + f"""
+static int calls;
+int call(void *context, const void *const *inputs, void *const *outputs) {{
+    (void)context; (void)inputs; (void)outputs;
+    return ++calls < 0;
+}}
+int main(void) {{
+    static _Alignas(16) unsigned char workspace[{driver.workspace_bytes}];
+    static const void *inputs[5000];
+    int8_t byte = 0;
+    void *outputs[] = {{&byte}};
+    for (int i = 0; i < 5000; ++i) inputs[i] = &byte;
+    if (merlin_forward(NULL, inputs, outputs, workspace, sizeof workspace) || calls != 1) return 1;
+    for (int i = 0; i < 5000; ++i) {{
+        inputs[i] = NULL;
+        if (merlin_forward(NULL, inputs, outputs, workspace, sizeof workspace) != -1) return 2;
+        inputs[i] = &byte;
+    }}
+    if (merlin_forward(NULL, NULL, outputs, workspace, sizeof workspace) != -1) return 3;
+    outputs[0] = NULL;
+    if (merlin_forward(NULL, inputs, outputs, workspace, sizeof workspace) != -1) return 4;
+    return calls != 1;
+}}
+""")
+    binary = tmp_path / "null"
+    subprocess.run([cc, "-std=c11", "-pedantic-errors", "-Wall", "-Wextra", "-Werror", "-O2", source, "-o", binary], check=True)
+    subprocess.run([binary], check=True)
+
+
 def test_static_driver_executes_native_and_callback_regions(tmp_path):
     cc = shutil.which("cc")
     if cc is None:
