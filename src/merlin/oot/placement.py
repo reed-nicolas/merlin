@@ -99,10 +99,11 @@ class PlacedProgram:
         if ([index for indices, _ in ordered for index in indices] != list(range(len(self.dispatches)))
                 or len(set(symbols)) != len(symbols)):
             raise ValueError("an image graph requires distinct symbols covering each dispatch once")
+        plan = self.schedule.record()
         for indices, _ in ordered:
             if len(indices) > 1:
                 unit = self.dispatches[indices[0]].unit
-                program.group(self.schedule, indices, independent=unit in self._independent_units)
+                program.group(self.schedule, indices, independent=unit in self._independent_units, plan=plan)
         module = self.module.clone()
         entry = ir.entry_function(module)
         block = entry.body.block

@@ -192,7 +192,7 @@ def group_candidates(schedule: ProgramSchedule, *, max_members=8, limit=64) -> d
     return {"groups": candidates, "limit_reached": False, "max_members": max_members}
 
 
-def group(schedule: ProgramSchedule, indices: Sequence[int], *, independent=False) -> DispatchGroup:
+def group(schedule: ProgramSchedule, indices: Sequence[int], *, independent=False, plan=None) -> DispatchGroup:
     """Derive the ABI of a contiguous same-target group.
 
     Typed images may opt into independent chains with one port per external
@@ -200,8 +200,9 @@ def group(schedule: ProgramSchedule, indices: Sequence[int], *, independent=Fals
 
     Keep every externally observed result in producer/port order. Unused
     results retain their ABI slots so grouping does not erase a declared result.
+    ``plan`` is the schedule's record when the caller checks several groups.
     """
-    plan = schedule.record()
+    plan = schedule.record() if plan is None else plan
     return _group(plan, tuple(dispatch_steps(plan)), indices, independent=independent)
 
 

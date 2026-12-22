@@ -170,6 +170,43 @@ def test_image_graph_slices_groups_and_singletons_and_outlines_host_spans(progra
             placed.image_graph(selection)
 
 
+@pytest.mark.parametrize(("tail", "message"), [
+    ("chain", None), ("apart", "connected SSA"), ("split", "cannot cross a host operation")])
+def test_image_graph_checks_every_group_against_one_schedule_record(monkeypatch, tail, message):
+    from merlin.compiler.schedule.program import ProgramSchedule
+
+    _, source = placed_program()
+    design = load_design(ATLAS)
+    del design.software["programming"]["independent_dispatches"]
+    module = ir.parse(source)
+    outlined.stamp(module, {design.name: design.sha256})
+    ret = ir.entry_function(module).body.block.last_op
+    third = ret.operands[0]
+    operand = third if tail == "chain" else third.owner.operands[0]
+    if tail == "split":
+        host = arith.AddfOp(third, third)
+        ret.parent.insert_op_before(host, ret)
+        operand = host.result
+    function = outlined.dispatches(module)[-1].function.clone()
+    function.properties["sym_name"] = builtin.StringAttr("fourth")
+    module.body.block.add_op(function)
+    fourth = func.CallOp("fourth", [operand], [operand.type])
+    ret.parent.insert_op_before(fourth, ret)
+    ret.operands = [fourth.results[0] if tail == "chain" else third, *([] if tail == "chain" else fourth.results)]
+    ir.entry_function(module).update_function_type()
+    placed = PlacedProgram(ir.print_generic(module), design)
+    records, record = [], ProgramSchedule.record
+    monkeypatch.setattr(ProgramSchedule, "record", lambda self: records.append(self) or record(self))
+    selection = {(0, 1): "good", (2, 3): "last"}
+    if message is None:
+        _, slices, _ = placed.image_graph(selection)
+        assert [len(outlined.dispatches(ir.parse(slices[name]))) for name in ("good", "last")] == [2, 2]
+    else:
+        with raises(ValueError, contains=message):
+            placed.image_graph(selection)
+    assert len(records) == 1
+
+
 @pytest.mark.parametrize("shared", [True, False])
 def test_independent_image_keeps_ssa_identity_and_return_order(program, shared, tmp_path):
     from merlin.compiler.schedule import program as schedule
