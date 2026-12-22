@@ -8,8 +8,11 @@ from merlin.contracts.isa.policy import forbidden, refuse
 
 
 PREDICATES = {"add": "arith.addf", "multiply": "arith.mulf"}
+ROWS = frozenset({"row_sum_f32_tree", "row_max_total"})
+BROADCAST = {op + "_broadcast": op for op in ROWS}
 BINARY = {"add": "truncate", "subtract": "truncate", "multiply": "nearest_even", "maximum": "exact"}
-UNARY = frozenset({"clear_negative_bf16", "scaled_e4m3_rne"})
+UNARY = ROWS | frozenset(BROADCAST) | {"clear_negative_bf16", "scaled_e4m3_rne"}
+EXACT = {"row_max_total", "row_max_total_broadcast", "maximum"}
 
 
 def table_operation(op):
@@ -49,8 +52,9 @@ def validate_elementwise(design, instructions):
                 or not isinstance(operations, list) or not operations
                 or any(not isinstance(op, str) for op in operations)
                 or len(set(operations)) != len(operations)
-                or not (table or row["rounding"] == "nearest_even" and set(operations) <= PREDICATES.keys() | UNARY
-                        or row["rounding"] == "exact" and operations == ["maximum"]
+                or not (table or row["rounding"] == "nearest_even"
+                        and set(operations) <= (PREDICATES.keys() | UNARY) - EXACT
+                        or len(operations) == 1 and row["rounding"] == "exact" and operations[0] in EXACT
                         or row["rounding"] == "truncate" and operations in (["add"], ["subtract"]))):
             raise ValueError(f"{name}: expected supported BF16 lane operations and their rounding")
         if table:
@@ -60,13 +64,17 @@ def validate_elementwise(design, instructions):
 
     for name, mapping in mappings.items():
         if (not isinstance(name, str) or not name.isidentifier() or name in design.software["mappings"]
-                or not isinstance(mapping, dict) or set(mapping) != {"semantics", "columns", "max_rows", "instruction"}):
+                or not isinstance(mapping, dict) or set(mapping) - {"result_shape"} != {"semantics", "columns", "max_rows", "instruction"}):
             raise ValueError(f"{name}: invalid elementwise mapping fields or name")
         if (not isinstance(mapping["semantics"], str) or mapping["semantics"] not in semantics
                 or any(type(mapping[key]) is not int or mapping[key] <= 0 for key in ("columns", "max_rows"))):
             raise ValueError(f"{name}: an elementwise mapping requires semantics and positive row limits")
         arithmetic = semantics[mapping["semantics"]]
         operations = arithmetic["operations"]
+        if set(operations) & (ROWS | BROADCAST.keys()) and mapping["columns"] not in (2, 4, 8, 16, 32):
+            raise ValueError(f"{name}: a row operation requires a power-of-two width from 2 to 32")
+        if mapping.get("result_shape") != ([mapping["max_rows"], 1] if set(operations) & ROWS else None):
+            raise ValueError(f"{name}: a row reduction, and nothing else, declares a [rows, 1] result")
         binding = mapping["instruction"]
         if (arithmetic["rounding"] == "table" or set(operations) <= UNARY
                 or isinstance(binding, dict) and set(binding) == {"id"}):
@@ -114,3 +122,29 @@ def _validate_instruction(name, binding, instructions, operations, max_rows, pol
                    for value in opcodes.values()) or len(set(opcodes.values())) != len(opcodes)):
         raise ValueError(f"{name}: elementwise selector or immediate disagrees with the declared ISA")
     refuse(policy, [binding["id"]], f"elementwise mapping {name}")
+
+
+def validate_row_programs(design, instructions):
+    """Stages name an ISA instruction and read inputs, earlier results, or literal lane words."""
+    programs = design.software.get("row_programs", {})
+    if not isinstance(programs, dict):
+        raise ValueError("expected named row programs")
+    for name, program in programs.items():
+        if (not isinstance(name, str) or not name.isidentifier()
+                or not isinstance(program, dict) or set(program) != {"inputs", "stages"}):
+            raise ValueError("invalid row program")
+        inputs, stages = program["inputs"], program["stages"]
+        if (not isinstance(inputs, list) or not inputs
+                or any(not isinstance(v, str) or not v.isidentifier() for v in inputs)
+                or len(set(inputs)) != len(inputs) or not isinstance(stages, list) or not stages):
+            raise ValueError(f"{name}: invalid row inputs or stages")
+        values = set(inputs)
+        for stage in stages:
+            if (not isinstance(stage, list) or len(stage) not in (3, 4)
+                    or not isinstance(stage[0], str) or not stage[0].isidentifier() or stage[0] in values
+                    or not isinstance(stage[1], str) or stage[1] not in instructions
+                    or not all(v in values if isinstance(v, str) else type(v) is int and 0 <= v <= 65535
+                               for v in stage[2:])):
+                raise ValueError(f"{name}: invalid row stage or undefined operand")
+            values.add(stage[0])
+        refuse(forbidden(design), [stage[1] for stage in stages], f"row program {name}")

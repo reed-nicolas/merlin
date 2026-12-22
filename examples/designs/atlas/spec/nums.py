@@ -126,6 +126,10 @@ def _reference(name):
 # Portable names for the lane equations of relu_bf16 and VFP8PACK.
 ELEMENTWISE = {
     **{name: _reference(name) for name in TABLES},
+    "row_max": {"format": "result", "rounding": "exact", "operations": ["row_max_total"]},
+    "row_sum": {"format": "result", "rounding": "nearest_even", "operations": ["row_sum_f32_tree"]},
+    "peak": {"format": "result", "rounding": "exact", "operations": ["row_max_total_broadcast"]},
+    "sum": {"format": "result", "rounding": "nearest_even", "operations": ["row_sum_f32_tree_broadcast"]},
     "maximum": {"format": "result", "rounding": "exact", "operations": ["maximum"]},
     "subtract": {"format": "result", "rounding": "truncate", "operations": ["subtract"]},
     "scale": {"format": "result", "rounding": "nearest_even", "operations": ["multiply"]},

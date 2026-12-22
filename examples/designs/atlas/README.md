@@ -37,6 +37,31 @@ For aligned DMA and vector moves, the analysis reports exact VMEM and matrix-reg
 
 [Simulator configuration](sims/) · [Source provenance](provenance/)
 
+## Evaluate row operations
+
+Run the Atlas reference from the Merlin checkout with NumPy.
+
+```python
+import numpy as np
+from examples.designs.atlas.spec.rows import evaluate
+
+x = np.array([[0, -0., -1000, -np.inf]], dtype=np.float32)
+assert evaluate("softmax", x).tolist() == [[0x3f00, 0x3f00, 0, 0]]
+```
+
+The [reference](spec/rows.py) accepts FP32 or raw BF16 rows and returns BF16 words.
+For `residual_add`, pass raw BF16 tiles of the same shape as `data` and `residual`.
+It reuses the truncating `bias` mapping with two tile inputs to `VADD_BF16`.
+Pass the exported `epsilon` for `layer_norm` and `rms_norm`.
+Both GELU approximations use `gelu_tanh`, with two multiplies for the cube.
+For `sigmoid` and `silu`, subtract the input from zero, floor at -128, apply VEXP, add one, and take the reciprocal.
+SiLU multiplies this gate by the original input.
+For a sinusoidal embedding, compute `angle = evaluate("phase", steps, frequencies=freq)` once.
+VMUL rounds both operands before multiplication.
+Pass the BF16 words to the unary tables with `evaluate("sin", angle)` and `evaluate("cos", angle)`.
+The software view lists each program's inputs and ordered instructions in `row_programs`.
+Each reduction produces one BF16 word per register pair before reducing the partials.
+
 ## Check the unary tables
 
 The unary references contain every little-endian BF16 output in input word order.
