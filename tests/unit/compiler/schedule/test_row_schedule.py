@@ -6,8 +6,11 @@ from pathlib import Path
 import numpy as np
 import pytest
 from xdsl.dialects import arith, builtin, func
+from xdsl.ir import Block
 
 from merlin.compiler.frontend import FrontendProgram, ir
+from merlin.compiler.interface import InterfaceError
+from merlin.compiler.interface.elementwise import mapping, recognize
 from merlin.compiler.interface.unary import emit
 from merlin.compiler.pipeline import lower_prepared
 from merlin.compiler.placement import outlined
@@ -60,6 +63,24 @@ def test_row_mapping(name):
     mapping["columns"] = 24
     with pytest.raises(ValueError, match="power-of-two width"):
         design.validate()
+
+
+@pytest.mark.parametrize("name", ["peak", "sum"])
+def test_row_body_has_the_width_of_its_mapping(name):
+    design = load_design(SPEC)
+    row = design.numerics["elementwise"][name]
+
+    def body(width):
+        block = Block(arg_types=[builtin.TensorType(builtin.bf16, (32, width))])
+        empty, op = emit(block.args[0], *row["operations"], nan=row.get("nan"))
+        block.add_ops([empty, op, func.ReturnOp(*op.results)])
+        return recognize(block)
+
+    mapping(design, name, body(32))
+    with pytest.raises(InterfaceError, match="mapping's shape"):
+        mapping(design, name, body(16))
+    with pytest.raises(InterfaceError, match="power-of-two row width"):
+        body(24)
 
 
 def test_residual_add_places_two_independent_tiles_on_the_truncating_adder():
@@ -208,7 +229,6 @@ def test_spelled_row_refuses_a_row_it_cannot_spell(name, width, reason):
 
 
 def test_row_program_requires_complete_tiles_and_unique_mappings():
-    from merlin.compiler.interface import InterfaceError
     from merlin.compiler.interface.rows import emit_rows
 
     design = load_design(SPEC)
@@ -225,7 +245,6 @@ def test_row_program_requires_complete_tiles_and_unique_mappings():
 
 
 def test_binary_lane_checks_the_graph_and_the_literal_side():
-    from merlin.compiler.interface import InterfaceError
     from merlin.compiler.interface.elementwise import emit_binary, recognize
 
     tile = builtin.TensorType(builtin.bf16, (32, 32))
