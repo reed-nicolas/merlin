@@ -11,8 +11,9 @@ PREDICATES = {"add": "arith.addf", "multiply": "arith.mulf"}
 ROWS = frozenset({"row_sum_f32_tree", "row_max_total"})
 BROADCAST = {op + "_broadcast": op for op in ROWS}
 BINARY = {"add": "truncate", "subtract": "truncate", "multiply": "nearest_even", "maximum": "exact"}
-UNARY = ROWS | frozenset(BROADCAST) | {"clear_negative_bf16", "scaled_e4m3_rne"}
-EXACT = {"row_max_total", "row_max_total_broadcast", "maximum"}
+UNARY = ROWS | frozenset(BROADCAST) | {"clear_negative_bf16", "scaled_e4m3_rne", "exponent_scaled_e4m3_rne",
+                                       "finite_peak_exponent"}
+EXACT = {"row_max_total", "row_max_total_broadcast", "maximum", "finite_peak_exponent"}
 
 
 def table_operation(op):

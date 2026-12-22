@@ -281,7 +281,7 @@ def recognize(block, operations=None):
         # Without a selected mapping the body suggests a name. Match still checks the full graph.
         if isinstance(body, GenericOp) and body.doc is not None and table_operation(body.doc.data):
             operations = (body.doc.data,)
-    if len(block.args) == 2 and "add" in operations:
+    if len(block.args) == 2 and "add" in operations and block.args[1].type.element_type == bf16:
         return _binary(block, "add")
     rejection = None
     if set(operations) & PREDICATES.keys():
@@ -322,13 +322,16 @@ def witness(design, name, operation, rows):
         inputs = [typ]
         if operation in BINARY:
             inputs.append(TensorType(bf16, (declared["columns"],)) if operation == "add" else typ)
+        elif operation == "exponent_scaled_e4m3_rne":
+            inputs.append(TensorType(builtin.i32, (1, 1)))
         block = Block(arg_types=inputs)
-        if len(block.args) == 2:
+        if operation in BINARY:
             empty, compute = emit_binary(operation, *block.args)
         else:
             arithmetic = design.numerics["elementwise"][declared["semantics"]]
             table = reference_table(arithmetic) if arithmetic["rounding"] == "table" else None
-            empty, compute = emit(block.args[0], operation, table=table,
+            exponent = block.args[1] if len(block.args) > 1 else None
+            empty, compute = emit(block.args[0], operation, table=table, exponent=exponent,
                                   scale_code=127 if operation == "scaled_e4m3_rne" else None)
         result = compute.results[0]
         block.add_ops([empty, compute, func.ReturnOp(result)])
