@@ -1,0 +1,163 @@
+"""Calls of one looped tile definition share a run of its body, and each keeps its own operands and result."""
+
+from collections import Counter
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+
+from merlin.common.placed_ir import PLACEMENT
+from merlin.verification import reference
+
+CHAINS, DEPTH = 70, 3  # more chains than one run takes, each a sum over three tiles
+
+
+def body(rhs="%b[%col, %k]", amount="%one32", b="tensor<3x4xi32>"):
+    """A looped tile: seed + sum over k of a[row, k] * b[col, k], shifted left by ``amount``."""
+    column = "affine_map<(d0, d1) -> (d0, d1)>"
+    return f"""
+      func.func private @tile(%a: tensor<2x4xi32>, %b: {b}, %seed: tensor<2x3xi32>) -> tensor<2x3xi32>
+          attributes {{"{PLACEMENT}" = "unit"}} {{
+        %out = tensor.empty() : tensor<2x3xi32>
+        %r = linalg.generic {{indexing_maps = [{column}, {column}], iterator_types = ["parallel", "parallel"]}}
+            ins(%seed : tensor<2x3xi32>) outs(%out : tensor<2x3xi32>) {{
+        ^bb0(%s: i32, %unused: i32):
+          %row = linalg.index 0 : index
+          %col = linalg.index 1 : index
+          %zero = arith.constant 0 : index
+          %one = arith.constant 1 : index
+          %end = arith.constant 4 : index
+          %one32 = arith.constant 1 : i32
+          %sum = scf.for %k = %zero to %end step %one iter_args(%t = %s) -> (i32) {{
+            %x = tensor.extract %a[%row, %k] : tensor<2x4xi32>
+            %y = tensor.extract {rhs} : {b}
+            %p = arith.muli %x, %y : i32
+            %n = arith.addi %t, %p : i32
+            scf.yield %n : i32
+          }}
+          %shifted = arith.shli %sum, {amount} : i32
+          linalg.yield %shifted : i32
+        }} -> tensor<2x3xi32>
+        func.return %r : tensor<2x3xi32>
+      }}"""
+
+
+def program(tile=None, chains=CHAINS, b="tensor<3x4xi32>"):
+    """Chains one after another, so each call but the first of a chain reads the call right before it."""
+    kind, seed = f"(tensor<2x4xi32>, {b}, tensor<2x3xi32>) -> tensor<2x3xi32>", "tensor<2x3xi32>"
+    lines = [f"%r{c}_{k} = func.call @tile(%a{c}, %b{k}, {f'%r{c}_{k - 1}' if k else '%seed'}) : {kind}"
+             for c in range(chains) for k in range(DEPTH)]
+    arguments = [f"%a{c}: tensor<2x4xi32>" for c in range(chains)] + [f"%b{k}: {b}" for k in range(DEPTH)]
+    results = ", ".join(f"%r{c}_{DEPTH - 1}" for c in range(chains))
+    types = ", ".join([seed] * chains)
+    return "builtin.module {" + (tile or body()) + f"""
+      func.func @forward({", ".join(arguments)}, %seed: {seed}) -> ({types}) {{
+        {chr(10).join(lines)}
+        func.return {results} : {types}
+      }}
+    }}"""
+
+
+def inputs(chains=CHAINS, b=(3, 4)):
+    rng = np.random.default_rng(0)
+    shapes = [(2, 4)] * chains + [b] * DEPTH + [(2, 3)]
+    return [rng.integers(-1 << 31, 1 << 31, shape, np.int64).astype(np.int32) for shape in shapes]
+
+
+def run(text, arguments, **options):
+    """Every observed result in order, and how many calls shared a run."""
+    seen, runs = [], Counter()
+
+    def observe(op, index, values):
+        seen.append((op.name, index, [np.asarray(value).tobytes() for value in values]))
+
+    outputs = reference.evaluate(reference.parse(text), arguments, observe=observe, tile_runs=runs, **options)
+    return [value.tobytes() for value in outputs], seen, dict(runs)
+
+
+def alone(text, arguments):
+    return run(text, arguments, substitute=lambda *_: None)
+
+
+def test_every_call_keeps_its_result_and_its_turn(monkeypatch):
+    sizes, real = [], reference._evaluate_tiles
+    monkeypatch.setattr(reference, "_evaluate_tiles", lambda f, calls: sizes.append(len(calls)) or real(f, calls))
+    outputs, seen, runs = run(program(), inputs())
+    expected = alone(program(), inputs())
+    assert (outputs, seen) == expected[:2] and len(set(outputs)) == CHAINS
+    assert runs == {"shared": CHAINS * DEPTH} and expected[2] == {"alone": CHAINS * DEPTH}
+    assert max(sizes) == 64 and sum(sizes) == CHAINS * DEPTH
+
+
+def test_a_call_waits_for_the_results_it_reads():
+    outputs, _seen, runs = run(program(chains=1), inputs(1))
+    assert outputs == alone(program(chains=1), inputs(1))[0] and runs == {"alone": DEPTH}
+
+
+@pytest.mark.parametrize("tile", [0, 31, 63])
+def test_a_wrong_word_in_one_tile_of_a_run_fails_the_check(monkeypatch, tile):
+    from merlin.compiler import pipeline
+    from merlin.compiler.normalize import check as normalize_check
+
+    text, real = program(), reference._evaluate_tiles
+    prepared = SimpleNamespace(name="forward", dialects=(), prepared_text=text)
+    normalized = SimpleNamespace(bind=lambda arguments: arguments)
+    monkeypatch.setattr(normalize_check, "_arguments", lambda *_: inputs())
+    before = pipeline._run(text, inputs())
+    good = pipeline.check(None, prepared, normalized, text, before=before)
+    assert good["ok"] and good["tile_runs"] == {"shared": CHAINS * DEPTH}
+
+    ran = []
+
+    def wrong(function, calls):
+        results = real(function, calls)
+        if not ran:
+            results[tile][0][1, 2] ^= 1
+        ran.append(len(calls))
+        return results
+
+    monkeypatch.setattr(reference, "_evaluate_tiles", wrong)
+    report = pipeline.check(None, prepared, normalized, text, before=before)
+    assert ran[0] == 64 and not report["ok"] and report["outputs_bit_exact"].count(False) == 1
+    ran.clear()
+    _outputs, seen, _runs = run(text, inputs())
+    differ = [index for (name, index, a), (_n, _i, b) in zip(seen, alone(text, inputs())[1]) if name == "func.call" and a != b]
+    chain = differ[0] // DEPTH
+    assert differ == list(range(chain * DEPTH, (chain + 1) * DEPTH))  # the broken call and the calls that read it
+
+
+@pytest.mark.parametrize("change", ["indexing map", "whole tensor", "scalar argument"])
+def test_a_body_that_cannot_share_a_run_runs_alone_and_is_counted(change):
+    text, arguments = program(), inputs()
+    if change == "indexing map":
+        text = text.replace("(d0, d1) -> (d0, d1)>, affine_map<(d0, d1) -> (d0, d1)", "(d0, d1) -> (d0, d1)>, affine_map<(d0, d1) -> (d1, d0)")
+        text = text.replace("tensor<2x3xi32>", "tensor<2x2xi32>").replace("tensor<3x4xi32>", "tensor<2x4xi32>")
+        arguments = inputs(b=(2, 4))
+        arguments[-1] = arguments[-1][:, :2]
+    elif change == "whole tensor":
+        text = text.replace("%r = linalg.generic", "%copy = arith.addi %seed, %seed : tensor<2x3xi32>\n%r = linalg.generic")
+    else:
+        text = program(body(rhs="%b[]", b="tensor<i32>"), b="tensor<i32>")
+        arguments = inputs(b=())
+    outputs, seen, runs = run(text, arguments)
+    assert (outputs, seen) == alone(text, arguments)[:2] and runs == {"alone": CHAINS * DEPTH}
+
+
+def test_an_error_in_one_tile_of_a_run_names_its_call():
+    text = program(body(amount="%x")).replace("%shifted =", "%x = tensor.extract %a[%row, %zero] : tensor<2x4xi32>\n%shifted =")
+    text = text.replace("%x = tensor.extract %a[%row, %k]", "%w = tensor.extract %a[%row, %k]").replace("muli %x", "muli %w")
+    arguments = [np.abs(value) % 7 for value in inputs()]
+    assert run(text, arguments)[2] == {"shared": CHAINS * DEPTH}
+    arguments[40][1, 0] = 32  # a shift by the width of the type is poison
+    for form in (run, alone):
+        with pytest.raises(reference.ReferenceError, match=rf"op {40 * DEPTH} \(func.call.*shli by an amount"):
+            form(text, arguments)
+
+
+def test_a_replaced_result_reaches_its_readers():
+    def substitute(op, index, results, _env):
+        return [results[0] + 1] if op.name == "func.call" and index == 1 else None
+
+    outputs, _seen, runs = run(program(), inputs(), substitute=substitute)
+    expected = run(program(), inputs())[0]
+    assert runs == {"alone": CHAINS * DEPTH} and [a != b for a, b in zip(outputs, expected)] == [True] + [False] * (CHAINS - 1)

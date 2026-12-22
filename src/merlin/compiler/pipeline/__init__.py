@@ -32,6 +32,7 @@ from __future__ import annotations
 import hashlib
 import json
 import time
+from collections import Counter
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
 from importlib import import_module
@@ -192,7 +193,7 @@ class Lowered:
 
 
 def _run(
-    text: str, arguments: list[np.ndarray], *, dialects=(), evaluate_bound=None
+    text: str, arguments: list[np.ndarray], *, dialects=(), evaluate_bound=None, tile_runs=None
 ) -> tuple[list[np.ndarray], dict[int, np.ndarray]]:
     """Outputs and every recorded int8 conversion, including those committed inside dispatches."""
     from merlin.verification import reference
@@ -215,7 +216,7 @@ def _run(
             record(op, results[0])
 
     return reference.evaluate(reference.parse(text, dialects=dialects), arguments, observe=observe,
-                              evaluate_bound=evaluate), conversions
+                              evaluate_bound=evaluate, tile_runs=tile_runs), conversions
 
 
 def check(bundle_dir: Path, prepared: Any, normalized: Any, text: str, *, before=None,
@@ -233,7 +234,7 @@ def check(bundle_dir: Path, prepared: Any, normalized: Any, text: str, *, before
         arguments = golden.arguments
     options = {"dialects": prepared.dialects, "evaluate_bound": evaluate_bound}
     before = before or _run(prepared.prepared_text, arguments, **options)
-    after = _run(text, normalized.bind(arguments), **options)
+    after = _run(text, normalized.bind(arguments), tile_runs=(tile_runs := Counter()), **options)
     if evaluate_bound is None:
         outputs = [bool(np.array_equal(a, b, equal_nan=np.issubdtype(np.asarray(a).dtype, np.floating)))
                    for a, b in zip(before[0], after[0], strict=True)]
@@ -249,7 +250,7 @@ def check(bundle_dir: Path, prepared: Any, normalized: Any, text: str, *, before
             "outputs_bit_exact": outputs,
             **({"cpu_golden_bit_exact": against_golden} if against_golden is not None else {}),
             "conversions_compared": len(read | (set(after[1]) & set(before[1]))),
-            "differing_conversions": differing[:20]}
+            "differing_conversions": differing[:20], "tile_runs": dict(tile_runs)}
 
 
 def _dispatch_benchmark(runner, bundle, prepared, normalized, text, kinds, reference, *,
