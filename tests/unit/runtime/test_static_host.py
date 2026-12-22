@@ -42,6 +42,27 @@ def test_static_driver_compiles_native_prototypes_and_empty_slots(tmp_path, size
     subprocess.run([cc, "-std=c11", "-pedantic-errors", "-fsyntax-only", source], check=True)
 
 
+def test_the_largest_call_alone_decides_the_host_frame(tmp_path):
+    """One callback splits an input into 768 tiles, and one native region takes them all as C arguments."""
+    cc = shutil.which("gcc")
+    if cc is None:
+        pytest.skip("GCC is required for -fstack-usage")
+    tiles = [f"tile{i}" for i in range(768)]
+    regions = [dict(target="device", inputs=["input"], outputs=tiles), dict(target="host", inputs=tiles, outputs=["result"])]
+    graph = link_regions(regions, ["result"], lambda _: None, inputs=["input"])
+    types = {slot: Param(slot, "i32", (4,)) for slot in ("input", *tiles, "result")}
+    join = [Param(slot, "i32", (4,), output=slot == "result") for slot in (*tiles, "result")]
+    driver = static_driver(graph, inputs=["input"], returns=["result"], types=types,
+                           entries=[("split", None), ("join", join)])
+    source = tmp_path / "driver.c"
+    source.write_text(driver.source + "int run(void *context, const void *const *in, void *const *out, void *workspace) {\n"
+                      f"  return merlin_forward(context, in, out, workspace, {driver.workspace_bytes}u);\n}}\n")
+    subprocess.run([cc, "-std=c11", "-Os", "-ffunction-sections", "-fdata-sections", "-fstack-usage", "-c", source],
+                   cwd=tmp_path, check=True)
+    frames = [int(line.split("\t")[1]) for line in (tmp_path / "driver.su").read_text().splitlines()]
+    assert 768 * 8 < max(frames) < 7168  # the pointers of one call, below the 8192 bytes that a deploy declares
+
+
 def test_static_driver_executes_native_and_callback_regions(tmp_path):
     cc = shutil.which("cc")
     if cc is None:
