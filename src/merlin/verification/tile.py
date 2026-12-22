@@ -15,11 +15,16 @@ def evaluator(designs):
     return partial(_evaluate, designs, signatures)
 
 
+def answers_source_tiles_only(evaluate_bound):
+    """Whether this is an :func:`evaluator`, which answers no placed call and nothing in the body of one."""
+    return type(evaluate_bound) is partial and evaluate_bound.func is _evaluate
+
+
 def anchored_words(activation, weight, seed=None, *, m, n, k):
     """Evaluate every cell of an anchored tile at once, equal bit for bit to ``anchored_tile``."""
     a = np.frombuffer(activation, np.uint8).astype(np.int64).reshape(m, 1, k)
     b = np.frombuffer(weight, np.uint8).astype(np.int64).reshape(1, n, k)
-    seed = np.frombuffer(seed or bytes(2 * m * n), "<u2").astype(np.int64).reshape(m, n)
+    seed = np.frombuffer(bytes(2 * m * n) if seed is None else seed, "<u2").astype(np.int64).reshape(m, n)
     for codes in (a, b):
         field = codes >> 3 & 15
         if np.any((codes != 0) & ((field == 0) | (field == 15) & (codes & 7 == 7))):
@@ -33,7 +38,6 @@ def anchored_words(activation, weight, seed=None, *, m, n, k):
     terms = np.dstack([product << 1 - carry, np.where(seed, 128 | seed & 127, 0)])
     exponent = np.dstack([(a >> 3 & 15) + (b >> 3 & 15) - 14 + carry, field - 127])
     anchor = np.where(terms, exponent, -1024).max(axis=2) + (k + 1).bit_length() + 1
-    # A shift past 63 bits leaves zero, as the unbounded shift of the scalar form does.
     aligned = terms << 24 >> np.minimum(anchor[:, :, None] - np.where(terms, exponent, -1024), 63)
     total = np.where(np.dstack([(a ^ b) >> 7, seed >> 15]), -aligned, aligned).sum(axis=2)
     magnitude = np.abs(total)
