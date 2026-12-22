@@ -90,7 +90,6 @@ class AtlasTarget:
             "mappings": {f"{dot.unit.lower()}_matmul": dot.mapping(self.tile, cfg.weight_slots) for dot in self.dot},
             "programming": {
                 "image_capacity": self.image_capacity(),
-                "independent_dispatches": True,
                 "ingress": "host_run_csr", "issue_order": "in_order", "hazard_policy": "software_scheduled",
                 "retirement": "scalar_issue_with_asynchronous_engine_completion",
                 "wait_instructions": list(self.wait_instructions),

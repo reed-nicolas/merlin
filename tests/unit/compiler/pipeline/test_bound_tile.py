@@ -448,7 +448,7 @@ def test_tile_pins_follow_a_design_changed_between_passes():
     design = load_design(Path(__file__).resolve().parents[4] / "examples/designs/atlas/spec")
     module = two_outlined_tiles(design)
     outlined.verify(module, [design])
-    design.software["programming"]["independent_dispatches"] = "changed"
+    design.software["programming"]["issue_order"] = "changed"
     with raises(InterfaceError, contains="design table does not match"):
         outlined.verify(module, [design])
     module.attributes[outlined.UNITS] = DictionaryAttr({design.name: StringAttr(design.sha256)})

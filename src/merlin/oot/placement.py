@@ -3,6 +3,7 @@
 from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict
+from itertools import pairwise
 
 from xdsl.dialects import builtin, func
 from xdsl.ir import Block, Region
@@ -28,8 +29,6 @@ class PlacedProgram:
         self.module = ir.parse(source, dialects=dialects)
         designs = [design] if isinstance(design, Design) else design
         outlined.verify(self.module, designs)
-        self._independent_units = {d.name for d in designs
-                                   if d.software["programming"].get("independent_dispatches") is True}
         self.schedule = (program.build(self.module, verified=True) if schedule is None
                          else program.read(schedule, self.module, verified=True))
         self.dispatches = tuple(outlined.dispatches(self.module))
@@ -82,15 +81,14 @@ class PlacedProgram:
 
     def image_ports(self, rows):
         """Return external operands and escaping results in the unit's image ABI order."""
-        return _image_ports(rows, independent=rows[0].unit in self._independent_units)
+        return _image_ports(rows)
 
     def image_graph(self, selection: Mapping[tuple[int, ...], str]) -> tuple[str, dict[str, str], dict[str, str]]:
         """Return a typed call graph, its placed image slices, and its outlined host regions.
 
-        By default each symbol covers one dispatch or a connected group.
-        Units declaring independent_dispatches can share an image across
-        chains and use one port per input. Slices keep the tensor types and port
-        order for ``link_runtime_calls``. Host spans keep their graph ABI.
+        Each symbol covers adjacent calls of one unit, which need no connection,
+        and each external value gets one port. Slices keep the tensor types and
+        port order for ``link_runtime_calls``. Host spans keep their graph ABI.
         """
         if self._bound or self.module.attributes.get(outlined.REUSE, builtin.ArrayAttr([])).data:
             raise ValueError("an image graph requires an unbound program with materialized residency")
@@ -99,10 +97,6 @@ class PlacedProgram:
         if ([index for indices, _ in ordered for index in indices] != list(range(len(self.dispatches)))
                 or len(set(symbols)) != len(symbols)):
             raise ValueError("an image graph requires distinct symbols covering each dispatch once")
-        for indices, _ in ordered:
-            if len(indices) > 1:
-                unit = self.dispatches[indices[0]].unit
-                program.group(self.schedule, indices, independent=unit in self._independent_units)
         module = self.module.clone()
         entry = ir.entry_function(module)
         block = entry.body.block
@@ -123,8 +117,9 @@ class PlacedProgram:
 
         for indices, symbol in ordered:
             members = [rows[index] for index in indices]
-            independent = members[0].unit in self._independent_units
-            text, inputs, outputs = _typed_slice(module, members, entry.sym_name.data, independent=independent)
+            if any(b.call.prev_op is not a.call or b.unit != a.unit for a, b in pairwise(members)):
+                raise ValueError("an image requires adjacent calls of one unit")
+            text, inputs, outputs = _typed_slice(module, members, entry.sym_name.data)
             slices[symbol] = text
             calls = {row.call for row in members}
             devices.add(site := call(symbol, inputs, outputs, members[-1].call))
@@ -192,27 +187,23 @@ class PlacedProgram:
         return row
 
 
-def _image_ports(rows, *, independent):
+def _image_ports(rows):
     """Return external operands and escaping results in image ABI order."""
     calls = {row.call for row in rows}
     produced = [value for row in rows for value in row.call.results]
     local = set(produced)
-    inputs = [value for row in rows for value in row.call.operands if value not in local]
+    inputs = list(dict.fromkeys(value for row in rows for value in row.call.operands if value not in local))
     outputs = [value for value in produced if not value.uses or any(use.operation not in calls for use in value.uses)]
-    if independent:
-        inputs = list(dict.fromkeys(inputs))
     return inputs, outputs
 
 
-def _typed_slice(module, rows, entry, *, independent):
-    """Return one dispatch or group as placed MLIR with its call's ports."""
-    inputs, outputs = _image_ports(rows, independent=independent)
+def _typed_slice(module, rows, entry):
+    """Return the calls of one image as placed MLIR with its call's ports."""
+    inputs, outputs = _image_ports(rows)
     block = Block(arg_types=[value.type for value in inputs])
-    arguments = iter(block.args)
-    mapped = dict(zip(inputs, block.args, strict=True)) if independent else {}
+    mapped = dict(zip(inputs, block.args, strict=True))
     for row in rows:
-        operands = [mapped[value] if value in mapped else next(arguments) for value in row.call.operands]
-        clone = func.CallOp(row.call.callee, operands, row.call.result_types)
+        clone = func.CallOp(row.call.callee, [mapped[value] for value in row.call.operands], row.call.result_types)
         mapped.update(zip(row.call.results, clone.results, strict=True))
         block.add_op(clone)
     block.add_op(func.ReturnOp(*(mapped[value] for value in outputs)))

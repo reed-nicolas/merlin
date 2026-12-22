@@ -161,13 +161,10 @@ argument and result types. Host declarations can be bound when the graph
 is loaded.
 
 `PlacedProgram.image_graph(selection)` builds such a graph from placed MLIR.
-The selection maps each dispatch, alone or in a connected group, to an image
-symbol. A design can declare `independent_dispatches: true` in its software
-`programming` section to allow adjacent independent chains in one image.
-Both `image_graph` and `verify_image_graph` use this declaration.
-Each external SSA value then gets one input port in first-use order.
-The backend must check physical capacity. The default and bare-pointer
-groups still require connectivity and preserve repeated operands.
+The selection maps each run of adjacent placed calls on one unit to an image
+symbol. An image can hold independent calls, and each external SSA value gets
+one input port in first-use order. The backend must check physical capacity.
+Bare-pointer groups still require connectivity and preserve repeated operands.
 Each slice is placed MLIR with its call's tensor types and port order,
 so the OOT compiler builds one image per slice. Each host span between calls
 becomes an `outline_host` region. `link_runtime_calls` checks each binding on
