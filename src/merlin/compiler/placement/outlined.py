@@ -325,7 +325,7 @@ def verify(module, designs=None, *, tiles=None):
         raise InterfaceError("placed tiles differ from the source tiles")
     verify_reuse(module, designs, placed=placed, attribute=REUSE)
     try:
-        module.verify()
+        ir.verify(module)
     except VerifyException as exc:
         raise InterfaceError("invalid standard MLIR in placed program") from exc
     entry = ir.entry_function(module).body.block
