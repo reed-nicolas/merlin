@@ -144,10 +144,9 @@ def _symbol_references(attribute):
 
 
 def _shareable(function):
-    """Only a tile as ``insert_tile`` places it, without source sites or residency, can serve several calls."""
+    """Only a bound tile without source sites or residency can serve several calls."""
     attrs, empty = function.attributes[PLACEMENT], builtin.DenseArrayBase.from_list(builtin.i64, [])
     return (isinstance(attrs, builtin.DictionaryAttr) and attrs.data.get("kind") == builtin.StringAttr("tile")
-            and attrs.data.keys() == {*PINS, "kind", "sites", "resident", "resident_results"}
             and attrs.data.get("sites") == builtin.ArrayAttr([])
             and all(attrs.data.get(key) == empty for key in ("resident", "resident_results")))
 
@@ -250,11 +249,8 @@ def tile_calls(rows):
     return {row.call: row.attributes for row in rows if row.attributes.get("kind") == builtin.StringAttr("tile")}
 
 
-def verify(module, designs=None, *, tiles=()):
-    """Verify the isolated functions, placement metadata and target arithmetic.
-
-    ``tiles`` are the records of the source tiles, which the placed tile calls must follow in order.
-    """
+def verify(module, designs=None, *, tiles=None):
+    """Verify the isolated functions, placement metadata, target arithmetic, and the order of the source ``tiles``."""
     from merlin.common.digest import is_sha256
 
     units = module.attributes.get(UNITS)
@@ -314,8 +310,7 @@ def verify(module, designs=None, *, tiles=()):
                                      for use in result.uses):
                 raise InterfaceError("resident result must have only consumers on the same unit")
         if function not in checked:
-            is_tile = attrs.get("kind") == builtin.StringAttr("tile")
-            _check_tensor_body(dispatch.block, allow_scalar_loops=is_tile)
+            _check_tensor_body(dispatch.block, allow_scalar_loops=dispatch.is_tile)
             try:
                 checked[function] = _verify_dispatch(dispatch, selected[unit] if designs is not None else None, pins)
             except ValueError as exc:
@@ -325,7 +320,7 @@ def verify(module, designs=None, *, tiles=()):
     from merlin.compiler.interface.tiles import verify_reuse
 
     placed = tile_calls(calls)
-    if tiles and ([[attrs[key].data for key in PINS] for attrs in placed.values()]
+    if tiles is not None and ([[attrs[key].data for key in PINS] for attrs in placed.values()]
                   != [[row[key] for key in PINS] for row in tiles if row["placement"] != "host"]):
         raise InterfaceError("placed tiles differ from the source tiles")
     verify_reuse(module, designs, placed=placed, attribute=REUSE)
@@ -365,6 +360,8 @@ def _verify_dispatch(dispatch, design, pins):
 
         if not is_sha256(getattr(attrs.get("contract_sha256"), "data", None)):
             raise InterfaceError("placed tile requires a numerical contract digest")
+        if attrs.keys() != {*PINS, "kind", "sites", "resident", "resident_results"}:
+            raise InterfaceError("placed tile requires its pins and no extra schedule metadata")
         if design is not None:
             verify_tile(dispatch.call, design, attributes=attrs, expected=pins)
             expected = tile_region(design, mapping, dispatch.block.arg_types).block

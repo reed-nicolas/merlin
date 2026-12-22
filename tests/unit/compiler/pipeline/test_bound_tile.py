@@ -564,8 +564,8 @@ def test_shared_tiles_refuse_bad_calls_and_definitions():
     refuse(placement("sites", ArrayAttr([StringAttr("site")])), "one direct entry-block call site")
     refuse(placement("resident_results", DenseArrayBase.from_list(i64, [0])), "one direct entry-block call site")
     refuse(placement("kind", StringAttr("elementwise")), "one direct entry-block call site")
-    refuse(placement("retain", StringAttr("weight")), "one direct entry-block call site")
-    refuse(placement("schedule", StringAttr("direct_convolution")), "one direct entry-block call site")
+    refuse(placement("retain", StringAttr("weight")), "no extra schedule metadata")
+    refuse(placement("schedule", StringAttr("direct_convolution")), "no extra schedule metadata")
     refuse(lambda _module, first, *_: first.attributes.update(extra=first.callee), "one direct entry-block call site")
 
 
@@ -592,6 +592,18 @@ def test_lowering_refuses_a_call_moved_to_another_live_tile(monkeypatch):
     monkeypatch.setattr(outlined, "materialize_tiles", moved)
     with raises(InterfaceError, contains="differ from the source tiles"):
         lower_prepared(prepared, [design], tile_recipe=recipe)
+    with raises(InterfaceError, contains="differ from the source tiles"):
+        outlined.verify(ir.parse(tile_program(design, "mxu0_matmul", outlined=True)), [design], tiles=[])
+
+
+@pytest.mark.parametrize("key", ["retain", "schedule", "other"])
+def test_a_tile_with_one_call_refuses_an_extra_key(key):
+    design = load_design(Path(__file__).resolve().parents[4] / "examples/designs/atlas/spec")
+    module = ir.parse(tile_program(design, "mxu1_matmul", outlined=True))
+    row, = outlined.dispatches(module)
+    row.function.attributes[outlined.PLACEMENT] = DictionaryAttr({**row.attributes, key: StringAttr("weight")})
+    with raises(InterfaceError, contains="no extra schedule metadata"):
+        outlined.verify(module, [design])
 
 
 def test_connect_checks_every_descriptor_before_it_changes_a_shared_program():
