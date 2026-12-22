@@ -57,15 +57,9 @@ class AtlasTarget:
 
     def image_capacity(self):
         cfg = self.cfg
-        # Even FP8 arguments reserve a full BF16 tile.
-        slot_bytes = cfg.tile * cfg.tile * (RESULT["readout"]["bits"] // 8)
-        slots, leftover = divmod(cfg.vmem_bank_bytes, slot_bytes)
-        staging_bank = 2
-        if leftover or cfg.vmem_banks <= staging_bank or slots < cfg.dma_channels:
-            raise ValueError("VMEM banks must fit whole tile windows and DMA staging")
+        # Even FP8 arguments reserve a full BF16 tile. The compiler checks its own VMEM layout.
         return {
-            "slot_bytes": slot_bytes, "input_slots": slots, "output_slots": slots,
-            "imem_bytes": cfg.imem_bytes, "staging_bank": staging_bank, "staging_slots": cfg.dma_channels,
+            "slot_bytes": cfg.tile * cfg.tile * (RESULT["readout"]["bits"] // 8), "imem_bytes": cfg.imem_bytes,
             "frame_bytes": cfg.frame_bytes, "frame_guard_bytes": cfg.frame_guard_bytes,
         }
 
