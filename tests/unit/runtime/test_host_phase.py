@@ -1,4 +1,5 @@
 import json
+import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -7,8 +8,12 @@ import pytest
 
 from tests.assertions import raises
 from xdsl.dialects.arith import ConstantOp
-from xdsl.dialects.builtin import DYNAMIC_INDEX, ArrayAttr, DenseArrayBase, StringAttr, TensorType, i32, i64
-from xdsl.dialects.tensor import ConcatOp, EmptyOp, ExtractSliceOp, InsertSliceOp, SplatOp
+from xdsl.dialects.builtin import (
+    DYNAMIC_INDEX, ArrayAttr, DenseArrayBase, IntegerAttr, StringAttr, TensorType, i32, i64,
+)
+from xdsl.dialects.tensor import (
+    CollapseShapeOp, ConcatOp, EmptyOp, ExpandShapeOp, ExtractSliceOp, InsertSliceOp, SplatOp,
+)
 from xdsl.ir import Block
 
 from merlin.infra.mlir import tensor_to_llvm
@@ -173,6 +178,120 @@ int main(void) {
     subprocess.run([executable], check=True, timeout=30)
 
 
+def _groups(*sizes):
+    numbers = iter(range(sum(sizes)))
+    return ArrayAttr(ArrayAttr(IntegerAttr(next(numbers), i64) for _ in range(size)) for size in sizes)
+
+
+def _collapse(value, sizes, shape):
+    return CollapseShapeOp.build(operands=[value], result_types=[TensorType(i32, shape)],
+                                 properties={"reassociation": _groups(*sizes)})
+
+
+def _expand(value, sizes, shape):
+    return ExpandShapeOp(value, [], _groups(*sizes), shape, TensorType(i32, shape))
+
+
+@pytest.mark.parametrize("shapes", [1, 3])
+def test_outlined_host_phase_joins_the_parts_of_a_reshaped_result_in_its_memory(tmp_path, cc, shapes):
+    try:
+        for name in ("mlir-opt", "mlir-translate", "llc"):
+            llvm_tool(name)
+    except ToolNotFound as error:
+        pytest.skip(str(error))
+
+    tile, strip, whole = (TensorType(i32, shape) for shape in ((2, 3), (2, 6), (4, 6)))
+    block = Block(arg_types=[tile] * 4)
+    strips = [ConcatOp(block.args[i:i + 2], 1, strip) for i in (0, 2)]
+    join = ConcatOp([part.result for part in strips], 0, whole)
+    cut = ExtractSliceOp.from_static_parameters(join.result, (0, 0), (4, 5))
+    flat = _collapse(cut.result, [2], (20,))
+    result = _expand(flat.result, [3], (2, 5, 2))
+    ops = [*strips, join, cut, flat, result]
+    block.add_ops(ops)
+    source, buffers = tmp_path / "source.mlir", tmp_path / "buffers.mlir"
+    pipeline = tensor_to_llvm(bare_pointers=True).split(",buffer-deallocation-pipeline,", 1)[0] + ")"
+    # A join that is also returned as it is stays in that result, and the reshaped ones are copied from it.
+    source.write_text(outline_host(block.args, [result.result, flat.result, cut.result][:shapes], ops))
+    subprocess.run([llvm_tool("mlir-opt"), source, f"--pass-pipeline={pipeline}", "-o", buffers], check=True)
+    text = buffers.read_text()
+    assert (text.count("memref.copy"), text.count("memref.alloc")) == ({1: 4, 3: 6}[shapes], 0)
+
+    triple = subprocess.check_output([cc, "-dumpmachine"], text=True).strip()
+    artifact = compile_host(source, tmp_path, 4 + shapes, 30, profile=HostProfile(target_triple=triple))
+    runner = tmp_path / "runner.c"
+    runner.write_text("""
+#include <stdint.h>
+#if SHAPES == 1
+extern void forward(const int32_t *, const int32_t *, const int32_t *, const int32_t *, int32_t *);
+#else
+extern void forward(const int32_t *, const int32_t *, const int32_t *, const int32_t *,
+                    int32_t *, int32_t *, int32_t *);
+#endif
+int main(void) {
+  int32_t tiles[4][2][3], results[SHAPES][20];
+  for (int i = 0; i < 24; ++i) tiles[i / 6][i / 3 % 2][i % 3] = i;
+#if SHAPES == 1
+  forward(&tiles[0][0][0], &tiles[1][0][0], &tiles[2][0][0], &tiles[3][0][0], results[0]);
+#else
+  forward(&tiles[0][0][0], &tiles[1][0][0], &tiles[2][0][0], &tiles[3][0][0], results[0], results[1], results[2]);
+#endif
+  for (int shape = 0; shape < SHAPES; ++shape)
+    for (int row = 0; row < 4; ++row)
+      for (int column = 0; column < 5; ++column)
+        if (results[shape][5 * row + column] != tiles[row / 2 * 2 + column / 3][row % 2][column % 3]) return 1;
+  return 0;
+}
+""")
+    executable = tmp_path / "run"
+    subprocess.run([cc, f"-DSHAPES={shapes}", runner, artifact, Path(toolchain.__file__).with_name("memref_copy.c"), "-o", executable], check=True, capture_output=True)
+    subprocess.run([executable], check=True, timeout=30)
+
+
+@pytest.mark.parametrize(("steps", "temporaries"), [
+    pytest.param([(_collapse, [3, 1], (6, 2))], 0, id="collapse"),
+    pytest.param([(_collapse, [4], (12,)), (_expand, [5], (1, 1, 4, 3, 1))], 0, id="collapse-expand"),
+    pytest.param([(_collapse, [1, 3], (1, 12)), (_expand, [1, 4], (1, 1, 1, 4, 3)), (_collapse, [1, 1, 3], (1, 1, 12)),
+                  (_collapse, [2, 1], (1, 12)), (_expand, [1, 4], (1, 1, 1, 12, 1))],
+                 1, id="longer-chain")])
+def test_outlined_host_phase_copies_no_reshaped_result_onto_itself(tmp_path, steps, temporaries):
+    try:
+        opt = llvm_tool("mlir-opt")
+    except ToolNotFound as error:
+        pytest.skip(str(error))
+    block = Block(arg_types=[TensorType(i32, (1, 1, 3, 2))] * 2)
+    ops = [ConcatOp(block.args, 2, TensorType(i32, (1, 1, 6, 2)))]
+    for reshape, sizes, shape in steps:
+        ops.append(reshape(ops[-1].results[0], sizes, shape))
+    block.add_ops(ops)
+    pipeline = tensor_to_llvm(bare_pointers=True).split(",buffer-deallocation-pipeline,", 1)[0] + ")"
+    text = subprocess.run([opt, f"--pass-pipeline={pipeline}"], input=outline_host(block.args, ops[-1].results, ops),
+                          check=True, capture_output=True, text=True).stdout
+    views = dict(re.findall(r"(%\w+) = memref\.(?:subview|cast|expand_shape|collapse_shape|reinterpret_cast) (%\w+)", text))
+
+    def memory(value):
+        while value in views:
+            value = views[value]
+        return value
+
+    copies = re.findall(r"memref\.copy (%\w+), (%\w+)", text)
+    assert (len(copies), text.count("memref.alloc")) == (2 + temporaries, temporaries)
+    assert all(memory(source) != memory(target) for source, target in copies)
+
+
+@pytest.mark.parametrize(("size", "live"), [
+    pytest.param(DYNAMIC_INDEX, False, id="dynamic"), pytest.param(12, True, id="written-over-an-input")])
+def test_outlined_host_phase_keeps_the_place_of_a_reshaped_insert(size, live):
+    part, whole = TensorType(i32, (2, 3)), TensorType(i32, (4, 3))
+    block = Block(arg_types=[part, whole])
+    empty = EmptyOp((), whole)
+    insert = InsertSliceOp.from_static_parameters(block.args[0], block.args[1] if live else empty.results[0], (0, 0), (2, 3))
+    flat = CollapseShapeOp.build(operands=[insert.result], result_types=[TensorType(i32, (size,))],
+                                 properties={"reassociation": ArrayAttr([ArrayAttr(IntegerAttr(i, i64) for i in range(2))])})
+    block.add_ops([empty, insert, flat])
+    assert "tensor.expand_shape" not in outline_host(block.args, [flat.result], [empty, insert, flat])
+
+
 def test_outlined_host_phase_keeps_a_join_with_a_dynamic_result():
     part = TensorType(i32, (2, 3))
     block = Block(arg_types=[part] * 2)
@@ -259,7 +378,7 @@ def test_outlined_host_phase_shares_the_slices_of_a_tensor_that_is_inserted_twic
         value = ops[-1].result
     ops.append(ExtractSliceOp.from_static_parameters(value, (0,), (12,)))
     block.add_ops(ops)
-    assert outline_host(block.args, [ops[-1].result], ops).count("tensor.extract_slice") == 10
+    assert outline_host(block.args, [ops[-1].result], ops).count("tensor.extract_slice") == 2
 
 
 def test_bf16_host_phase_uses_injected_allocator(tmp_path, cc):
