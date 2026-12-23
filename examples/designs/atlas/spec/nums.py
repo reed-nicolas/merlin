@@ -23,6 +23,9 @@ PACK_DROPPED_FRACTION_BITS = 4
 E8M0_MAX_FINITE = 254
 # A pack scale of 2^e saturates in this range, which an E8M0 byte holds as e + 127.
 SCALE_EXPONENT_RANGE = (-127, 127)
+# The exponent of the largest E4M3 binade. A pack that is scaled at run time takes its peak exponent less this.
+SCALED_PACK_HEADROOM = 8
+ABSENT = -1 << 31  # the exponent of a tile with no finite nonzero lane
 
 
 @dataclass(frozen=True)
@@ -141,13 +144,24 @@ def _pack(name, parameter, scale, **constants):
 
 
 def _exponent():
-    """floor(log2(|x|)), or the least i32 for a zero, infinite, or NaN lane, which no maximum takes."""
+    """floor(log2(|x|)) less the headroom, or the least i32 for a zero, infinite, or NaN lane, which no maximum takes."""
     magnitude, field = "(x & 32767)", "(x >> 7 & 255)"
     leading = f"{field} + 7"
     for bit in range(7, 0, -1):  # a subnormal has its leading one below bit 7
         leading = f"({bit} if {magnitude} < {1 << bit} else {leading})"
     return scalar("exponent", [("x", 16, False)], [32, True],
-                  f"absent if ({field} == 255) | ({magnitude} == 0) else {leading} - 134", {"absent": -1 << 31})
+                  f"absent if ({field} == 255) | ({magnitude} == 0) else {leading} - {134 + SCALED_PACK_HEADROOM}",
+                  {"absent": ABSENT})
+
+
+def _power():
+    """2 to the sum of two exponents, rounded to BF16. An absent one adds 0, and the sum wraps as the scalar core adds."""
+    total = "((0 if left == absent else left) + (0 if right == absent else right) + half & 4294967295) - half"
+    word = f"0 if {total} < -133 else ({total} + 127) * 128"
+    for bit in range(7):  # a subnormal is one bit
+        word = f"({1 << bit} if {total} == {bit - 133} else {word})"
+    return scalar("power", [("left", 32, True), ("right", 32, True)], [16, False], f"32640 if {total} > 127 else {word}",
+                  {"absent": ABSENT, "half": 1 << 31})
 
 
 FUNCTIONS = {row["name"]: row for row in (
@@ -156,11 +170,12 @@ FUNCTIONS = {row["name"]: row for row in (
     _pack("pack_scaled", ("exponent", 32, True), "(min(max(exponent, low), high) + 127)",
           low=SCALE_EXPONENT_RANGE[0], high=SCALE_EXPONENT_RANGE[1]),
     _exponent(),
+    _power(),
 )}
 
 
-def _function(operation, function, output, **extra):
-    return {"format": "result", "rounding": "function", "operations": [operation], "function": function,
+def _function(operation, function, output, *, lane="result", **extra):
+    return {"format": lane, "rounding": "function", "operations": [operation], "function": function,
             "output": output, **extra}
 
 
@@ -177,6 +192,7 @@ ELEMENTWISE = {
     "pack_fp8": _function("scaled_e4m3_rne", "pack", "operand"),
     "peak_exponent": _function("finite_peak_exponent", "exponent", "exponent", reduction="maximum"),
     "pack_scaled": _function("exponent_scaled_e4m3_rne", "pack_scaled", "operand"),
+    "power_of_two": _function("power_of_two_bf16", "power", "result", lane="exponent"),
     "transpose": {"format": "operand", "rounding": "exact", "operations": ["transpose_e4m3"]},
 }
 

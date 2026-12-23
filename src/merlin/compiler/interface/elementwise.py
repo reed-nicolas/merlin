@@ -344,19 +344,22 @@ def witness(design, name, operation, rows):
         from merlin.compiler.interface.unary import SOURCES, emit
 
         columns, function = declared["columns"], arithmetic["rounding"] == "function"
-        # The width of the parameter of a lane function, if it has one.
-        cell = [bits for _, bits, _ in design.numerics["functions"][arithmetic["function"]]["arguments"][1:]] if function else []
-        typ = TensorType(SOURCES.get(operation, bf16), (rows, columns))
+        # The widths of the ports of a lane function. A signed lane is one cell, and a tile is filled from two of them.
+        lane, *cell = ([bits for _, bits, _ in design.numerics["functions"][arithmetic["function"]]["arguments"]]
+                       if function else [16])
+        signed = TensorType(builtin.i32, (1, 1))
+        typ = signed if lane == 32 else TensorType(SOURCES.get(operation, bf16), (rows, columns))
         inputs = [typ]
         if operation in BINARY and operation != "multiply":
             inputs.append(TensorType(bf16, (columns,)) if operation == "add" else typ)
         elif cell == [32]:
-            inputs.append(TensorType(builtin.i32, (1, 1)))
+            inputs.append(signed)
         block = Block(arg_types=inputs)
         if operation in BINARY:
             ops = emit_binary(arithmetic, block.args[0], *(block.args[1:] or [0x3f90]))
         elif function:
-            ops = emit_function(design, declared["semantics"], *block.args, *[127] * (cell == [8]))
+            ops = emit_function(design, declared["semantics"], *block.args, *[127] * (cell == [8]),
+                                shape=(rows, columns) if lane == 32 else None)
         else:
             table = reference_table(arithmetic) if arithmetic["rounding"] == "table" else None
             ops = emit(block.args[0], operation, table=table, nan=arithmetic.get("nan"))
