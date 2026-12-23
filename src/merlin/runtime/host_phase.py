@@ -27,6 +27,14 @@ from .toolchain import NativeToolchain
 
 
 @dataclass(frozen=True)
+class DataCache:
+    """The first data cache of the host core."""
+
+    bytes: int
+    line_bytes: int
+
+
+@dataclass(frozen=True)
 class HostProfile:
     """Options and ordered link inputs supplied by the compiler repository."""
 
@@ -41,6 +49,7 @@ class HostProfile:
     optimize_host_ir: bool = False
     contraction_lanes: int = 1
     reuse_host_temporaries: bool = False
+    data_cache: DataCache | None = None
 
     @classmethod
     def load(cls, repo: Path) -> "HostProfile":
@@ -58,11 +67,13 @@ class HostProfile:
         optimize_host_ir = record.get("optimize_host_ir", False)
         contraction_lanes = record.get("contraction_lanes", 1)
         reuse_host_temporaries = record.get("reuse_host_temporaries", False)
+        data_cache = record.get("data_cache")
         if (type(expand) is not bool or (triple is not None and (not isinstance(triple, str) or not triple))
                 or not _string_list(flags)
                 or not _string_list(compatible) or (compatible and triple is None)
                 or type(optimize_host_ir) is not bool or type(contraction_lanes) is not int
-                or not 1 <= contraction_lanes <= 8 or type(reuse_host_temporaries) is not bool):
+                or not 1 <= contraction_lanes <= 8 or type(reuse_host_temporaries) is not bool
+                or (data_cache is not None and not _cache_record(data_cache))):
             raise ValueError(f"{path}: invalid host profile options")
 
         def source(name):
@@ -113,7 +124,13 @@ class HostProfile:
         return cls(expand_bf16=expand, target_triple=triple, object_flags=tuple(flags), link_inputs=links("link_inputs"),
                    compatible_triples=tuple(compatible), toolchain=runtime, cycle_reader=cycle,
                    device_link_inputs=links("device_link_inputs"), optimize_host_ir=optimize_host_ir,
-                   contraction_lanes=contraction_lanes, reuse_host_temporaries=reuse_host_temporaries)
+                   contraction_lanes=contraction_lanes, reuse_host_temporaries=reuse_host_temporaries,
+                   data_cache=DataCache(**data_cache) if data_cache else None)
+
+
+def _cache_record(value):
+    return (isinstance(value, dict) and value.keys() == {"bytes", "line_bytes"}
+            and all(type(size) is int and size > 0 for size in value.values()))
 
 
 def _string_list(values):
@@ -140,6 +157,7 @@ def compile_host(source, directory, count, timeout, *, profile=HostProfile(), st
                  entry="forward", destination=None, abi="merlin.c"):
     """Compile standard MLIR, with the bare-pointer buffer ABI when count is given. Record that ABI by its name."""
     from merlin.compiler.global_opt.host_contraction import block_host_contractions
+    from merlin.compiler.global_opt.host_permute import block_host_permutes
     from merlin.compiler.ir.certificates import ir_text
     from merlin.runtime.host_recurrence import lower_tensor_recurrences
 
@@ -155,6 +173,9 @@ def compile_host(source, directory, count, timeout, *, profile=HostProfile(), st
             rewritten = directory / "host-math.mlir"
         rewritten.write_text(ir_text(module))
         source = rewritten
+    permutes = 0
+    if profile.data_cache:
+        source, permutes = block_host_permutes(module, source, directory, profile.data_cache, timeout=timeout)
     llvm = directory / "host.llvm.mlir"
     pipeline = tensor_to_llvm(bare_pointers=True, expand_bf16=profile.expand_bf16, stack_limit=stack_limit)
     run([llvm_tool("mlir-opt"), source, f"--pass-pipeline={pipeline}", "-o", llvm], timeout=timeout,
@@ -171,6 +192,8 @@ def compile_host(source, directory, count, timeout, *, profile=HostProfile(), st
         record["llvm_opt_pipeline"] = "default<O2>"
     if profile.contraction_lanes > 1:
         record["contraction_lanes"] = profile.contraction_lanes
+    if permutes:
+        record["blocked_permutes"] = permutes
     if recurrences:
         record["owned_tensor_recurrences"] = recurrences
     if artifact.is_relative_to(directory):

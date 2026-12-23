@@ -114,6 +114,13 @@ for host contractions with an explicit ordered FMA loop, a contiguous output axi
 and a shared input load. Each output keeps its own accumulator and reduction order.
 The default is `1`. Supported widths range from `1` to `8`. [Contraction legality](../lib/transformations/global-opt/host_contraction.py)
 
+Set `data_cache` to the first data cache of the host core, for example
+`{"bytes": 16384, "line_bytes": 64}`. In a phase that reaches `compile_host`
+bufferized, a static permute that would load its cache lines more than once is
+then tiled with upstream `transform.structured.tile_using_for`. One block covers
+whole cache lines of both operands. The default leaves every loop as it is.
+[Block sizes](../lib/transformations/global-opt/host_permute.py)
+
 Set `reuse_host_temporaries` to `true` to reuse aligned space in the bufferized host graph's scratch arena. Merlin follows the aliases of each static allocation through casts, subviews and reshapes. Two buffers can share bytes when their entire chains have disjoint lifetimes. Buffers passed to external calls or used through nested or opaque operations keep separate storage. The compile receipt records the selected scratch size. The default preserves the original allocation policy.
 
 The optional `toolchain` selects the assembler and
