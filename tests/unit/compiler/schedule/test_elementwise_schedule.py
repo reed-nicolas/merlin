@@ -1038,7 +1038,8 @@ def _live_pack(design):
     source = builtin.TensorType(builtin.bf16, (tile, tile))
     results = [builtin.TensorType(builtin.Float8E4M3FNType(), (tile, tile)), builtin.TensorType(builtin.i32, (1, 1))]
     body = func.FuncOp("forward", ([source], results))
-    least, peak = emit(body.args[0], "finite_peak_exponent")
+    least, peak = emit(body.args[0], "finite_peak_exponent",
+                       offset=design.numerics["elementwise"]["peak_exponent"]["offset"])
     empty, codes = emit(body.args[0], "exponent_scaled_e4m3_rne", exponent=peak.results[0],
                         limits=design.numerics["elementwise"]["pack_scaled"]["exponent"])
     body.body.block.add_ops([least, peak, empty, codes, func.ReturnOp(codes.results[0], peak.results[0])])
@@ -1093,8 +1094,9 @@ def test_live_pack_alone_is_placed_counted_and_exact():
     for tile in _peak_tiles(side):
         magnitude = (tile & 0x7fff).astype(np.uint32)
         finite = magnitude[(magnitude < 0x7f80) & (magnitude > 0)]
-        # An independent reading of the largest finite word through float32.
-        expected = int(np.frexp((finite.max() << 16).view(np.float32))[1]) - 1 if finite.size else -1 << 31
+        # An independent reading of the largest finite word through float32. An empty tile takes no offset.
+        offset = design.numerics["elementwise"]["peak_exponent"]["offset"]
+        expected = int(np.frexp((finite.max() << 16).view(np.float32))[1]) - 1 + offset if finite.size else -1 << 31
         tile = tile.view(storage_dtype("bf16"))
         for module in (source.module, placed):
             codes, exponent = evaluate(module, [tile])
@@ -1117,6 +1119,7 @@ def test_live_pack_lanes_come_from_the_design_in_probes(monkeypatch):
     assert drawn["peak_exponent"] == ("finite_peak_exponent", ["tensor<32x32xbf16>", "tensor<1x1xi32>"])
     assert drawn["pack_scaled"] == ("exponent_scaled_e4m3_rne",
                                     ["tensor<32x32xbf16>", "tensor<1x1xi32>", "tensor<32x32xf8E4M3FN>"])
+    assert drawn["power_of_two"] == ("power_of_two_bf16", ["tensor<1x1xi32>"] * 2 + ["tensor<32x32xbf16>"])
     assert drawn["transpose"] == ("transpose_e4m3", ["tensor<32x32xf8E4M3FN>"] * 2)
 
 
@@ -1130,6 +1133,10 @@ def arm_types(text):
     ({"numerics": ("pack_scaled", {"rounding": "exact"})}, "supported BF16 lane operations"),
     ({"numerics": ("pack_scaled", {"exponent": [-128, 127]})}, "supported BF16 lane operations"),
     ({"numerics": ("peak_exponent", {"exponent": [-127, 127]})}, "supported BF16 lane operations"),
+    ({"numerics": ("peak_exponent", {"offset": 128})}, "supported BF16 lane operations"),
+    ({"numerics": ("peak_exponent", {"offset": True})}, "supported BF16 lane operations"),
+    ({"numerics": ("power_of_two", {"offset": -8})}, "supported BF16 lane operations"),
+    ({"numerics": ("power_of_two", {"rounding": "exact"})}, "supported BF16 lane operations"),
     ({"software": ("peak_exponent", {"result_shape": [1, 1]})}, "mapping fields"),
     ({"software": ("pack_scaled", {"instruction": {"id": "VNONE"}})}, "one explicit instruction"),
 ])
@@ -1145,6 +1152,8 @@ def test_malformed_live_pack_lanes_fail_at_design_load(change, error):
 
 
 @pytest.mark.parametrize(("mapping", "operation", "wrong"), [
+    ("power_of_two", "power_of_two_bf16", "absent"), ("power_of_two", "power_of_two_bf16", "low"),
+    ("peak_exponent", "finite_peak_exponent", "offset"),
     ("peak_exponent", "finite_peak_exponent", "subnormal"), ("peak_exponent", "finite_peak_exponent", "finite"),
     ("pack_scaled", "exponent_scaled_e4m3_rne", "clamp"), ("pack_scaled", "exponent_scaled_e4m3_rne", "operand"),
 ])
@@ -1160,8 +1169,10 @@ def test_reloaded_live_pack_lanes_are_checked_again(mapping, operation, wrong):
         generic = next(op for op in region.block.ops if isinstance(op, GenericOp))
         generic.properties["indexing_maps"] = builtin.ArrayAttr([generic.indexing_maps.data[0]] * 3)
     else:
-        old = constants[{"subnormal": -102, "finite": 255, "clamp": -127}[wrong]]
-        old.properties["value"] = builtin.IntegerAttr(old.value.value.data + 1, builtin.i32)
+        # A peak exponent with another offset is a valid lane, and not the one that the design declares.
+        for value, step in {"subnormal": [(-110, 1)], "finite": [(255, 1)], "clamp": [(-127, 1)], "low": [(-252, 1)],
+                            "absent": [(-1 << 31, 1)], "offset": [(-110, 1), (135, -1)]}[wrong]:
+            constants[value].properties["value"] = builtin.IntegerAttr(value + step, builtin.i32)
     with pytest.raises(ValueError, match="does not match|exceeds the mapping|invalid standard MLIR"):
         outlined.verify(ir.parse(ir.print_generic(module)), [design])
 
@@ -1203,11 +1214,54 @@ def test_only_the_live_pack_and_the_peak_exponent_take_an_exponent_operand(opera
             emit(block.args[0], "finite_peak_exponent", exponent=seed)
 
 
-def _expected_peak(tile):
-    """An independent reading of the largest finite word through float32."""
+def _expected_peak(tile, offset=-8):
+    """An independent reading of the largest finite word through float32, with the offset of the design."""
     magnitude = (tile & 0x7fff).astype(np.uint32)
     finite = magnitude[(magnitude < 0x7f80) & (magnitude > 0)]
-    return int(np.frexp((finite.max() << 16).view(np.float32))[1]) - 1 if finite.size else -1 << 31
+    return int(np.frexp((finite.max() << 16).view(np.float32))[1]) - 1 + offset if finite.size else -1 << 31
+
+
+def _power(total):
+    """The BF16 word of a power of two, from the layout of the format."""
+    if total > 127:
+        return 0x7f80
+    return total + 127 << 7 if total > -127 else 1 << total + 133 if total >= -133 else 0
+
+
+@pytest.mark.parametrize("ports", [2, 1])
+def test_a_power_of_two_fills_a_tile_from_every_sum_of_two_exponents(ports):
+    design = load_design(ATLAS)
+    side = design.software["configuration"]["tile"]
+    tile, cell = builtin.TensorType(builtin.bf16, (side, side)), builtin.TensorType(builtin.i32, (1, 1))
+    body = func.FuncOp("forward", ([cell] * ports, [tile]))
+    empty, power = emit(body.args[0], "power_of_two_bf16", exponent=body.args[1] if ports == 2 else None, result=tile)
+    body.body.block.add_ops([empty, power, func.ReturnOp(power.results[0])])
+    source = FrontendProgram.from_prepared_ir("power", ir.print_generic(builtin.ModuleOp([body])))
+    lowered = _place(source, design)
+    placed = ir.parse(lowered.text)
+    assert [row.mapping for row in outlined.dispatches(placed)] == ["power_of_two"]
+    absent = -1 << 31
+    pairs = [(low, low) for low in (absent, *range(-141, 140), 2 ** 30 - 1, -2 ** 30)]
+    if ports == 2:  # Every sum from -282 to 278, and an exponent of no value on either side.
+        pairs = [(e // 2, e - e // 2) for e in range(-282, 279)]
+        pairs += [pair for e in (-141, -8, 0, 119, absent) for pair in ((absent, e), (e, absent))]
+    for pair in pairs:
+        cells = [np.array([[e]], np.int32) for e in pair[:ports]]
+        expected = _power(sum(0 if e == absent else e for e in pair))
+        for module in (source.module, placed) if pair[0] % 16 == 0 else (placed,):
+            result, = evaluate(module, cells)
+            assert set(result.view(np.uint16).flat) == {expected}, pair
+
+
+def test_a_power_of_two_reads_signed_cells_and_fills_a_bf16_tile():
+    from merlin.compiler.interface import InterfaceError
+
+    tile, cell = builtin.TensorType(builtin.bf16, (32, 32)), builtin.TensorType(builtin.i32, (1, 1))
+    block = Block(arg_types=[cell, builtin.TensorType(builtin.i32, (1, 2))])
+    for source, exponent, result in ((0, 1, tile), (1, 0, tile), (0, None, cell), (0, None, None)):
+        with pytest.raises(InterfaceError, match="power of two"):
+            emit(block.args[source], "power_of_two_bf16",
+                 exponent=None if exponent is None else block.args[exponent], result=result)
 
 
 def _peak_chain(design, count, *, seeded):
@@ -1216,9 +1270,10 @@ def _peak_chain(design, count, *, seeded):
     cell = builtin.TensorType(builtin.i32, (1, 1))
     inputs = [builtin.TensorType(builtin.bf16, (tile, tile))] * count + [cell] * seeded
     body = func.FuncOp("forward", (inputs, [cell] * count))
+    offset = design.numerics["elementwise"]["peak_exponent"]["offset"]
     ops, results, last = [], [], body.args[count] if seeded else None
     for source in body.args[:count]:
-        least, peak = emit(source, "finite_peak_exponent", exponent=last)
+        least, peak = emit(source, "finite_peak_exponent", exponent=last, offset=offset)
         ops += [least, peak] if least is not None else [peak]
         last = peak.results[0]
         results.append(last)

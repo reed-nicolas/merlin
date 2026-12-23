@@ -22,6 +22,8 @@ PACK_DROPPED_FRACTION_BITS = 4
 E8M0_MAX_FINITE = 254
 # A pack scale of 2^e saturates in this range, which an E8M0 byte holds as e + 127.
 SCALE_EXPONENT_RANGE = (-127, 127)
+# A pack scaled at run time subtracts the exponent of the largest E4M3 binade from its peak exponent.
+PEAK_EXPONENT_OFFSET = -8
 
 
 @dataclass(frozen=True)
@@ -136,7 +138,9 @@ ELEMENTWISE = {
     "bias": {"format": "result", "rounding": "truncate", "nan": NAN, "operations": ["add"]},
     "relu": {"format": "result", "rounding": "nearest_even", "operations": ["clear_negative_bf16"]},
     "pack_fp8": {"format": "result", "rounding": "nearest_even", "operations": ["scaled_e4m3_rne"]},
-    "peak_exponent": {"format": "result", "rounding": "exact", "operations": ["finite_peak_exponent"]},
+    "peak_exponent": {"format": "result", "rounding": "exact", "offset": PEAK_EXPONENT_OFFSET,
+                      "operations": ["finite_peak_exponent"]},
+    "power_of_two": {"format": "result", "rounding": "nearest_even", "operations": ["power_of_two_bf16"]},
     "pack_scaled": {"format": "result", "rounding": "nearest_even", "exponent": list(SCALE_EXPONENT_RANGE),
                     "operations": ["exponent_scaled_e4m3_rne"]},
     "transpose": {"format": "operand", "rounding": "exact", "operations": ["transpose_e4m3"]},

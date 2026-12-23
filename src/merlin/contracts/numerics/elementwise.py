@@ -12,7 +12,7 @@ ROWS = frozenset({"row_sum_f32_tree_broadcast", "row_max_total_broadcast"})
 ROUNDED = {"add", "subtract", "multiply"}
 BINARY = ROUNDED | {"maximum"}
 UNARY = ROWS | {"clear_negative_bf16", "scaled_e4m3_rne", "exponent_scaled_e4m3_rne", "finite_peak_exponent",
-                "transpose_e4m3"}
+                "transpose_e4m3", "power_of_two_bf16"}
 EXACT = {"row_max_total_broadcast", "maximum", "finite_peak_exponent", "transpose_e4m3"}
 
 
@@ -28,6 +28,9 @@ def is_nan(word):
 def _rounds(row):
     """A row with a NaN word names one operation that computes in f32 and then rounds once."""
     operations, rounding = row["operations"], row["rounding"]
+    if "offset" in row:
+        return (rounding == "exact" and operations == ["finite_peak_exponent"] and not {"nan", "exponent"} & row.keys()
+                and type(row["offset"]) is int and -127 <= row["offset"] <= 127)
     if "exponent" in row:
         limits = row["exponent"]
         return (rounding == "nearest_even" and operations == ["exponent_scaled_e4m3_rne"] and "nan" not in row
@@ -66,7 +69,7 @@ def validate_elementwise(design, instructions):
         if table:
             fields.update({"sha256", "words_xz"})
         elif isinstance(row, dict):
-            fields |= {"nan", "exponent"} & row.keys()
+            fields |= {"nan", "exponent", "offset"} & row.keys()
         if (not isinstance(name, str) or not name.isidentifier()
                 or not isinstance(row, dict) or set(row) != fields):
             raise ValueError("invalid elementwise numerical semantics")
@@ -79,7 +82,8 @@ def validate_elementwise(design, instructions):
                 or any(not isinstance(op, str) for op in operations)
                 or len(set(operations)) != len(operations)
                 or not (table or _rounds(row))):
-            raise ValueError(f"{name}: expected supported BF16 lane operations, rounding, NaN word, and exponent range")
+            raise ValueError(f"{name}: expected supported BF16 lane operations, rounding, NaN word, exponent range, "
+                             "and offset")
         if table:
             if len(operations) != 1 or not table_operation(operations[0]):
                 raise ValueError(f"{name}: expected one distinct unary table operation")

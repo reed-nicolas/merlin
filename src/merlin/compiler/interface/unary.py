@@ -20,7 +20,8 @@ from merlin.contracts.numerics.elementwise import EXACT, PREDICATES, ROWS, UNARY
 
 RESULTS = {"clear_negative_bf16": bf16, "scaled_e4m3_rne": Float8E4M3FNType(),
            "exponent_scaled_e4m3_rne": Float8E4M3FNType()}
-SOURCES = {"transpose_e4m3": Float8E4M3FNType()}  # every other operation reads BF16
+SOURCES = {"transpose_e4m3": Float8E4M3FNType(), "power_of_two_bf16": i32}  # every other operation reads BF16
+CELL = TensorType(i32, (1, 1))
 
 
 @dataclass(frozen=True)
@@ -31,6 +32,7 @@ class Unary:
     rounding: str = "nearest_even"
     nan: int | None = None
     exponent: tuple[int, int] | None = None
+    offset: int = 0
 
 
 @dataclass(frozen=True)
@@ -74,30 +76,51 @@ def _pack(b, lane, scale):
     return e(arith.BitcastOp, e(arith.TruncIOp, code, i8), RESULTS["scaled_e4m3_rne"])
 
 
-def _peak_exponent(source, seed=None):
-    """Reduce a tile to floor(log2) of its largest finite magnitude, or the least i32 if it has none.
+def _peak_exponent(source, seed=None, offset=0):
+    """Reduce a tile to floor(log2) of its largest finite magnitude plus an offset, or the least i32 if it has none.
 
     A seed starts the reduction in place of the least i32, so a chain of tiles returns their common maximum.
     """
-    result = TensorType(i32, (1, 1))
-    if seed is not None and seed.type != result:
+    if seed is not None and seed.type != CELL:
         raise InterfaceError("a peak exponent seed is one signed tile exponent")
-    least = arith.ConstantOp(builtin.DenseIntOrFPElementsAttr(result, builtin.BytesAttr(b"\0\0\0\x80")))
+    least = arith.ConstantOp(builtin.DenseIntOrFPElementsAttr(CELL, builtin.BytesAttr(b"\0\0\0\x80")))
     block = Block(arg_types=[bf16, i32])
     b = Scalar(block)
     c, e = b.constant, b.emit
     magnitude = e(arith.AndIOp, e(arith.ExtUIOp, e(arith.BitcastOp, block.args[0], i16), i32), c(0x7fff))
     field = e(arith.ShRUIOp, magnitude, c(7))
     # A subnormal has its leading one below bit 7, at bit 31 less the leading zeros.
-    leading = e(arith.SubiOp, c(-102), e(math.CountLeadingZerosOp, magnitude))
-    value = e(arith.SelectOp, e(arith.CmpiOp, field, c(0), "eq"), leading, e(arith.SubiOp, field, c(127)))
+    leading = e(arith.SubiOp, c(offset - 102), e(math.CountLeadingZerosOp, magnitude))
+    value = e(arith.SelectOp, e(arith.CmpiOp, field, c(0), "eq"), leading, e(arith.SubiOp, field, c(127 - offset)))
     absent = e(arith.OrIOp, e(arith.CmpiOp, field, c(255), "eq"), e(arith.CmpiOp, magnitude, c(0), "eq"))
     value = e(arith.SelectOp, absent, c(-1 << 31), value)
     block.add_op(YieldOp(e(arith.MaxSIOp, block.args[1], value)))
     maps = [AffineMapAttr(AffineMap.identity(2)), AffineMapAttr(AffineMap.from_callable(lambda i, j: (0, 0)))]
     return None if seed is not None else least, GenericOp(
         [source], [least.result if seed is None else seed], Region(block), maps,
-        [IteratorTypeAttr.reduction()] * 2, [result])
+        [IteratorTypeAttr.reduction()] * 2, [CELL])
+
+
+def _power_of_two(exponents, result):
+    """Fill a tile with 2 to the sum of two exponents, rounded once to BF16. The least i32 marks no value and adds 0."""
+    if (any(value.type != CELL for value in exponents) or not isinstance(result, TensorType)
+            or result.element_type != bf16 or len(result.get_shape()) != 2):
+        raise InterfaceError("a power of two reads signed tile exponents and fills a BF16 tile")
+    empty = tensor.EmptyOp([], result)
+    block = Block(arg_types=[i32, i32, bf16])
+    b = Scalar(block)
+    c, e = b.constant, b.emit
+    terms = [e(arith.SelectOp, e(arith.CmpiOp, x, c(-1 << 31), "eq"), c(0), x) for x in block.args[:2]]
+    # Beyond these limits the result is zero or infinity. Within them each half is a normal f32 power of two.
+    total = e(arith.MinSIOp, e(arith.MaxSIOp, e(arith.AddiOp, *terms), c(-252)), c(254))
+    half = e(arith.ShRSIOp, total, c(1))
+    powers = [e(arith.BitcastOp, e(arith.ShLIOp, e(arith.AddiOp, x, c(127)), c(23)), f32)
+              for x in (half, e(arith.SubiOp, total, half))]
+    block.add_op(YieldOp(e(arith.TruncFOp, e(arith.MulfOp, *powers), bf16)))
+    origin = AffineMapAttr(AffineMap.from_callable(lambda i, j: (0, 0)))
+    return empty, GenericOp(exponents, [empty.tensor], Region(block),
+                            [origin, origin, AffineMapAttr(AffineMap.identity(2))],
+                            [IteratorTypeAttr.parallel()] * 2, [result])
 
 
 def _row(source, operation, nan):
@@ -146,8 +169,9 @@ def _transpose(source):
                             [IteratorTypeAttr.parallel()] * 2, [result])
 
 
-def emit(source, operation, *, scale_code=None, table=None, exponent=None, nan=None, limits=None):
-    """Build the admitted lane body with no target instructions."""
+def emit(source, operation, *, scale_code=None, table=None, exponent=None, nan=None, limits=None, offset=0,
+         result=None):
+    """Build the admitted lane body with no target instructions. A power of two also needs the type of its result."""
     if not isinstance(source.type, TensorType) or source.type.element_type != SOURCES.get(operation, bf16):
         raise InterfaceError("a unary lane reads a BF16 tensor, and a transpose reads E4M3 codes")
     shape = source.type.get_shape()
@@ -157,6 +181,8 @@ def emit(source, operation, *, scale_code=None, table=None, exponent=None, nan=N
         if any(value is not None for value in (scale_code, table, exponent, nan)):
             raise InterfaceError("a tile transpose takes no parameter")
         return _transpose(source)
+    if operation == "power_of_two_bf16":
+        return _power_of_two([source, source if exponent is None else exponent], result)
     live = operation == "exponent_scaled_e4m3_rne"
     if exponent is not None and not live and operation != "finite_peak_exponent":
         raise InterfaceError("only the live E4M3 conversion and the peak exponent take an exponent operand")
@@ -179,12 +205,12 @@ def emit(source, operation, *, scale_code=None, table=None, exponent=None, nan=N
     if operation in ROWS and scale_code is None:
         return _row(source, operation, nan)
     if operation == "finite_peak_exponent" and scale_code is None:
-        return _peak_exponent(source, exponent)
+        return _peak_exponent(source, exponent, offset)
     if operation == "scaled_e4m3_rne":
         if type(scale_code) is not int or not 0 <= scale_code <= 255:
             raise InterfaceError("scaled E4M3 conversion requires an explicit E8M0 byte")
     elif live:
-        if scale_code is not None or exponent is None or exponent.type != TensorType(i32, (1, 1)):
+        if scale_code is not None or exponent is None or exponent.type != CELL:
             raise InterfaceError("live E4M3 conversion requires one signed tile exponent")
         if limits is None:
             raise InterfaceError(f"{operation}: the design names no exponent range")
@@ -212,11 +238,11 @@ def emit(source, operation, *, scale_code=None, table=None, exponent=None, nan=N
     return empty, generic
 
 
-def _body(types, operation, scale, table=None, nan=None, limits=None):
+def _body(types, operation, scale, table=None, **parameters):
     block = Block(arg_types=types)
     exponent = block.args[1] if len(block.args) > 1 else None
-    empty, op = emit(block.args[0], operation, scale_code=scale, table=table, exponent=exponent, nan=nan,
-                     limits=limits)
+    empty, op = emit(block.args[0], operation, scale_code=scale, table=table, exponent=exponent,
+                     **parameters)
     block.add_ops((*[empty] * (empty is not None), op, func.ReturnOp(op.results[0])))
     return block
 
@@ -230,13 +256,14 @@ def _literals(graph, kind):
 
 def match(block, operation):
     """Check the complete typed computation, allowing only provenance differences."""
-    exponents = {"exponent_scaled_e4m3_rne": (1,), "finite_peak_exponent": (0, 1)}.get(operation, (0,))
+    exponents = {"exponent_scaled_e4m3_rne": (1,), "finite_peak_exponent": (0, 1),
+                 "power_of_two_bf16": (0, 1)}.get(operation, (0,))
     if (len(block.args) - 1 not in exponents or not isinstance(block.last_op, func.ReturnOp)
             or len(block.last_op.operands) != 1):
         raise InterfaceError("expected a single-input single-result unary body")
     from merlin.compiler.interface.elementwise import lane_graph, nan_words
 
-    typ = block.args[0].type
+    typ = block.last_op.operands[0].type if operation == "power_of_two_bf16" else block.args[0].type
     # A row body holds at most five operations for each lane it reads.
     graph = lane_graph(block, budget=80 + 5 * typ.get_shape()[-1]
                        if operation in ROWS and isinstance(typ, TensorType) else 80)
@@ -250,13 +277,15 @@ def match(block, operation):
     limits = (product(_literals(graph, arith.MaxSIOp), _literals(graph, arith.MinSIOp))
               if operation == "exponent_scaled_e4m3_rne" else [None])
     nans = nan_words(graph) if operation == "row_sum_f32_tree_broadcast" else [None]
-    for scale, nan, exponent in product(candidates, nans, limits):
+    offsets = ([127 - bias for bias in _literals(graph, arith.SubiOp) if 0 <= bias <= 254]
+               if operation == "finite_peak_exponent" else [0])
+    for scale, nan, exponent, offset in product(candidates, nans, limits, offsets):
         if scale is not None and not 0 <= scale <= 254:
             continue
-        expected = _body(block.arg_types, operation, scale, nan=nan, limits=exponent)
+        expected = _body(block.arg_types, operation, scale, nan=nan, limits=exponent, offset=offset, result=typ)
         if ir.same_typed_graph(expected, graph):
-            return Unary(operation, block.args[0].type.get_shape(), scale,
-                         "exact" if operation in EXACT else "nearest_even", nan, exponent)
+            return Unary(operation, typ.get_shape(), scale, "exact" if operation in EXACT else "nearest_even", nan,
+                         exponent, offset)
     raise InterfaceError("unary body differs from its declared arithmetic")
 
 
