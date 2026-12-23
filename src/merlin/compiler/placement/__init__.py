@@ -148,8 +148,7 @@ def _validate(plan: dict[str, Any], units: list[str]) -> dict[str, Any]:
 
 
 def place(text: str, designs: list[Any], plan: dict[str, Any] | None = None, *, benchmark=None,
-          identity=None, dialects=(), tile_recipe=None, supports_region=None, elementwise=False,
-          discovery_limit=None) -> Placement:
+          identity=None, dialects=(), tile_recipe=None, supports_region=None, elementwise=False) -> Placement:
     """Place contractions, bound tiles and admitted scalar regions in a normalized program."""
     from merlin.compiler.discovery import discover
     from merlin.compiler.interface.tiles import source_tiles
@@ -173,10 +172,7 @@ def place(text: str, designs: list[Any], plan: dict[str, Any] | None = None, *, 
             host_tiles.add(position)
     discovered = []
     for design in designs:
-        report = discover(design, module, regions_only=True, limit=discovery_limit)
-        if elementwise and report["elementwise_limit_reached"]:
-            raise PlacementError(f"{design.name}: elementwise discovery limit of {discovery_limit} would omit matches")
-        discovered.append((design, report))
+        discovered.append((design, discover(design, module, regions_only=True, limit=None)))
     scalar_regions = ({row["ops"][-1] for _, report in discovered for row in report.get("elementwise", ())}
                       if elementwise else set())
     indices = [i for i, op in enumerate(ops)

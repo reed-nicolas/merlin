@@ -14,7 +14,7 @@ from xdsl.rewriter import Rewriter
 
 from merlin.compiler.discovery import discover
 from merlin.compiler.frontend import FrontendProgram, ir
-from merlin.compiler.placement import PlacementError, outlined, place
+from merlin.compiler.placement import outlined, place
 from merlin.compiler.interface.elementwise import mapping, witness
 from merlin.compiler.interface.unary import emit
 from merlin.compiler.pipeline import lower_prepared
@@ -281,8 +281,6 @@ def test_placement_never_silently_truncates_elementwise_matches():
     module, sites = _relu_chain(257)
     text = ir.print_generic(module)
     assert [s.site for s in place(text, [design], elementwise=True).sites] == sites
-    with pytest.raises(PlacementError, match="elementwise discovery limit of 256 "):
-        place(text, [design], elementwise=True, discovery_limit=256)
 
 
 def test_elementwise_discovery_reports_only_omitted_matches():
