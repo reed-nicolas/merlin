@@ -59,3 +59,25 @@ def test_truncation_to_i1_keeps_the_low_bit():
     }""")
     result, = reference.evaluate(module, [np.array([0, 1, 2, -1], np.int32)])
     assert result.tolist() == [0, 1, 0, 1]
+
+
+def test_output_map_with_a_constant_result_keeps_an_axis_of_extent_one():
+    source = """
+    builtin.module {
+      func.func @forward(%x: tensor<2x3xi32>, %sum: tensor<2xEXTENTxi32>) -> tensor<2xEXTENTxi32> {
+        %r = linalg.generic {
+          indexing_maps = [affine_map<(d0, d1) -> (d0, d1)>, affine_map<(d0, d1) -> (d0, 0)>],
+          iterator_types = ["parallel", "reduction"]
+        } ins(%x : tensor<2x3xi32>) outs(%sum : tensor<2xEXTENTxi32>) {
+        ^bb0(%value: i32, %total: i32):
+          %next = arith.addi %value, %total : i32
+          linalg.yield %next : i32
+        } -> tensor<2xEXTENTxi32>
+        func.return %r : tensor<2xEXTENTxi32>
+      }
+    }"""
+    x = np.arange(6, dtype=np.int32).reshape(2, 3)
+    result, = reference.evaluate(reference.parse(source.replace("EXTENT", "1")), [x, np.array([[10], [20]], np.int32)])
+    assert result.tolist() == [[13], [32]]
+    with pytest.raises(reference.ReferenceError, match="needs an axis of extent one"):
+        reference.evaluate(reference.parse(source.replace("EXTENT", "2")), [x, np.zeros((2, 2), np.int32)])
