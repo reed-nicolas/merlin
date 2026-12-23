@@ -9,12 +9,14 @@ import pytest
 from tests.assertions import raises
 from xdsl.dialects.arith import ConstantOp
 from xdsl.dialects.builtin import (
-    DYNAMIC_INDEX, ArrayAttr, DenseArrayBase, IntegerAttr, StringAttr, TensorType, i32, i64,
+    DYNAMIC_INDEX, AffineMapAttr, ArrayAttr, DenseArrayBase, IntegerAttr, StringAttr, TensorType, i32, i64,
 )
+from xdsl.dialects.linalg import GenericOp, IteratorType, IteratorTypeAttr, YieldOp
 from xdsl.dialects.tensor import (
     CollapseShapeOp, ConcatOp, EmptyOp, ExpandShapeOp, ExtractSliceOp, InsertSliceOp, SplatOp,
 )
-from xdsl.ir import Block
+from xdsl.ir import Block, Region
+from xdsl.ir.affine import AffineMap
 
 from merlin.infra.mlir import tensor_to_llvm
 from merlin.infra.toolchains import ToolNotFound
@@ -246,6 +248,110 @@ int main(void) {
     executable = tmp_path / "run"
     subprocess.run([cc, f"-DSHAPES={shapes}", runner, artifact, Path(toolchain.__file__).with_name("memref_copy.c"), "-o", executable], check=True, capture_output=True)
     subprocess.run([executable], check=True, timeout=30)
+
+
+def _spread(value, shape, axes, target=None):
+    """Move the elements of VALUE to SHAPE, from the index that AXES gives for each loop."""
+    inputs, empty = [] if value is None else [value], EmptyOp((), TensorType(i32, shape))
+    body = Block(arg_types=[i32] * (len(inputs) + 1))
+    body.add_op(YieldOp(body.args[0]))
+    maps = [AffineMap.from_callable(axes, dim_symbol_split=(len(shape), 0)) for _ in inputs]
+    maps = [AffineMapAttr(axes) for axes in (*maps, target or AffineMap.identity(len(shape)))]
+    return [empty, GenericOp(inputs, empty.results, Region(body), maps,
+                             [IteratorTypeAttr(IteratorType.PARALLEL)] * len(shape), [empty.tensor.type])]
+
+
+def test_outlined_host_phase_broadcasts_tiles_from_the_source(tmp_path, cc):
+    try:
+        for name in ("mlir-opt", "mlir-translate", "llc"):
+            llvm_tool(name)
+    except ToolNotFound as error:
+        pytest.skip(str(error))
+    block = Block(arg_types=[TensorType(i32, (2, 3, 1)), TensorType(i32, (3, 5))])
+    ops, flat = [], []
+    for source, axes in zip(block.args, (lambda i, j, k: (1, j, 0), lambda i, j, k: (j, k)), strict=True):
+        ops += _spread(source, (2, 3, 5), axes)
+        flat.append(_collapse(ops[-1].results[0], [3], (30,)))
+        ops.append(flat[-1])
+    lines, again = (_expand(flat[0].result, [2], (6, 5)) for _ in range(2))
+    halves = _expand(flat[1].result, [2], (2, 15))
+    tile = ExtractSliceOp.from_static_parameters(lines.result, (1, 1), (2, 4))
+    strip = ExtractSliceOp.from_static_parameters(again.result, (3, 0), (3, 5))
+    left, right = (ExtractSliceOp.from_static_parameters(strip.result, (1, at), (2, 2)) for at in (0, 3))
+    row = ExtractSliceOp.from_static_parameters(halves.result, (0, 6), (2, 4))
+    ops += [lines, again, halves, tile, strip, left, right, row]
+    ops[1].attributes["prov.original_sites"] = ArrayAttr([StringAttr("expand")])
+    again.attributes["prov.original_sites"] = ArrayAttr([StringAttr("beside the tile")])
+    tile.attributes["prov.original_sites"] = ArrayAttr([StringAttr("tile")])
+    block.add_ops(ops)
+    source, buffers = tmp_path / "source.mlir", tmp_path / "buffers.mlir"
+    source.write_text(outline_host(block.args, [op.result for op in (tile, left, right, row)], ops))
+    pipeline = tensor_to_llvm(bare_pointers=True).split(",buffer-deallocation-pipeline,", 1)[0] + ")"
+    subprocess.run([llvm_tool("mlir-opt"), source, f"--pass-pipeline={pipeline}", "-o", buffers], check=True)
+    text = buffers.read_text()
+    assert "memref.alloc" not in text and "memref.copy" not in text and '["expand", "tile"]' in source.read_text()
+
+    triple = subprocess.check_output([cc, "-dumpmachine"], text=True).strip()
+    artifact = compile_host(source, tmp_path, 6, 30, profile=HostProfile(target_triple=triple))
+    runner = tmp_path / "runner.c"
+    runner.write_text("""
+#include <stdint.h>
+extern void forward(const int32_t *, const int32_t *, int32_t *, int32_t *, int32_t *, int32_t *);
+int main(void) {
+  const int32_t both[6] = {1, 2, 3, 7, 8, 9}, *columns = both + 3;
+  int32_t rows[3][5], tile[2][4], left[2][2], right[2][2], row[2][4];
+  for (int i = 0; i < 15; ++i) rows[i / 5][i % 5] = i;
+  forward(both, rows[0], tile[0], left[0], right[0], row[0]);
+  for (int i = 0; i < 8; ++i)
+    if (tile[i / 4][i % 4] != columns[1 + i / 4] || row[i / 4][i % 4] != rows[1][1 + i % 4]) return 1;
+  for (int i = 0; i < 4; ++i)
+    if (left[i / 2][i % 2] != columns[1 + i / 2] || right[i / 2][i % 2] != columns[1 + i / 2]) return 2;
+  return 0;
+}
+""")
+    executable = tmp_path / "run"
+    subprocess.run([cc, runner, artifact, "-o", executable], check=True, capture_output=True)
+    subprocess.run([executable], check=True, timeout=30)
+
+
+def test_outlined_host_phase_broadcasts_equal_tiles_once():
+    block = Block(arg_types=[TensorType(i32, (3,))])
+    ops = _spread(block.args[0], (4, 3), lambda i, j: (j,))
+    tiles = [ExtractSliceOp.from_static_parameters(ops[1].results[0], (at, 0), (2, 3)) for at in (0, 2, 0)]
+    block.add_ops([*ops, *tiles])
+    assert outline_host(block.args, [tile.result for tile in tiles], [*ops, *tiles]).count("linalg.generic") == 2
+
+
+@pytest.mark.parametrize(("source", "shape", "axes", "target"), [
+    pytest.param(None, (4, 4), None, None, id="no-input"),
+    pytest.param(i32, (4, 4), lambda i, j: (), None, id="scalar-input"),
+    pytest.param(TensorType(i32, ()), (), lambda: (), None, id="rank-0"),
+    pytest.param(TensorType(i32, (4,)), (4, 4), lambda i, j: (i,), AffineMap.from_callable(lambda i, j: (j, i)),
+                 id="permuted-result")])
+def test_outlined_host_phase_keeps_a_slice_of_another_generic(source, shape, axes, target):
+    block = Block(arg_types=[source or i32])
+    ops = _spread(None if source is None else block.args[0], shape, axes, target)
+    ops.append(ExtractSliceOp.from_static_parameters(ops[1].results[0], [1] * len(shape), [2] * len(shape)))
+    block.add_ops(ops)
+    text = outline_host(block.args, [ops[-1].result], ops)
+    assert text.index("linalg.generic") < text.index("tensor.extract_slice")
+
+
+@pytest.mark.parametrize(("source", "axes", "rows", "stride", "beside"), [
+    pytest.param((5, 2, 3), lambda i, j, k: (k, i, j), 3, 1, False, id="permute"),
+    pytest.param((4, 5), lambda i, j, k: (i + j, k), 3, 1, False, id="window"),
+    pytest.param((3, 5), lambda i, j, k: (j, k), 4, 1, False, id="across-a-loop"),
+    pytest.param((3, 5), lambda i, j, k: (j, k), 3, 2, False, id="strided-slice"),
+    pytest.param((3, 5), lambda i, j, k: (j, k), 3, 1, True, id="another-reader")])
+def test_outlined_host_phase_keeps_a_broadcast_that_is_not_only_cut(source, axes, rows, stride, beside):
+    block = Block(arg_types=[TensorType(i32, source)])
+    ops = _spread(block.args[0], (2, 3, 5), axes)
+    flat = _collapse(ops[-1].results[0], [2, 1], (6, 5))
+    tile = ExtractSliceOp.from_static_parameters(flat.result, (0, 0), (rows, 5), (stride, 1))
+    ops += [flat, tile]
+    block.add_ops(ops)
+    results = [tile.result, *([flat.result] if beside else [])]
+    assert "tensor.collapse_shape" in outline_host(block.args, results, ops)
 
 
 @pytest.mark.parametrize(("steps", "temporaries"), [
