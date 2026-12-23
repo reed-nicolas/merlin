@@ -1,6 +1,5 @@
 """Exact row bodies survive automatic placement and verification."""
 
-from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
@@ -136,7 +135,7 @@ def test_row_program(name):
             args.append(None)
     f = func.FuncOp("forward", ([tile] * len(tensors), [tile]))
     inputs = iter(f.args)
-    ops = emit_rows(design, name, *(next(inputs) if x is None else x for x in args))
+    ops = emit_rows(design, program, *(next(inputs) if x is None else x for x in args))
     f.body.block.add_ops([*ops, func.ReturnOp(*ops[-1].results)])
     source = FrontendProgram.from_prepared_ir(name, ir.print_generic(builtin.ModuleOp([f])))
     plan = {"schema": "merlin.plan", "placement": {"automatic": {}}}
@@ -165,9 +164,7 @@ def test_spelled_row_program_places_a_row_over_several_tiles(name, width):
     tiles = [data[:, 32 * i:32 * i + 32] for i in range(count)] + [rows.lanes()]
     tile = builtin.TensorType(builtin.bf16, (32, 32))
     f = func.FuncOp("forward", ([tile] * len(tiles), [tile] * count))
-    program = {part: spelled[part] for part in ("inputs", "stages")}
-    view = replace(design, software={**design.software, "row_programs": {name: program}})
-    ops = emit_rows(view, name, *f.args, *(int(rows._bits(v)) for v in scalars.values()))
+    ops = emit_rows(design, spelled, *f.args, *(int(rows._bits(v)) for v in scalars.values()))
     values = {stage: op.results[0] for (stage, *_), op in zip(spelled["stages"], ops[1::2], strict=True)}
     f.body.block.add_ops([*ops, func.ReturnOp(*(values[v] for v in spelled["outputs"]))])
     source = FrontendProgram.from_prepared_ir(name, ir.print_generic(builtin.ModuleOp([f])))
@@ -232,16 +229,34 @@ def test_row_program_requires_complete_tiles_and_unique_mappings():
     from merlin.compiler.interface.rows import emit_rows
 
     design = load_design(SPEC)
+    silu = design.software["row_programs"]["silu"]
     for shape, dtype in [((16, 32), builtin.bf16), ((32, 32), builtin.f32)]:
         f = func.FuncOp("forward", ([builtin.TensorType(dtype, shape)], []))
         with pytest.raises(InterfaceError, match="complete BF16 tile"):
-            emit_rows(design, "silu", *f.args)
+            emit_rows(design, silu, *f.args)
     mappings = design.software["elementwise_mappings"]
     tile = builtin.TensorType(builtin.bf16, (32, 32))
     f = func.FuncOp("forward", ([tile], []))
     mappings["another"] = mappings["subtract"]
     with pytest.raises(InterfaceError, match="one complete tile mapping"):
-        emit_rows(design, "silu", *f.args)
+        emit_rows(design, silu, *f.args)
+
+
+def test_generated_row_program_is_checked_like_a_declared_one():
+    from merlin.compiler.interface.rows import emit_rows
+
+    design = load_design(SPEC)
+    f = func.FuncOp("forward", ([builtin.TensorType(builtin.bf16, (32, 32))], []))
+    for stage in (["out", "missing", "x"], ["out", "VEXP", "y"]):
+        with pytest.raises(ValueError, match="invalid row stage or undefined operand"):
+            emit_rows(design, {"inputs": ["x"], "stages": [stage]}, *f.args)
+    program = {"inputs": ["x"], "stages": [["out", "VEXP", "x"]]}
+    with pytest.raises(InterfaceError, match="expected 1 row inputs, got 0"):
+        emit_rows(design, program)
+    row, = (row for row in design.isa["instructions"] if row["id"] == "VEXP")
+    row["compiler_use"] = {"policy": "forbidden", "reason": "test"}
+    with pytest.raises(ValueError, match="row program uses a forbidden instruction"):
+        emit_rows(design, program, *f.args)
 
 
 def test_binary_lane_checks_the_graph_and_the_literal_side():
