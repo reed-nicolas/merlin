@@ -8,37 +8,37 @@ from merlin.contracts.isa.policy import forbidden, refuse
 
 
 PREDICATES = {"add": "arith.addf", "multiply": "arith.mulf"}
-ROWS = frozenset({"row_sum_f32_tree_broadcast", "row_max_total_broadcast"})
-ROUNDED = {"add", "subtract", "multiply"}
-BINARY = ROUNDED | {"maximum"}
-UNARY = ROWS | {"clear_negative_bf16", "scaled_e4m3_rne", "exponent_scaled_e4m3_rne", "finite_peak_exponent",
-                "transpose_e4m3"}
-EXACT = {"row_max_total_broadcast", "maximum", "finite_peak_exponent", "transpose_e4m3"}
+UNARY = {"clear_negative_bf16", "transpose_e4m3"}
+EXACT = {"transpose_e4m3"}
 
 
 def table_operation(op):
-    """Designs name their own unary tables without redefining built-in operations."""
-    return isinstance(op, str) and op.isidentifier() and op not in BINARY and op not in UNARY
+    """Designs name their own operations without redefining built-in ones."""
+    return isinstance(op, str) and op.isidentifier() and op not in PREDICATES and op not in UNARY
 
 
-def is_nan(word):
-    return 0 <= word <= 0xffff and word & 0x7fff > 0x7f80
+def body_row(row):
+    """Whether a row states its complete arithmetic, by a body or by the NaN word of one IEEE operation."""
+    return "body" in row or "nan" in row
+
+
+def _body(row):
+    """A body is MLIR text over a lane, over all lanes of a row, or folded over a tile from an initial word."""
+    limits = row.get("immediate", [0, 0])
+    return (row["rounding"] == "body" and isinstance(row["body"], str) and len(row["body"]) <= 1 << 16
+            and len(row["operations"]) == 1 and row["operations"][0].isidentifier()
+            and row["reads"] in ("lane", "row", "tile") and ("initial" in row) == (row["reads"] == "tile")
+            and type(row.get("initial", 0)) is int and isinstance(limits, list) and len(limits) == 2
+            and all(type(v) is int for v in limits) and limits[0] <= limits[1])
 
 
 def _rounds(row):
-    """A row with a NaN word names one operation that computes in f32 and then rounds once."""
+    """A row with a NaN word names one operation that computes in f32 and then rounds once to the nearest."""
     operations, rounding = row["operations"], row["rounding"]
-    if "exponent" in row:
-        limits = row["exponent"]
-        return (rounding == "nearest_even" and operations == ["exponent_scaled_e4m3_rne"] and "nan" not in row
-                and isinstance(limits, list) and len(limits) == 2 and all(type(v) is int for v in limits)
-                and -127 <= limits[0] <= limits[1] <= 127)
     if "nan" in row:
-        return (type(row["nan"]) is int and is_nan(row["nan"]) and len(operations) == 1
-                and (rounding in ("nearest_even", "truncate") and operations[0] in ROUNDED
-                     or rounding == "nearest_even" and operations[0] == "row_sum_f32_tree_broadcast"))
-    plain = (PREDICATES.keys() | UNARY) - EXACT - {"row_sum_f32_tree_broadcast", "exponent_scaled_e4m3_rne"}
-    return (rounding == "nearest_even" and set(operations) <= plain
+        return (type(row["nan"]) is int and 0 <= row["nan"] <= 0xffff and row["nan"] & 0x7fff > 0x7f80
+                and rounding == "nearest_even" and len(operations) == 1 and operations[0] in PREDICATES)
+    return (rounding == "nearest_even" and set(operations) <= (PREDICATES.keys() | UNARY) - EXACT
             or rounding == "exact" and len(operations) == 1 and operations[0] in EXACT)
 
 
@@ -65,8 +65,10 @@ def validate_elementwise(design, instructions):
         table = isinstance(row, dict) and row.get("rounding") == "table"
         if table:
             fields.update({"sha256", "words_xz"})
+        elif isinstance(row, dict) and row.get("rounding") == "body":
+            fields |= {"body", "reads"} | {"immediate", "initial"} & row.keys()
         elif isinstance(row, dict):
-            fields |= {"nan", "exponent"} & row.keys()
+            fields |= {"nan"} & row.keys()
         if (not isinstance(name, str) or not name.isidentifier()
                 or not isinstance(row, dict) or set(row) != fields):
             raise ValueError("invalid elementwise numerical semantics")
@@ -78,8 +80,8 @@ def validate_elementwise(design, instructions):
                 or not isinstance(operations, list) or not operations
                 or any(not isinstance(op, str) for op in operations)
                 or len(set(operations)) != len(operations)
-                or not (table or _rounds(row))):
-            raise ValueError(f"{name}: expected supported BF16 lane operations, rounding, NaN word, and exponent range")
+                or not (table or (_body if "body" in row else _rounds)(row))):
+            raise ValueError(f"{name}: expected supported BF16 lane operations, rounding, NaN word, or body")
         if table:
             if len(operations) != 1 or not table_operation(operations[0]):
                 raise ValueError(f"{name}: expected one distinct unary table operation")
@@ -94,10 +96,10 @@ def validate_elementwise(design, instructions):
             raise ValueError(f"{name}: an elementwise mapping requires semantics and positive row limits")
         arithmetic = semantics[mapping["semantics"]]
         operations = arithmetic["operations"]
-        if set(operations) & ROWS and mapping["columns"] & (mapping["columns"] - 1):
+        if arithmetic.get("reads") == "row" and mapping["columns"] & (mapping["columns"] - 1):
             raise ValueError(f"{name}: row broadcast requires a power-of-two width")
         binding = mapping["instruction"]
-        if (arithmetic["rounding"] == "table" or set(operations) <= UNARY
+        if (arithmetic["rounding"] in ("table", "body") or set(operations) <= UNARY
                 or isinstance(binding, dict) and set(binding) == {"id"}):
             if (len(operations) != 1 or not isinstance(binding, dict) or set(binding) != {"id"}
                     or not isinstance(binding["id"], str) or binding["id"] not in instructions):

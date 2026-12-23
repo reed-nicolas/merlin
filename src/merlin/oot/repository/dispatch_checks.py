@@ -49,7 +49,7 @@ def requirements(text, *, dialects=(), contracts=None, placement=None):
             outputs = [(value.type, None, None) for value in dispatch.results]
             found[index] = (inputs, outputs, None, False, False)
             if contracts is not None:
-                contracts[index] = {"mapping": definition.mapping, "elementwise": asdict(definition.elementwise())}
+                contracts[index] = {"mapping": definition.mapping, "elementwise": True}
             continue
         standard = definition is not None or "body" in attrs
         commits = [op for op in body.ops if op_name(op) == COMMIT]

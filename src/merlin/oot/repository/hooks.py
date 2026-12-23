@@ -35,6 +35,10 @@ computes (numerics, legality, normalization) is fixed by model2MLIR and Merlin; 
 repository chooses among exact alternatives (plan), implements its own passes, and
 states its costs (knobs). A plan cannot make an illegal region legal; a scheme cannot
 change a recipe, only accept or refuse it.
+
+A frontend of the repository builds lanes through two functions here. :func:`build_lane` gives the
+computation of one ``NUMERICS.elementwise`` row, whose arithmetic the design may supply, and
+:func:`build_rows` expands a row program. Both return standard MLIR that Merlin recognizes at placement.
 """
 
 from __future__ import annotations
@@ -147,6 +151,20 @@ def _read(path: Path, hooks: Hooks, code: str) -> Any:
     except json.JSONDecodeError as exc:
         hooks.problems.append((code, f"{path.relative_to(hooks.root)} is not valid JSON: {exc}"))
         return None
+
+
+def build_lane(design, name: str, *operands) -> tuple:
+    """Apply a named lane of the design to tensors and literal words: its initial value, if any, and its operation."""
+    from merlin.compiler.interface.lanes import emit_lane
+
+    return emit_lane(design.numerics["elementwise"][name], *operands)
+
+
+def build_rows(design, program: dict[str, Any], *inputs) -> list:
+    """Expand a declared or generated row program into its stages, two operations for each."""
+    from merlin.compiler.interface.rows import emit_rows
+
+    return emit_rows(design, program, *inputs)
 
 
 def load(repo: Path, manifest: Manifest) -> Hooks:

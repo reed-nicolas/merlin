@@ -63,10 +63,16 @@ class Dispatch:
             isinstance(self.call.parent_op(), (scf.IfOp, scf.ForOp)) or self.schedule or self.retained_operand
             or any(product.scale is not None for product in self.projections())))
 
-    def elementwise(self):
-        from merlin.compiler.interface.elementwise import recognize
+    def elementwise(self, design=None):
+        """The lane of this computation. Only a design names the lanes whose arithmetic it supplies."""
+        from merlin.compiler.interface.elementwise import recognize, recognize_row
 
-        return recognize(self.block)
+        if design is None:
+            return recognize(self.block)
+        declared = design.software.get("elementwise_mappings", {}).get(self.mapping)
+        if declared is None:
+            raise InterfaceError("elementwise dispatch requires a declared elementwise mapping")
+        return recognize_row(self.block, design.numerics["elementwise"][declared["semantics"]])
 
     def window(self) -> Convolution:
         return structured.window(self.call, block=self.block, attributes=self.attributes)
@@ -340,19 +346,13 @@ def _verify_dispatch(dispatch, design, pins):
     attrs = dispatch.attributes
     mapping = attrs["mapping"].data
     if dispatch.is_elementwise:
-        from merlin.compiler.interface.elementwise import mapping as require_mapping, recognize
+        from merlin.compiler.interface.elementwise import mapping as require_mapping
 
         if (attrs.keys() - {"unit", "mapping", "sites", "kind", "resident", "resident_results"}
                 or any(attrs[key].get_values() for key in ("resident", "resident_results"))):
             raise InterfaceError("elementwise dispatch requires a materialized host boundary and no extra schedule metadata")
-        if design is None:
-            dispatch.elementwise()
-        else:
-            declared = design.software.get("elementwise_mappings", {}).get(mapping)
-            if declared is None:
-                raise InterfaceError("elementwise dispatch requires a declared elementwise mapping")
-            operations = design.numerics["elementwise"][declared["semantics"]]["operations"]
-            require_mapping(design, mapping, recognize(dispatch.block, operations))
+        if design is not None:  # Only its design can tell whether a body is a declared lane.
+            require_mapping(design, mapping, dispatch.elementwise(design))
         return 0
     if attrs.get("kind") == builtin.StringAttr("tile"):
         from merlin.common.digest import is_sha256

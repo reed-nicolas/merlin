@@ -6,6 +6,9 @@ from pathlib import Path
 
 from merlin.contracts import floating
 
+from . import lanes
+from .lanes import E8M0_MAX_FINITE, NAN, SCALE_EXPONENT_RANGE
+
 OPERAND, ACCUMULATOR = floating("fp8.e4m3.raw", 8), floating("bf16.raw", 16)
 
 # MXU0 admits normal operand exponents 1–15 and signed zeros, flushing subnormals. Field 15 reaches
@@ -19,9 +22,6 @@ MXU0_PRESERVE_SIGNED_ZERO = True
 # and the four fraction bits E4M3 cannot hold are zero.
 PACK_EXPONENT_RANGE = (-6, 7)
 PACK_DROPPED_FRACTION_BITS = 4
-E8M0_MAX_FINITE = 254
-# A pack scale of 2^e saturates in this range, which an E8M0 byte holds as e + 127.
-SCALE_EXPONENT_RANGE = (-127, 127)
 
 
 @dataclass(frozen=True)
@@ -120,27 +120,30 @@ def _reference(name):
             "sha256": digest, "words_xz": b64encode(compressed).decode("ascii")}
 
 
+
+def _lane(operation, body, reads="lane", **fields):
+    return {"format": "result", "rounding": "body", "operations": [operation], "reads": reads, "body": body, **fields}
+
+
 # VMUL_BF16 restores the scale after the last readout. VADD_BF16 adds bias
 # in f32 after the output cast, then keeps bits 31:16. Both canonicalize
 # every NaN result, including negative NaNs, and preserve signed zeros.
-NAN = 0x7fc0
-
-# Portable names for the lane equations of relu_bf16 and VFP8PACK.
-ELEMENTWISE = {
-    **{name: _reference(name) for name in TABLES},
-    "peak": {"format": "result", "rounding": "exact", "operations": ["row_max_total_broadcast"]},
-    "sum": {"format": "result", "rounding": "nearest_even", "nan": NAN, "operations": ["row_sum_f32_tree_broadcast"]},
-    "maximum": {"format": "result", "rounding": "exact", "operations": ["maximum"]},
-    "subtract": {"format": "result", "rounding": "truncate", "nan": NAN, "operations": ["subtract"]},
-    "scale": {"format": "result", "rounding": "nearest_even", "nan": NAN, "operations": ["multiply"]},
-    "bias": {"format": "result", "rounding": "truncate", "nan": NAN, "operations": ["add"]},
-    "relu": {"format": "result", "rounding": "nearest_even", "operations": ["clear_negative_bf16"]},
-    "pack_fp8": {"format": "result", "rounding": "nearest_even", "operations": ["scaled_e4m3_rne"]},
-    "peak_exponent": {"format": "result", "rounding": "exact", "operations": ["finite_peak_exponent"]},
-    "pack_scaled": {"format": "result", "rounding": "nearest_even", "exponent": list(SCALE_EXPONENT_RANGE),
-                    "operations": ["exponent_scaled_e4m3_rne"]},
-    "transpose": {"format": "operand", "rounding": "exact", "operations": ["transpose_e4m3"]},
-}
+def elementwise(tile):
+    """The lane equations of the vector instructions. lanes.py holds the ones that are Atlas arithmetic."""
+    return {
+        **{name: _reference(name) for name in TABLES},
+        "peak": _lane("row_max_total_broadcast", lanes.row_maximum(tile), "row"),
+        "sum": _lane("row_sum_f32_tree_broadcast", lanes.row_sum(tile), "row"),
+        "maximum": _lane("maximum", lanes.MAXIMUM),
+        "subtract": _lane("subtract", lanes.SUBTRACT),
+        "scale": {"format": "result", "rounding": "nearest_even", "nan": NAN, "operations": ["multiply"]},
+        "bias": _lane("add", lanes.ADD),
+        "relu": {"format": "result", "rounding": "nearest_even", "operations": ["clear_negative_bf16"]},
+        "pack_fp8": _lane("scaled_e4m3_rne", lanes.PACK, immediate=[0, E8M0_MAX_FINITE]),
+        "peak_exponent": _lane("finite_peak_exponent", lanes.PEAK_EXPONENT, "tile", initial=lanes.ABSENT),
+        "pack_scaled": _lane("exponent_scaled_e4m3_rne", lanes.PACK_SCALED),
+        "transpose": {"format": "operand", "rounding": "exact", "operations": ["transpose_e4m3"]},
+    }
 
 
 def _reduction(**extra):
@@ -160,6 +163,6 @@ def numerics(tile):
             "anchored_dot": _reduction(
                 policy=math.mxu1, unsupported="Uses the anchored instruction oracle supplied by the backend."),
         },
-        "policy": math.policy, "elementwise": ELEMENTWISE,
+        "policy": math.policy, "elementwise": elementwise(tile),
         "unresolved": ["Other vector numerics and application quality limits are not migrated."],
     }

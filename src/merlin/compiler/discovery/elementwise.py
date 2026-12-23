@@ -9,6 +9,7 @@ from xdsl.ir import Block, Region
 
 from merlin.compiler.interface import InterfaceError
 from merlin.compiler.interface.elementwise import complete, mapping, recognize
+from merlin.contracts.numerics.elementwise import body_row
 
 
 _SETUP = (arith.ConstantOp, tensor.SplatOp, tensor.EmptyOp)
@@ -70,6 +71,8 @@ def regions(design, ops, *, limit=None):
     if not mappings:
         return []
     positions = {op: index for index, op in enumerate(ops)}
+    semantics = dict.fromkeys(row["semantics"] for row in mappings.values())
+    bodies = [row for name in semantics if body_row(row := design.numerics["elementwise"][name])]
     matches = []
     for root in ops:
         if (not isinstance(root, GenericOp) or len(root.results) != 1 or not root.results[0].uses
@@ -79,7 +82,7 @@ def regions(design, ops, *, limit=None):
             continue
         try:
             _, members, body = computation(root, positions)
-            decoded = recognize(body.block)
+            decoded = recognize(body.block, bodies=bodies)
         except InterfaceError:
             continue
         for name in mappings:
