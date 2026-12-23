@@ -22,6 +22,8 @@ alternatives from the repository's plan (``global-opt/plan.json``). The semantic
 
 ``dispatch_elementwise`` identifies a strict BF16 elementwise body on the outlined
 boundary. Its shape and arithmetic must match a declared elementwise mapping.
+``dispatch_move`` identifies static moves of one element type into tiles of a declared
+move mapping.
 """
 
 from __future__ import annotations
@@ -45,6 +47,8 @@ def parse_form(name: str) -> frozenset[str]:
         return frozenset({"tile"})
     if name == "dispatch_elementwise":
         return frozenset({"elementwise"})
+    if name == "dispatch_move":
+        return frozenset({"move"})
     head, *features = name.split("_")
     if head != PREFIX or any(f not in FEATURES for f in features) or len(set(features)) != len(features):
         raise FormError(f"{name!r} is not a dispatch form: dispatch[_feature...] with features from {FEATURES}")
@@ -64,6 +68,8 @@ def region_form(region: dict[str, Any]) -> str:
     params = region["parameters"]
     if "elementwise" in params:
         return "dispatch_elementwise"
+    if "moves" in params:
+        return "dispatch_move"
     features = params.keys() & {"relu", "scale"}
     if params.keys() & {"batch", "batch_products", "row_batches"}:
         features.add("batched")
@@ -137,8 +143,8 @@ def forms_of(text: str, *, dialects=()) -> list[dict[str, Any]]:
                 rows.append({"form": "dispatch_tile", "unit": attrs["unit"].data, "sites": [],
                              "mapping": attrs["mapping"].data, "body": "outlined"})
                 continue
-            if dispatch.is_elementwise:
-                rows.append({"form": "dispatch_elementwise", "unit": dispatch.unit, "sites": list(dispatch.sites),
+            if dispatch.is_elementwise or dispatch.is_move:
+                rows.append({"form": "dispatch_move" if dispatch.is_move else "dispatch_elementwise", "unit": dispatch.unit, "sites": list(dispatch.sites),
                              "mapping": dispatch.mapping, "body": "outlined"})
                 continue
             schedule = attrs.get("schedule")
@@ -184,7 +190,7 @@ def program(form: str, m: int, k: int, n: int, *, unit: str, batch: int = 1, sca
     Arguments are the left operand(s), the right operand and the bias, in that order;
     the results are the committed values. ``unit`` names the dispatch's unit.
     """
-    if form in {"dispatch_tile", "dispatch_elementwise"}:
+    if form in {"dispatch_tile", "dispatch_elementwise", "dispatch_move"}:
         raise FormError("this dispatch form requires an outlined program and an explicit design mapping")
     features = parse_form(form)
     lead = (batch,) if "batched" in features else ()
@@ -242,7 +248,7 @@ def placed_program(form, m, k, n, *, design, batch=1, scale=1.0):
     from merlin.compiler.interface import structured
     from merlin.compiler.placement import outlined
 
-    if form in {"dispatch_elementwise", "dispatch_tile"}:
+    if form in {"dispatch_elementwise", "dispatch_move", "dispatch_tile"}:
         raise FormError("generate this dispatch from its design mapping, not signed contraction geometry")
     features = parse_form(form)
     lead = (batch,) if "batched" in features else ()
