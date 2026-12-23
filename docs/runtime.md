@@ -10,6 +10,8 @@ A compiler that implements the native `merlin.c` ABI writes a `compile.json` con
 
 The host regions of a static driver can take one list of pointers from the workspace instead, so that a region with thousands of tensors needs no large stack. [`list_pointers`](../src/merlin/runtime/host_phase.py) gives a bufferized region this form, `compile_host` records it as `merlin.c.list`, and the `pointer_lists` option of `static_driver` passes it. An OOT compiler still returns `merlin.c`.
 
+The outputs of a static driver change only once no call can fail any more. A host region after the last callback writes its results into them in place. Such an output may not overlap the workspace or an input that is still read, by a call or because the graph returns it, and the driver returns `-1` if it does. No two outputs may overlap, which the driver does not check. [`static_driver`](../src/merlin/runtime/static.py)
+
 Merlin validates the returned stages, translates LLVM-dialect MLIR, checks the entry signature, emits an object for the selected toolchain and links the executable. An OOT that emits a relocatable object or assembly can return its path in the same record. In that case the compiler is responsible for the binary calling convention. A device with its own instruction format supplies an adapter that binds its compiled image and ABI to an executable graph region. [Artifact handling](../src/merlin/runtime/artifact.py) · [Native linker](../src/merlin/runtime/toolchain.py)
 
 For a self-checking RV64 ELF, `merlin runtime trace-grouped-elf ELF PLACED BUILD

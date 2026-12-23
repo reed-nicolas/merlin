@@ -38,7 +38,7 @@ def test_static_driver_compiles_native_prototypes_and_empty_slots(tmp_path, size
     graph = link_regions([dict(target="host", inputs=["x"], outputs=["y"])], ["y"], lambda _: None, inputs=["x"])
     types = dict(zip(("x", "y"), native, strict=True))
     driver = static_driver(graph, inputs=["x"], returns=["y"], types=types, entries=[("phase", native)])
-    assert driver.workspace_bytes == 16  # one result block, or the block that all empty slots share
+    assert driver.workspace_bytes == (0 if size else 16)  # the result is written in place, and all empty slots share a block
     source = tmp_path / "driver.c"
     source.write_text(driver.source)
     subprocess.run([cc, "-std=c11", "-pedantic-errors", "-fsyntax-only", source], check=True)
@@ -66,7 +66,8 @@ def test_pointer_lists_stay_out_of_the_host_stack(tmp_path, target):
     rows = [line.split("\t")[:2] for line in (tmp_path / "driver.su").read_text().splitlines()]
     # A deploy measures its own compiler's frames against the platform's stack. This holds the form of the driver.
     assert sum(int(size) for _, size in rows) < 512
-    assert driver.workspace_bytes == (16 + 8) * (768 + 1536)
+    placed = target == "host"  # a host region after the last callback writes the returned slot in place
+    assert driver.workspace_bytes == (16 + 8) * (768 + 1536) - 16 * placed
 
 
 def test_a_workspace_beyond_the_offsets_of_a_pointer_list_is_refused():
@@ -165,6 +166,99 @@ int main(void) {
     binary = tmp_path / "mixed"
     subprocess.run([cc, "-std=c11", "-pedantic-errors", "-O2", source, "-o", binary], check=True)
     subprocess.run([binary], check=True)
+
+
+@pytest.mark.parametrize("pointer_lists", [False, True])
+def test_only_results_after_the_last_callback_are_written_in_place(tmp_path, pointer_lists):
+    cc = shutil.which("cc")
+    if cc is None:
+        pytest.skip("C compiler is required")
+    regions = [dict(target="host", inputs=["early"], outputs=["first"]),
+               dict(target="device", inputs=["first"], outputs=["second"]),
+               dict(target="host", inputs=["second", "late"], outputs=["third", "twice"])]
+    graph = link_regions(regions, ["first", "second", "third", "twice", "twice"], lambda _: None, inputs=["early", "late"])
+    types = {slot: Param(slot, "i32", (4,)) for slot in ("early", "late", "first", "second", "third", "twice")}
+    ports = [[types[slot] for slot in region["inputs"]]
+             + [Param(slot, "i32", (4,), output=True) for slot in region["outputs"]] for region in regions]
+    driver = static_driver(graph, inputs=["early", "late"], returns=["first", "second", "third", "twice", "twice"],
+                           types=types, entries=[("copy", ports[0]), ("call", None), ("add", ports[2])],
+                           pointer_lists=pointer_lists)
+    source = tmp_path / "driver.c"
+    source.write_text(driver.source + ("""
+void copy(void *base, void *const *list) { (void)base; memcpy(list[1], list[0], 16); }
+static void sum(const int32_t *a, const int32_t *b, int32_t *c, int32_t *d);
+void add(void *base, void *const *list) { (void)base; sum(list[0], list[1], list[2], list[3]); }
+""" if pointer_lists else """
+void copy(const int32_t *a, int32_t *b) { memcpy(b, a, 16); }
+static void sum(const int32_t *a, const int32_t *b, int32_t *c, int32_t *d);
+void add(const int32_t *a, const int32_t *b, int32_t *c, int32_t *d) { sum(a, b, c, d); }
+""") + f"""
+static void sum(const int32_t *a, const int32_t *b, int32_t *c, int32_t *d) {{
+    for (int i = 0; i < 4; ++i) {{ c[i] = a[i] + b[3 - i]; d[i] = a[i] - b[i]; }}
+}}
+int call(void *context, const void *const *inputs, void *const *outputs) {{
+    memcpy(outputs[0], inputs[0], 16);
+    return *(int *)context;
+}}
+int main(void) {{
+    int32_t early[4] = {{1, 2, 3, 4}}, late[8] = {{10, 20, 30, 40}}, out[5][4] = {{{{0}}}};
+    static const int32_t zero[5][4], want[5][4] = {{{{1, 2, 3, 4}}, {{1, 2, 3, 4}}, {{41, 32, 23, 14}},
+                                                {{-9, -18, -27, -36}}, {{-9, -18, -27, -36}}}};
+    const void *inputs[] = {{early, late}};
+    void *outputs[] = {{out[0], out[1], out[2], out[3], out[4]}};
+    _Alignas(16) unsigned char workspace[{driver.workspace_bytes}];
+    int status = 7;
+    // A refused run changes no output.
+    if (merlin_forward(&status, inputs, outputs, workspace, sizeof workspace) != 7 || memcmp(out, zero, sizeof out)) return 1;
+    status = 0;
+    if (merlin_forward(&status, inputs, outputs, workspace, sizeof workspace) || memcmp(out, want, sizeof out)) return 2;
+    // The region still reads this input while it writes the output in place.
+    outputs[2] = late + 3;
+    if (merlin_forward(&status, inputs, outputs, workspace, sizeof workspace) != -1) return 3;
+    outputs[2] = workspace;
+    if (merlin_forward(&status, inputs, outputs, workspace, sizeof workspace) != -1) return 4;
+    // Next to the input is no overlap, and an input that no later call reads may be overwritten.
+    outputs[2] = late + 4;
+    if (merlin_forward(&status, inputs, outputs, workspace, sizeof workspace) || memcmp(late + 4, want[2], 16)) return 5;
+    outputs[2] = early;
+    if (merlin_forward(&status, inputs, outputs, workspace, sizeof workspace) || memcmp(early, want[2], 16)) return 6;
+    return 0;
+}}
+""")
+    assert re.findall(r"memmove\(outputs\[(\d)\]", driver.source) == ["0", "1", "3", "4"]
+    binary = tmp_path / "driver"
+    subprocess.run([cc, "-std=c11", "-pedantic-errors", "-Wall", "-Werror", "-O2", source, "-o", binary], check=True)
+    subprocess.run([binary], check=True, timeout=30)
+
+
+def test_result_in_place_may_not_overlap_an_input_that_the_graph_returns(tmp_path):
+    cc = shutil.which("cc")
+    if cc is None:
+        pytest.skip("C compiler is required")
+    regions = [dict(target="host", inputs=["x"], outputs=["a"]), dict(target="host", inputs=["a"], outputs=["y"])]
+    graph = link_regions(regions, ["x", "y"], lambda _: None, inputs=["x"])
+    types = {slot: Param(slot, "i32", (4,)) for slot in ("x", "a", "y")}
+    native = [Param("source", "i32", (4,)), Param("out", "i32", (4,), output=True)]
+    driver = static_driver(graph, inputs=["x"], returns=["x", "y"], types=types, entries=[("add_one", native)] * 2)
+    source = tmp_path / "returned.c"
+    source.write_text(driver.source + f"""
+void add_one(const int32_t *a, int32_t *b) {{ for (int i = 0; i < 4; ++i) b[i] = a[i] + 1; }}
+int main(void) {{
+    int32_t x[4] = {{1, 2, 3, 4}}, out[2][4] = {{{{0}}}};
+    static const int32_t want[2][4] = {{{{1, 2, 3, 4}}, {{3, 4, 5, 6}}}};
+    const void *inputs[] = {{x}};
+    void *outputs[] = {{out[0], x}};
+    _Alignas(16) unsigned char workspace[{driver.workspace_bytes}];
+    // No call reads x after the first one, but the copy into the first output does.
+    if (merlin_forward(NULL, inputs, outputs, workspace, sizeof workspace) != -1 || memcmp(x, want[0], 16)) return 1;
+    outputs[1] = out[1];
+    if (merlin_forward(NULL, inputs, outputs, workspace, sizeof workspace) || memcmp(out, want, sizeof out)) return 2;
+    return 0;
+}}
+""")
+    binary = tmp_path / "returned"
+    subprocess.run([cc, "-std=c11", "-pedantic-errors", "-Wall", "-Wextra", "-Werror", "-O2", source, "-o", binary], check=True)
+    subprocess.run([binary], check=True, timeout=30)
 
 
 def test_static_driver_reuses_temporary_storage_between_host_regions(tmp_path):
@@ -281,9 +375,9 @@ def test_i1_slot_crosses_lowered_host_regions_as_bytes(tmp_path):
     graph = link_regions(regions, ["mask", "y"], lambda _: None, inputs=["x"])
     types = {"x": Param("x", "f32", (5,)), "mask": Param("mask", "i1", (5,)), "y": Param("y", "f32", (5,))}
     driver = static_driver(graph, inputs=["x"], returns=["mask", "y"], types=types, entries=entries)
-    assert driver.workspace_bytes == 16 + 32  # five mask bytes and twenty result bytes, each 16-byte aligned
+    assert driver.workspace_bytes == 0  # both results are written in place, and the second region reads the first there
     assert "void apply_mask(const uint8_t *, const float *, float *);" in driver.source
-    assert "memmove(outputs[0], scratch + 0u, 5u);" in driver.source
+    assert "memmove(" not in driver.source
     source = tmp_path / "driver.c"
     source.write_text(driver.source + """
 #include <math.h>
@@ -293,12 +387,9 @@ int main(void) {
     float y[5] = {0};
     const void *inputs[] = {x};
     void *outputs[] = {mask, y};
-    _Alignas(16) unsigned char workspace[48];
-    memset(workspace, 0xaa, sizeof workspace);
-    if (merlin_forward(NULL, inputs, outputs, workspace, sizeof workspace)) return 1;
+    if (merlin_forward(NULL, inputs, outputs, NULL, 0)) return 1;
     const uint8_t want[8] = {0, 0, 1, 0, 1, 0xaa, 0xaa, 0xaa};
     if (memcmp(mask, want, sizeof want)) return 2;
-    if (memcmp(workspace, want, 5)) return 3;
     const float expected[5] = {-1.0f, -1.0f, 3.5f, -1.0f, 1e-30f};
     return memcmp(y, expected, sizeof expected) ? 4 : 0;
 }

@@ -4,11 +4,11 @@ from .abi import Param, prototype
 from .device_calls import HOST_TEMPORARY_ALIGNMENT as HOST_TEMPORARY_ALIGNMENT
 
 ALIGNMENT = 16
-# A table entry is a multiple of ALIGNMENT into the workspace, or an odd number that names an input.
+# A table entry is a multiple of ALIGNMENT into the workspace, or it names an input (bit 0) or an output (bit 1).
 _FILL_LIST = """static void merlin_list(void **list, const uint32_t *table, size_t count, const void *const *inputs,
-                        unsigned char *scratch) {
+                        void *const *outputs, unsigned char *scratch) {
   for (size_t i = 0; i < count; ++i)
-    list[i] = table[i] & 1 ? (void *)inputs[table[i] >> 1] : scratch + table[i];
+    list[i] = table[i] & 1 ? (void *)inputs[table[i] >> 1] : table[i] & 2 ? outputs[table[i] >> 2] : scratch + table[i];
 }"""
 
 
@@ -26,6 +26,11 @@ def static_driver(graph, *, inputs, returns, types, entries, host_temporaries=No
 
     With ``pointer_lists``, host regions take such a list too and need POINTER_LIST_ABI. Otherwise they are merlin.c
     functions with one C argument for each pointer. ``link_input`` refuses an object of the other ABI.
+
+    The caller's outputs change only once no call can fail any more. A result of a host region after the last callback
+    is written into its output in place, so that output may not overlap the workspace or an input that is still read,
+    by a call or because the graph returns it. The driver returns -1 for such an overlap. Every other result is copied
+    at the end. Two outputs that overlap are the caller's error, and the driver does not look for them.
     """
     slots = {slot: 2 * i + 1 for i, slot in enumerate(inputs)}
     host_temporaries = host_temporaries or {}
@@ -34,12 +39,27 @@ def static_driver(graph, *, inputs, returns, types, entries, host_temporaries=No
     workspace_bytes = 0
     declarations, calls = [], []
     empty, list_length, has_callbacks = None, 0, False
+    first = max((i for i, (_, native) in enumerate(entries) if native is None), default=-1) + 1
+    placed, overlaps = {}, []
+    for i, step in enumerate(graph.steps[first:], first):
+        for slot in step.outputs:
+            if returns.count(slot) == 1 and types[slot].nbytes:
+                placed[slot] = returns.index(slot)
+                later = dict.fromkeys(name for names in (*(step.inputs for step in graph.steps[i:]), returns)
+                                      for name in names if name in slots)
+                overlaps += [(placed[slot], types[slot].nbytes, f"inputs[{slots[name] >> 1}]", types[name].nbytes)
+                             for name in later if types[name].nbytes]
 
     def pointer(slot):
+        if slot in placed:
+            return f"outputs[{placed[slot]}]"
         return f"inputs[{slots[slot] >> 1}]" if slots[slot] & 1 else f"scratch + {slots[slot]}u"
 
     for step, (entry, native) in zip(graph.steps, entries, strict=True):
         for slot in step.outputs:
+            if slot in placed:
+                slots[slot] = 4 * placed[slot] + 2
+                continue
             size = -(-types[slot].nbytes // ALIGNMENT) * ALIGNMENT
             if size == 0:
                 if empty is None:
@@ -59,7 +79,7 @@ def static_driver(graph, *, inputs, returns, types, entries, host_temporaries=No
         if table and (native is None or pointer_lists):
             list_length = max(list_length, len(table))
             calls.append(f"  {{ static const uint32_t table[] = {{{', '.join(f'{value}u' for value in table)}}};\n"
-                         f"    merlin_list(list, table, {len(table)}u, inputs, scratch); }}")
+                         f"    merlin_list(list, table, {len(table)}u, inputs, outputs, scratch); }}")
         if native is not None:
             native = tuple(native)
             expected = [(types[slot].element, types[slot].shape, False) for slot in step.inputs]
@@ -114,6 +134,10 @@ def static_driver(graph, *, inputs, returns, types, entries, host_temporaries=No
     if workspace_bytes:
         lines.extend([f"  if (!workspace || capacity < {workspace_bytes}u || (uintptr_t)workspace % {alignment}u) return -1;",
                       "  unsigned char *scratch = workspace;"])
+        overlaps += [(i, types[slot].nbytes, "workspace", workspace_bytes) for slot, i in placed.items()]
+    lines.extend(f"  if ((uintptr_t)outputs[{i}] < (uintptr_t){other} + {other_size}u && "
+                 f"(uintptr_t){other} < (uintptr_t)outputs[{i}] + {size}u) return -1;"
+                 for i, size, other, other_size in overlaps)
     if temporary_bytes:
         lines.append(f"  void *host_temporary = scratch + {offset}u;")
     if list_length:
@@ -121,6 +145,7 @@ def static_driver(graph, *, inputs, returns, types, entries, host_temporaries=No
     if has_callbacks:
         lines.append("  int status;")
     lines.extend(calls)
-    lines.extend(f"  memmove(outputs[{i}], {pointer(slot)}, {types[slot].nbytes}u);" for i, slot in enumerate(returns))
+    lines.extend(f"  memmove(outputs[{i}], {pointer(slot)}, {types[slot].nbytes}u);"
+                 for i, slot in enumerate(returns) if slot not in placed)
     lines.extend(["  return 0;", "}", ""])
     return StaticDriver("\n".join(lines), workspace_bytes)
