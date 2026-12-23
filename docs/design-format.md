@@ -28,8 +28,6 @@ Two lane operations carry a pack whose scale is computed at run time. `finite_pe
 
 `transpose_e4m3` is the one operation that reads E4M3 codes, so its `NUMERICS.elementwise` row names the raw E4M3 `format` and `exact` rounding. Element `(j, i)` of the result is element `(i, j)` of the tile, and every code keeps its byte.
 
-Merlin keeps three fields of `SOFTWARE.programming` for the backend and reads none of them itself. `image_capacity` gives the bytes of an argument slot, the instruction memory, the stack frame, and its guard, from which a backend decides which calls fit in one program. `separate_port_types` lists the element types whose lanes need a program of their own, and `scaled_pack_headroom` is the exponent that a pack with a run-time scale subtracts from its peak exponent.
-
 The enclosing schema is `merlin.design`. Each view carries its own schema (`merlin.design.sw`, `merlin.design.nums`, `merlin.design.isa`, `merlin.design.app`, and `merlin.design.config` for `config.py`) and the same target identity. `merlin.contracts.Design.validate()` checks the cross-references, instruction fields, controls, memory geometry, numerical signatures and test mappings. This is description validation, not a proof of correspondence with RTL.
 
 ## Bundled design packages
