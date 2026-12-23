@@ -24,7 +24,7 @@ listed as sites too, so the record says why each one stays on the host.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from typing import Any
 
 from merlin.compiler.frontend import ir
@@ -63,17 +63,19 @@ class Placement:
     units: dict[str, str]  # unit -> design sha256
 
     search: dict[str, Any] | None = None
+    handed_in: list[Site] = field(default_factory=list)  # placed by the backend in its capture, outside every menu
 
     def record(self) -> dict[str, Any]:
         placed: dict[str, int] = {}
-        for site in self.sites:
+        for site in (*self.sites, *self.handed_in):
             placed[site.unit] = placed.get(site.unit, 0) + 1
         return {"schema": "merlin.placement", "units": self.units, "sites_by_placement": placed,
-                "dispatches": len(self.regions) + sum(s.kind == "bound_tile" and s.unit != HOST for s in self.sites),
+                "dispatches": len(self.regions) + len(self.handed_in)
+                              + sum(s.kind == "bound_tile" and s.unit != HOST for s in self.sites),
                 "shared_operand_dispatches": sum(bool(r.keys() & {"retain", "row_stack", "column_stack", "row_batches"})
                                                  for r in self.shared),
                 **({"grouped_dispatches": self.shared} if self.shared else {}),
-                "sites": [s.record() for s in self.sites]}
+                "sites": [s.record() for s in (*self.sites, *self.handed_in)]}
 
     @property
     def host_tiles(self) -> tuple[int, ...]:
@@ -153,6 +155,7 @@ def place(text: str, designs: list[Any], plan: dict[str, Any] | None = None, *, 
     from merlin.compiler.discovery import discover
     from merlin.compiler.interface.tiles import source_tiles
     from merlin.compiler.lower.quant.tile_body import supports_host
+    from merlin.compiler.placement.outlined import handed_in
 
     names = [d.name for d in designs]
     if len(set(names)) != len(names) or HOST in names:
@@ -162,6 +165,9 @@ def place(text: str, designs: list[Any], plan: dict[str, Any] | None = None, *, 
     ops = list(ir.entry_function(module).body.block.ops)
     integer = {i for i, op in enumerate(ops) if ir.integer_contraction(op)}
     positions = {op: i for i, op in enumerate(ops)}
+    handed = [Site(row.function.sym_name.data, positions[row.call], "move", list(row.call.results[0].type.get_shape()),
+                   [{"unit": row.unit, "mapping": row.mapping, "parameters": {"moves": asdict(row.moves())}}],
+                   row.unit, why="handed in by the backend") for row in handed_in(module, designs)]
     bound, host_tiles = {}, set()
     for op, design, attrs in source_tiles(module, designs, tile_recipe):
         if op not in positions:
@@ -175,19 +181,16 @@ def place(text: str, designs: list[Any], plan: dict[str, Any] | None = None, *, 
         discovered.append((design, discover(design, module, regions_only=True, limit=None)))
     scalar_regions = ({row["ops"][-1] for _, report in discovered for row in report.get("elementwise", ())}
                       if elementwise else set())
-    move_regions = ({row["ops"][-1] for _, report in discovered for row in report.get("moves", ())
-                     if supports_region is None or supports_region(row)} if elementwise else set())
     indices = [i for i, op in enumerate(ops)
-               if i in bound or i in integer or i in scalar_regions or i in move_regions or ir.float_contraction(op)]
+               if i in bound or i in integer or i in scalar_regions or ir.float_contraction(op)]
     site_name = _site_names(ops, indices)
     sites = {}
     refusals = []
     menus: dict[int, dict[str, list[dict[str, Any]]]] = {i: {} for i in indices}
     for i in indices:
         op = ops[i]
-        if i in scalar_regions or i in move_regions:
-            sites[i] = Site(site_name[i], i, "move" if i in move_regions else "elementwise",
-                            list(op.results[0].type.get_shape()))
+        if i in scalar_regions:
+            sites[i] = Site(site_name[i], i, "elementwise", list(op.results[0].type.get_shape()))
         else:
             kind = "bound_tile" if i in bound else "integer" if i in integer else "float"
             inputs = op.operands if i in bound else op.inputs
@@ -233,7 +236,7 @@ def place(text: str, designs: list[Any], plan: dict[str, Any] | None = None, *, 
         for region in admitted(found.get("direct_convolutions", ())):
             menus[region["ops"][0]].setdefault(design.name, []).append(region)
         if elementwise:
-            for region in (*admitted(found.get("elementwise", ())), *admitted(found.get("moves", ()))):
+            for region in admitted(found.get("elementwise", ())):
                 menus[region["ops"][-1]].setdefault(design.name, []).append(region)
     for index, site in sites.items():
         site.alternatives = [
@@ -320,12 +323,12 @@ def place(text: str, designs: list[Any], plan: dict[str, Any] | None = None, *, 
         regions.append((unit, region, [sites[i].site for i in region["ops"] if i in sites]))
     units = {d.name: d.sha256 for d in designs}
     result = Placement(list(sites.values()), regions, shared, units)
-    auto = plan["automatic"]
-    if auto is None:
-        return result
+    if plan["automatic"] is not None:
+        from .automatic import select
 
-    from .automatic import select
-    return select(text, ops, sites, menus, [*pairs, *stacks], plan, result, benchmark, identity, refusals)
+        result = select(text, ops, sites, menus, [*pairs, *stacks], plan, result, benchmark, identity, refusals)
+    result.handed_in = handed
+    return result
 
 
 __all__ = ["HOST", "Placement", "PlacementError", "Site", "place"]

@@ -68,8 +68,6 @@ def region_form(region: dict[str, Any]) -> str:
     params = region["parameters"]
     if "elementwise" in params:
         return "dispatch_elementwise"
-    if "moves" in params:
-        return "dispatch_move"
     features = params.keys() & {"relu", "scale"}
     if params.keys() & {"batch", "batch_products", "row_batches"}:
         features.add("batched")
@@ -144,8 +142,8 @@ def forms_of(text: str, *, dialects=()) -> list[dict[str, Any]]:
                              "mapping": attrs["mapping"].data, "body": "outlined"})
                 continue
             if dispatch.is_elementwise or dispatch.is_move:
-                rows.append({"form": "dispatch_move" if dispatch.is_move else "dispatch_elementwise", "unit": dispatch.unit, "sites": list(dispatch.sites),
-                             "mapping": dispatch.mapping, "body": "outlined"})
+                rows.append({"form": f"dispatch_{attrs['kind'].data}", "unit": dispatch.unit,
+                             "sites": list(dispatch.sites), "mapping": dispatch.mapping, "body": "outlined"})
                 continue
             schedule = attrs.get("schedule")
             features = set()

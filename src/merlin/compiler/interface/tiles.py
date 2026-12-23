@@ -300,10 +300,12 @@ def verified_tile_values(module, designs, recipe, mappings=None):
 
 
 def verified_contract_values(module, designs, recipe):
-    """Admit nonstandard storage types through each verified numerical contract."""
+    """Admit nonstandard storage types through each verified numerical contract, and the moves that a backend placed."""
     from merlin.compiler.interface.unary import verified_values
+    from merlin.compiler.placement.outlined import handed_in
 
-    return verified_tile_values(module, designs, recipe) | verified_values(module, designs)
+    placed = frozenset(value for row in handed_in(module, designs) for value in row.block.args)
+    return verified_tile_values(module, designs, recipe) | verified_values(module, designs) | placed
 
 
 def materialize_tiles(module, designs, recipe, *, host=(), device=None):

@@ -7,6 +7,7 @@ from math import prod
 import numpy as np
 from xdsl.dialects import arith, builtin, func, tensor
 from xdsl.dialects.linalg.ops import GenericOp, TransposeOp, YieldOp
+from xdsl.ir import Block
 from xdsl.ir.affine import AffineMap
 
 from . import InterfaceError
@@ -14,6 +15,7 @@ from . import InterfaceError
 SETUP = (arith.ConstantOp, tensor.SplatOp, tensor.EmptyOp)
 VIEWS = (tensor.CollapseShapeOp, tensor.ExpandShapeOp, tensor.ExtractSliceOp, tensor.InsertSliceOp, tensor.ConcatOp,
          TransposeOp)
+LAST = (1 << 31) - 1  # The digest holds each number as a signed four-byte integer.
 
 
 @dataclass(frozen=True)
@@ -24,17 +26,22 @@ class Moves:
     sha256: str  # of the source numbers of every result, as little-endian i32
 
 
+def _yields_input(block):
+    return (len(block.ops) == 1 and isinstance(block.last_op, YieldOp)
+            and tuple(block.last_op.operands) == (block.args[0],))
+
+
 def copies(op):
     """A generic that yields its one input unchanged reads it at the coordinates of its affine map."""
     return (isinstance(op, GenericOp) and op.library_call is None and len(op.inputs) == len(op.outputs) == 1
-            and len(op.results) == 1 and len(op.body.block.ops) == 1 and isinstance(op.body.block.last_op, YieldOp)
-            and tuple(op.body.block.last_op.operands) == (op.body.block.args[0],)
+            and len(op.results) == 1 and _yields_input(op.body.block)
             and all(kind.data.value == "parallel" for kind in op.iterator_types)
             and op.indexing_maps.data[1].data == AffineMap.identity(len(op.iterator_types)))
 
 
 def is_move(op):
-    return (isinstance(op, VIEWS) or copies(op)) and all(
+    view = _yields_input(op.regions[0].block) if isinstance(op, TransposeOp) else isinstance(op, VIEWS)
+    return (view or copies(op)) and all(
         isinstance(value.type, builtin.TensorType) and value.type.has_static_shape()
         and value.type.element_type == op.results[0].type.element_type for value in (*op.operands, *op.results))
 
@@ -71,8 +78,12 @@ def trace(block):
     if not isinstance(block.last_op, func.ReturnOp) or not block.args:
         raise InterfaceError("static moves need an input and a return")
     element = block.args[0].type.element_type
-    if any(value.type.element_type != element for value in block.args):
+    if any(getattr(value.type, "element_type", value.type) != element
+           for value in (*block.args, *(value for op in block.walk() for value in (
+               *op.results, *(arg for region in op.regions for arg in region.block.args))))):
         raise InterfaceError("static moves keep one element type")
+    if sum(prod(value.type.get_shape()) for value in block.args) > LAST:
+        raise InterfaceError("static moves number their source elements in four bytes")
     env, first = {}, 1
     for value in block.args:
         shape = value.type.get_shape()
@@ -84,8 +95,8 @@ def trace(block):
         if isinstance(op, SETUP):
             env[id(op.results[0])] = _setup(op, env)
             continue
-        if not is_move(op) or op.results[0].type.element_type != element:
-            raise InterfaceError(f"{op.name} is not a static move of the source element type")
+        if not is_move(op):
+            raise InterfaceError(f"{op.name} is not a static move")
         if min(getattr(getattr(op, "static_offsets", None), "get_values", tuple)(), default=0) < 0:
             raise InterfaceError(f"{op.name} is not a static move: it has a negative or dynamic offset")
         try:
@@ -98,32 +109,37 @@ def trace(block):
     return maps
 
 
-def recognize(block, maps=None):
-    maps = trace(block) if maps is None else maps
+def recognize(block):
+    maps = trace(block)
     digest = sha256(b"".join(numbers.astype("<i4").tobytes() for numbers in maps)).hexdigest()
     return Moves(str(block.args[0].type.element_type), tuple(tuple(value.type.get_shape()) for value in block.args),
                  tuple(numbers.shape for numbers in maps), digest)
 
 
-def reorders(maps):
-    """Whether some row of a tile joins elements that do not follow each other in a source."""
-    return any(((np.diff(m) != 1) & (m[..., 1:] > 0) & (m[..., :-1] > 0)).any() for m in maps)
-
-
-def elements(design, name):
-    from .tiles import _element
-
-    row = design.software.get("move_mappings", {}).get(name)
-    if row is None:
-        raise InterfaceError("a move dispatch requires a declared move mapping")
-    return {str(_element(design.numerics["formats"][key])) for key in row["formats"]}
-
-
 def mapping(design, name, moves):
     """Bind the moves to a declaration of the design."""
-    if moves.element not in elements(design, name):
+    from .tiles import _element
+
+    declared = design.software.get("move_mappings", {}).get(name)
+    if declared is None:
+        raise InterfaceError("a move dispatch requires a declared move mapping")
+    if moves.element not in {str(_element(design.numerics["formats"][key])) for key in declared["formats"]}:
         raise InterfaceError("the element type of the moves is not declared by the mapping")
-    declared = design.software["move_mappings"][name]
     if any(shape != tuple(declared["tile"]) for shape in moves.results):
         raise InterfaceError("a move dispatch returns complete tiles of its mapping")
-    return declared
+
+
+def witness(design, name):
+    """Draw a probe whose tile takes its rows from the end of one tile and the start of the next."""
+    from merlin.compiler.placement import outlined
+
+    from .tiles import _element
+
+    row = design.software["move_mappings"][name]
+    rows, columns = row["tile"]
+    tile = builtin.TensorType(_element(design.numerics["formats"][row["formats"][0]]), (rows, columns))
+    block = Block(arg_types=[tile, tile])
+    both = tensor.ConcatOp(block.args, 0, builtin.TensorType(tile.element_type, (2 * rows, columns)))
+    middle = tensor.ExtractSliceOp.from_static_parameters(both.results[0], [(rows + 1) // 2, 0], [rows, columns])
+    block.add_ops([both, middle, func.ReturnOp(*middle.results)])
+    return outlined.witness(design, name, "move", block)

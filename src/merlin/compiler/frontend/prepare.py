@@ -6,8 +6,8 @@ again. Any error-severity finding raises ``FrontendRefusal``; nothing is repaire
 
 Rules (E: refuse, W: report):
 
-    C01 E  exactly one function with a body, named as the bundle's entry
-    C02 E  no func.call: every operation was lowered by the frontend
+    C01 E  exactly one function with a body, named as the bundle's entry, beside proved moves that a backend placed
+    C02 E  no func.call to anything else: every operation was lowered by the frontend
     C03 E  no unregistered op, except admitted quant_ext ops before preparation
     C04 E  only builtin, func, linalg, tensor, arith, math, scf and cf.assert
     C05 E  every tensor type is static
@@ -40,6 +40,7 @@ from typing import Any
 from xdsl.dialects.builtin import ModuleOp, TensorType
 from xdsl.ir import Block, Dialect, SSAValue
 
+from merlin.common.placed_ir import PLACEMENT
 from merlin.compiler.frontend import ir, quant
 from merlin.compiler.frontend.bundle import Bundle, Program, _argument_identity_problem
 from merlin.infra.artifacts import text_sha256
@@ -127,11 +128,15 @@ def _tensor_values(module: ModuleOp):
 def _structure_rules(module: ModuleOp, program: Program, checker: _Checker, *, received: bool,
                      elements: frozenset[str], tile_values: frozenset[SSAValue],
                      dialects: tuple[Dialect, ...]) -> None:
-    functions = [op for op in module.walk() if op.name == "func.func"]
+    # The proof of a computation that a backend placed admits the arguments of its body.
+    placed = {op.sym_name.data: op for op in module.ops if op.name == "func.func" and PLACEMENT in op.attributes
+              and op.body.blocks and op.body.block.args and tile_values.issuperset(op.body.block.args)}
+    functions = [op for op in module.walk() if op.name == "func.func" and op not in placed.values()]
     entry = [f for f in functions if f.sym_name.data == program.entry and f.body.blocks]
     checker.check("C01", "E", [f for f in functions if f not in entry] if len(entry) == 1 else functions or ["<none>"],
                   f"expected exactly one function @{program.entry} with a body")
-    checker.check("C02", "E", [op for op in module.walk() if op.name == "func.call"], "opaque func.call ops")
+    checker.check("C02", "E", [op for op in module.walk() if op.name == "func.call"
+                               and op.callee.string_value() not in placed], "opaque func.call ops")
     from merlin.compiler.interface.tiles import SOURCE
 
     allowed_elements = ALLOWED_ELEMENTS | elements

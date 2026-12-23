@@ -101,6 +101,36 @@ def insert(module, operands, result_types, region, attributes, *, names=None):
     return func.CallOp(name, operands, result_types)
 
 
+def insert_boundary(module, operands, region, unit, mapping, kind, sites=(), *, names=None):
+    """Place a computation whose operands and results all cross the host boundary."""
+    empty = builtin.DenseArrayBase.from_list(builtin.i64, [])
+    attributes = {"unit": builtin.StringAttr(unit), "mapping": builtin.StringAttr(mapping),
+                  "kind": builtin.StringAttr(kind), "sites": builtin.ArrayAttr(map(builtin.StringAttr, sites)),
+                  "resident": empty, "resident_results": empty}
+    return insert(module, operands, region.block.last_op.operand_types, region, attributes, names=names)
+
+
+def witness(design, mapping, kind, block):
+    """A program of one placed computation."""
+    module = builtin.ModuleOp([], {UNITS: builtin.DictionaryAttr({design.name: builtin.StringAttr(design.sha256)})})
+    entry = func.FuncOp("forward", (block.arg_types, block.last_op.operand_types))
+    module.body.block.add_op(entry)
+    call = insert_boundary(module, entry.args, Region(block), design.name, mapping, kind)
+    entry.body.block.add_ops((call, func.ReturnOp(*call.results)))
+    verify(module, [design])
+    return ir.print_generic(module)
+
+
+def handed_in(module, designs):
+    """The static moves that a backend placed in its capture, each proved against the design that the module pins."""
+    rows = dispatches(module)
+    if any(not row.is_move for row in rows):
+        raise InterfaceError("a backend hands in only static moves of a declared mapping")
+    if rows:
+        verify(module, designs)
+    return rows
+
+
 def tile_region(design, mapping, types, *, host=False):
     from merlin.compiler.lower.quant.tile_body import emit
 

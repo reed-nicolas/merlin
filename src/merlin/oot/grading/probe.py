@@ -221,6 +221,9 @@ def draw(count: int, seed: int, *, kinds: tuple[str, ...] = ("matmul",), max_dim
             elementwise.extend((name, row, operation) for operation in semantics["operations"])
         if not elementwise:
             raise ValueError("elementwise probes require a declared target mapping")
+    moves = list(selected.software.get("move_mappings", {})) if selected is not None else []
+    if "dispatch_move" in kinds and not moves:
+        raise ValueError("move probes require an outlined target design with a declared move mapping")
     if set(kinds) & families.FAMILIES.keys():
         from merlin.common.digest import canonical_sha256
         from merlin.testgen.workload.families import grading_profile
@@ -238,6 +241,14 @@ def draw(count: int, seed: int, *, kinds: tuple[str, ...] = ("matmul",), max_dim
             shape = {"rows": rows, "columns": row["columns"]}
             programs.append(Program(f"{kind}_{name}_{operation}_{i}", witness(selected, name, operation, rows),
                                     shape, kind, design=design, interface=True))
+            continue
+        if kind == "dispatch_move":
+            from merlin.compiler.interface.moves import witness
+
+            name = moves[(i // len(kinds)) % len(moves)]
+            rows, columns = selected.software["move_mappings"][name]["tile"]
+            programs.append(Program(f"{kind}_{name}_{i}", witness(selected, name), {"rows": rows, "columns": columns},
+                                    kind, design=design, interface=True))
             continue
         if kind == "dispatch_tile":
             from merlin.compiler.interface.tiles import tile_program
