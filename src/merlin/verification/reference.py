@@ -900,8 +900,20 @@ def _scf_for(op, env, *, index_of=None, evaluate=None) -> list[Any]:
     return carried
 
 
+#: The scalar operations that a shared run admits. Each has one right word for every element, whatever loop NumPy picks
+#: for the shape and strides of its operands: integer arithmetic is exact, a comparison gives a bit, and the others copy
+#: words. Float arithmetic stays out, because the sign and payload of a NaN and the sign of a zero depend on that loop.
+_LAYOUT_FREE = frozenset({
+    *(f"arith.{name}" for name in (
+        "addi", "subi", "muli", "andi", "ori", "xori", "shli", "shrsi", "shrui", "maxsi", "minsi", "maxui", "minui",
+        "divsi", "remsi", "divui", "remui", "floordivsi", "extsi", "extui", "trunci", "index_cast",
+        "cmpi", "cmpf", "select", "bitcast", "constant")),
+    "math.absi", "math.ctlz", "linalg.index", "linalg.yield", "scf.for", "scf.yield", "tensor.extract"})
+
+
 def _shares_runs(function) -> bool:
-    """Whether calls can share a run: one looped elementwise body that reads tensors only by tensor.extract."""
+    """Whether calls can share a run: one looped elementwise body of layout-free operations that reads tensors
+    of static shape only by tensor.extract."""
     ops = list(function.body.block.ops)
     if len(ops) < 2:
         return False
@@ -912,7 +924,8 @@ def _shares_runs(function) -> bool:
             and tuple(end.operands) == tuple(generic.results) and any(op.name == "scf.for" for op in inner)
             and all(kind.data.value == "parallel" for kind in generic.iterator_types.data)
             and all(m.data == m.data.identity(m.data.num_dims) for m in generic.indexing_maps.data)
-            and all(_shape(arg.type) for arg in function.body.block.args) and not any(_shape(v.type) for v in read))
+            and all(op.name in _LAYOUT_FREE for op in inner) and not any(_shape(v.type) for v in read)
+            and all(_shape(arg.type) and arg.type.has_static_shape() for arg in function.body.block.args))
 
 
 def _evaluate_tiles(function, calls: Sequence[Sequence[Any]]) -> list[list[np.ndarray]]:

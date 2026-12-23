@@ -145,6 +145,41 @@ def test_a_body_that_cannot_share_a_run_runs_alone_and_is_counted(change):
     assert (outputs, seen) == run(text, arguments)[:2] and runs == {"alone": CHAINS * DEPTH}
 
 
+def of_words(expression):
+    """The tile with ``expression`` over the f32 words of its first operands as its result, and edge words to read."""
+    tile = body().replace("%shifted = arith.shli %sum, %one32 : i32", f"""
+          %u = tensor.extract %a[%row, %zero] : tensor<2x4xi32>
+          %v = tensor.extract %b[%col, %zero] : tensor<3x4xi32>
+          %p = arith.bitcast %u : i32 to f32
+          %q = arith.bitcast %v : i32 to f32
+          %bit = arith.cmpf ogt, %p, %q : f32
+          %w = {expression} : f32
+          %shifted = arith.bitcast %w : f32 to i32""")
+    words = np.array([0x80000000, 0, 0x7F800001, 0x3F800000, 0xFFC00042, 0x7FC00021, 0x7F800000], np.uint32).view(np.int32)
+    rng = np.random.default_rng(1)
+    return tile, [rng.choice(words, value.shape) for value in inputs()]
+
+
+@pytest.mark.parametrize(("expression", "way"), [
+    ("arith.addf %p, %q", "alone"), ("arith.mulf %p, %q", "alone"), ("arith.maxnumf %p, %q", "alone"),
+    ("arith.minnumf %p, %q", "alone"), ("math.round %p", "alone"), ("math.fma %p, %q, %p", "alone"),
+    ("arith.select %bit, %p, %q", "shared"),
+])
+def test_only_operations_with_one_word_in_every_layout_share_a_run(expression, way):
+    """NumPy's loop, and with it the sign of a zero and the word of a NaN, depends on the shape of a float operand."""
+    tile, arguments = of_words(expression)
+    outputs, seen, runs = shared(program(tile), arguments)
+    assert (outputs, seen) == run(program(tile), arguments)[:2] and runs == {way: CHAINS * DEPTH}
+
+
+def test_calls_with_operands_of_different_dynamic_shapes_run_alone():
+    text = program(chains=2).replace("tensor<2x4xi32>", "tensor<2x?xi32>")
+    arguments = inputs(2)
+    arguments[1] = np.pad(arguments[1], ((0, 0), (0, 1)))
+    outputs, seen, runs = shared(text, arguments)
+    assert (outputs, seen) == run(text, arguments)[:2] and runs == {"alone": 2 * DEPTH}
+
+
 def supplied(op, _env):
     """Another result than its body gives, for the first call of chain 5, which would join a run before its turn."""
     return [np.full((2, 3), 7, np.int32)] if op.name == "func.call" and op.results[0].name_hint == "r5k0" else None
