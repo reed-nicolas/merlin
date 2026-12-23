@@ -6,14 +6,16 @@ from pathlib import Path
 import pytest
 
 from tests.assertions import raises
-from xdsl.dialects.builtin import TensorType, i32
-from xdsl.dialects.tensor import InsertSliceOp
+from xdsl.dialects.builtin import DYNAMIC_INDEX, ArrayAttr, StringAttr, TensorType, i32
+from xdsl.dialects.tensor import ConcatOp, InsertSliceOp
 from xdsl.ir import Block
 
+from merlin.infra.mlir import tensor_to_llvm
 from merlin.infra.toolchains import ToolNotFound
 from merlin.runtime.artifact import llvm_tool
 from merlin.runtime.host_math import widen_strict_exp
 from merlin.runtime.host_phase import HostProfile, compile_host, outline_host
+from merlin.runtime import toolchain
 from merlin.runtime.toolchain import NativeToolchain, Tools
 
 _LINKER_SCRIPT = "SECTIONS { .startup : { *(.startup) } } INSERT AFTER .text;\n"
@@ -127,6 +129,56 @@ int main(void) {
     executable = tmp_path / "run"
     subprocess.run([cc, runner, artifact, "-o", executable], check=True, capture_output=True)
     subprocess.run([executable], check=True, capture_output=True, timeout=30)
+
+
+def test_outlined_host_phase_writes_each_part_of_a_nested_join_once(tmp_path, cc):
+    try:
+        for name in ("mlir-opt", "mlir-translate", "llc"):
+            llvm_tool(name)
+    except ToolNotFound as error:
+        pytest.skip(str(error))
+    tile, strip, whole = (TensorType(i32, shape) for shape in ((2, 3), (2, 6), (4, 6)))
+    block = Block(arg_types=[tile] * 4)
+    strips = [ConcatOp(block.args[i:i + 2], 1, strip) for i in (0, 2)]
+    join = ConcatOp([part.result for part in strips], 0, whole)
+    join.attributes["prov.original_sites"] = ArrayAttr([StringAttr("join")])
+    block.add_ops([*strips, join])
+    source, buffers = tmp_path / "source.mlir", tmp_path / "buffers.mlir"
+    source.write_text(outline_host(block.args, [join.result], [*strips, join]))
+    assert source.read_text().count('prov.original_sites = ["join"]') == 2
+    pipeline = tensor_to_llvm(bare_pointers=True).split(",buffer-deallocation-pipeline,", 1)[0] + ")"
+    subprocess.run([llvm_tool("mlir-opt"), source, f"--pass-pipeline={pipeline}", "-o", buffers], check=True)
+    text = buffers.read_text()
+    assert (text.count("memref.copy"), text.count("memref.alloc")) == (4, 0)
+
+    triple = subprocess.check_output([cc, "-dumpmachine"], text=True).strip()
+    artifact = compile_host(source, tmp_path, 5, 30, profile=HostProfile(target_triple=triple))
+    runner = tmp_path / "runner.c"
+    runner.write_text("""
+#include <stdint.h>
+extern void forward(const int32_t *, const int32_t *, const int32_t *, const int32_t *, int32_t *);
+int main(void) {
+  int32_t tiles[4][2][3], result[4][6];
+  for (int i = 0; i < 24; ++i) tiles[i / 6][i / 3 % 2][i % 3] = i;
+  forward(&tiles[0][0][0], &tiles[1][0][0], &tiles[2][0][0], &tiles[3][0][0], &result[0][0]);
+  for (int row = 0; row < 4; ++row)
+    for (int column = 0; column < 6; ++column)
+      if (result[row][column] != tiles[row / 2 * 2 + column / 3][row % 2][column % 3]) return 1;
+  return 0;
+}
+""")
+    executable = tmp_path / "run"
+    subprocess.run([cc, runner, artifact, Path(toolchain.__file__).with_name("memref_copy.c"), "-o", executable], check=True, capture_output=True)
+    subprocess.run([executable], check=True, timeout=30)
+
+
+def test_outlined_host_phase_keeps_a_join_with_a_dynamic_result():
+    part = TensorType(i32, (2, 3))
+    block = Block(arg_types=[part] * 2)
+    join = ConcatOp(block.args, 0, TensorType(i32, (DYNAMIC_INDEX, 3)))
+    block.add_op(join)
+    text = outline_host(block.args, [join.result], [join])
+    assert "tensor.concat" in text and "tensor.insert_slice" not in text
 
 
 def test_bf16_host_phase_uses_injected_allocator(tmp_path, cc):

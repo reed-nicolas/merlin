@@ -11,6 +11,7 @@ from xdsl.dialects.builtin import (
 )
 from xdsl.dialects.func import FuncOp, ReturnOp
 from xdsl.dialects.memref import AllocOp, LoadOp, MemRefType, ViewOp
+from xdsl.dialects.tensor import ConcatOp, EmptyOp, InsertSliceOp
 from xdsl.ir import Block, Region
 from xdsl.rewriter import InsertPoint, Rewriter
 
@@ -202,6 +203,25 @@ def compile_host(source, directory, count, timeout, *, profile=HostProfile(), st
     return artifact
 
 
+def _split_join(join: ConcatOp) -> None:
+    """Insert each part of a static join into one empty tensor, as upstream's decompose_concat pattern does.
+
+    That pattern drops the attributes of the join, and they name the captured operation that the phase computes.
+    """
+    if any(size < 0 for value in (*join.operands, join.result) for size in value.type.get_shape()):
+        return
+    empty = EmptyOp((), join.result.type)
+    steps, axis, offset = [empty], join.dim.value.data, 0
+    for part in join.inputs:
+        shape = part.type.get_shape()
+        offsets = [0] * len(shape)
+        offsets[axis] = offset
+        steps.append(InsertSliceOp.from_static_parameters(part, steps[-1].results[0], offsets, shape))
+        steps[-1].attributes.update(join.attributes)
+        offset += shape[axis]
+    Rewriter.replace_op(join, steps)
+
+
 def outline_host(inputs, outputs, operations):
     """Outline a placed tensor region in its ordered graph ABI."""
     block = Block(arg_types=[value.type for value in inputs])
@@ -209,6 +229,9 @@ def outline_host(inputs, outputs, operations):
     for op in operations:
         block.add_op(op.clone(value_mapper=values))
     block.add_op(ReturnOp(*(values[value] for value in outputs)))
+    for op in list(block.ops):
+        if isinstance(op, ConcatOp):
+            _split_join(op)
     # Graph arguments are borrowed values. Bufferization must preserve them when a
     # destination-style operation creates the next version of a tensor.
     read_only = DictionaryAttr({"bufferization.writable": BoolAttr.from_bool(False)})
