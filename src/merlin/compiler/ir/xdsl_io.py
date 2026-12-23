@@ -8,6 +8,8 @@ from xdsl.parser import Parser
 from xdsl.printer import Printer
 from xdsl.utils.mlir_lexer import MLIRLexer, MLIRTokenKind
 
+from merlin.common.xdsl_parse import ScopedParser
+
 # ---- dense_float_ir ----------------------------------------------------------------------------
 # Bit-preserving dense float IO at Merlin's xDSL boundary.
 #
@@ -45,7 +47,7 @@ class DenseFloatPrinter(Printer):
         super().print_attribute(attribute)
 
 
-class DenseFloatParser(Parser):
+class DenseFloatParser(ScopedParser):
     """Retain typed hex bit patterns without passing them through Python floats.
 
     The parent parses and validates the complete dense grammar. Hex float leaves
