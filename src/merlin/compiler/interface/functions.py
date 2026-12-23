@@ -83,9 +83,12 @@ def _lower(record, lane, output, *, reduced):
     return Region(block)
 
 
-def _loops(source, region, operation, *, reduced, output, parameter):
-    """Build the loops of a lane: the parameter is one cell, a literal or a value, read or reduced into."""
-    setup, shape = [], source.type.get_shape()
+def _loops(source, region, operation, *, reduced, output, parameter, shape):
+    """Build the loops of a lane: the parameter is one cell, a literal or a value, read or reduced into.
+
+    A signed source is one cell too, and the lane fills a tile of the given shape from the two.
+    """
+    setup = []
     if type(parameter) is int:
         cell = TensorType(region.block.args[1].type, (1, 1))
         setup.append(arith.ConstantOp(builtin.DenseIntOrFPElementsAttr.from_list(cell, [parameter])))
@@ -97,7 +100,8 @@ def _loops(source, region, operation, *, reduced, output, parameter):
     else:
         setup.append(tensor.EmptyOp([], TensorType(output, shape)))
         initial = setup[-1].results[0]
-    maps = [identity, *[origin] * (len(inputs) - 1), origin if reduced else identity]
+    maps = [origin if source.type.element_type == i32 else identity, *[origin] * (len(inputs) - 1),
+            origin if reduced else identity]
     iterator = IteratorTypeAttr.reduction() if reduced else IteratorTypeAttr.parallel()
     return *setup, GenericOp(inputs, [initial], region, maps, [iterator] * 2, [initial.type],
                              doc=builtin.StringAttr(operation))
@@ -117,8 +121,11 @@ def _function(design, row):
                                 formats[row["output"]], "reduction" in row]))
 
 
-def emit_function(design, name, source, parameter=None):
-    """Build one lane of the design from its scalar record. An 8-bit parameter is a literal, any other a value."""
+def emit_function(design, name, source, parameter=None, *, shape=None):
+    """Build one lane of the design from its scalar record. An 8-bit parameter is a literal, any other a value.
+
+    Only a lane that reads two signed cells takes a shape, that of the tile which it fills.
+    """
     row = design.numerics["elementwise"][name]
     region = _function(design, row)[0].clone()
     lane, *cell, output = region.block.arg_types
@@ -126,6 +133,8 @@ def emit_function(design, name, source, parameter=None):
     if (not isinstance(typ, TensorType) or typ.element_type != lane
             or not isinstance(typ.encoding, builtin.NoneAttr) or len(typ.get_shape()) != 2 or min(typ.get_shape()) <= 0):
         raise InterfaceError(f"{name}: expected a static rank-two tile of the declared format")
+    if (lane == i32) != (shape is not None) or lane == i32 and typ.get_shape() != (1, 1):
+        raise InterfaceError(f"{name}: expected two signed cells and a shape exactly where the lane fills a tile")
     reduced = "reduction" in row
     if cell == [i8]:
         if type(parameter) is not int or not 0 <= parameter <= 255:
@@ -134,7 +143,8 @@ def emit_function(design, name, source, parameter=None):
         parameter = LEAST
     elif getattr(parameter, "type", parameter) != (TensorType(i32, (1, 1)) if cell or reduced else None):
         raise InterfaceError(f"{name}: expected {'one signed cell' if cell or reduced else 'no parameter'}")
-    return _loops(source, region, row["operations"][0], reduced=reduced, output=output, parameter=parameter)
+    return _loops(source, region, row["operations"][0], reduced=reduced, output=output, parameter=parameter,
+                  shape=shape or typ.get_shape())
 
 
 def region_sha256(region):
@@ -174,14 +184,19 @@ def match_function(block, graph, operation):
     elif cell is not None and cell.type.element_type != i32:
         raise InterfaceError("a cell that is no literal is one signed word")
     expected = Block(arg_types=block.arg_types)
+    filled = len(lane.inputs) > 0 and lane.inputs[0].type.element_type == i32
+    shape = (lane.results[0] if filled else block.args[0]).type.get_shape()
+    # A lane that fills a tile may read one cell twice.
+    same = filled and cell is lane.inputs[0]
     *setup, loops = _loops(expected.args[0], lane.body.clone(), operation, reduced=reduced,
-                 output=lane.result_types[0].element_type,
-                 parameter=literal if literal is not None else expected.args[1] if len(expected.args) > 1 else None)
+                 output=lane.result_types[0].element_type, shape=shape,
+                 parameter=literal if literal is not None else expected.args[0] if same
+                 else expected.args[1] if len(expected.args) > 1 else None)
     # Two lanes may share a literal or an empty tensor, so either can come first.
     setup.sort(key=lambda op: type(op) is not type(graph.first_op))
     expected.add_ops([*setup, loops, func.ReturnOp(loops.results[0])])
     # An operand that the loops ignore would be a seed or a scale that the lane leaves out.
-    if (len(block.args) == 2) != (cell is not None and literal is None) or not ir.same_typed_graph(expected, graph):
+    if (len(block.args) == 2) != (cell is not None and literal is None and not same) or not ir.same_typed_graph(expected, graph):
         raise InterfaceError("the loops of a lane function differ from its operands")
-    return FunctionUnary(operation, block.args[0].type.get_shape(), region_sha256(lane.body),
+    return FunctionUnary(operation, shape, region_sha256(lane.body),
                          None if reduced or literal is None else literal & 255, "maximum" if reduced else None)

@@ -1097,8 +1097,8 @@ def test_live_pack_alone_is_placed_counted_and_exact():
     for tile in _peak_tiles(side):
         magnitude = (tile & 0x7fff).astype(np.uint32)
         finite = magnitude[(magnitude < 0x7f80) & (magnitude > 0)]
-        # An independent reading of the largest finite word through float32.
-        expected = int(np.frexp((finite.max() << 16).view(np.float32))[1]) - 1 if finite.size else -1 << 31
+        # An independent reading of the largest finite word through float32. An empty tile takes no headroom.
+        expected = int(np.frexp((finite.max() << 16).view(np.float32))[1]) - 9 if finite.size else -1 << 31
         tile = tile.view(storage_dtype("bf16"))
         for module in (source.module, placed):
             codes, exponent = evaluate(module, [tile])
@@ -1121,6 +1121,7 @@ def test_live_pack_lanes_come_from_the_design_in_probes(monkeypatch):
     assert drawn["peak_exponent"] == ("finite_peak_exponent", ["tensor<32x32xbf16>", "tensor<1x1xi32>"])
     assert drawn["pack_scaled"] == ("exponent_scaled_e4m3_rne",
                                     ["tensor<32x32xbf16>", "tensor<1x1xi32>", "tensor<32x32xf8E4M3FN>"])
+    assert drawn["power_of_two"] == ("power_of_two_bf16", ["tensor<1x1xi32>", "tensor<1x1xi32>", "tensor<32x32xbf16>"])
     assert drawn["transpose"] == ("transpose_e4m3", ["tensor<32x32xf8E4M3FN>"] * 2)
 
 
@@ -1208,6 +1209,13 @@ def test_a_lane_function_takes_the_parameter_that_its_record_declares():
             emit_function(design, name, source, parameter)
     with pytest.raises(InterfaceError, match="declared format"):
         emit_function(design, "relu", exponent)
+    side = 32, 32
+    for name, lane, parameter, shape in (
+            ("power_of_two", source, exponent, side), ("power_of_two", pair, exponent, side),
+            ("power_of_two", exponent, None, side), ("power_of_two", exponent, pair, side),
+            ("power_of_two", exponent, exponent, None), ("relu", source, None, side)):
+        with pytest.raises(InterfaceError, match="expected"):
+            emit_function(design, name, lane, parameter, shape=shape)
 
 
 @pytest.mark.parametrize(("ports", "result", "output", "expression", "error"), [
@@ -1215,6 +1223,8 @@ def test_a_lane_function_takes_the_parameter_that_its_record_declares():
     ([("x", 16, False), ("y", 16, False)], [16, False], "result", "x", "reads one 16-bit lane"),
     ([("x", 16, False), ("y", 32, True), ("z", 8, False)], [16, False], "result", "x", "reads one 16-bit lane"),
     ([], [16, False], "result", "1", "reads one 16-bit lane"),
+    ([("x", 32, True)], [16, False], "result", "x", "reads one 16-bit lane"),
+    ([("x", 32, True), ("y", 32, True)], [16, False], "result", "x", "first argument in the declared format"),
     ([("x", 16, False)], [16, True], {"kind": "signed_integer", "bits": 16}, "x", "returns BF16, E4M3, or i32"),
     ([("x", 16, False)], [16, False], {"kind": "unsigned_integer", "bits": 16}, "x", "returns BF16, E4M3, or i32"),
     ([("x", 16, False)], [16, False], "result", "+".join(f"(x ^ {n})" for n in range(43)), "at most 128 different"),
@@ -1244,10 +1254,55 @@ def test_the_largest_record_that_loads_is_placed():
 
 
 def _expected_peak(tile):
-    """An independent reading of the largest finite word through float32."""
+    """An independent reading of the largest finite word through float32, less the headroom of 8."""
     magnitude = (tile & 0x7fff).astype(np.uint32)
     finite = magnitude[(magnitude < 0x7f80) & (magnitude > 0)]
-    return int(np.frexp((finite.max() << 16).view(np.float32))[1]) - 1 if finite.size else -1 << 31
+    return int(np.frexp((finite.max() << 16).view(np.float32))[1]) - 9 if finite.size else -1 << 31
+
+
+def _power(total):
+    """The BF16 word of a power of two, from the layout of the format."""
+    if total > 127:
+        return 0x7f80
+    return total + 127 << 7 if total > -127 else 1 << total + 133 if total >= -133 else 0
+
+
+@pytest.mark.parametrize("ports", [2, 1])
+def test_a_power_of_two_fills_a_tile_from_every_sum_of_two_exponents(ports):
+    design = load_design(ATLAS)
+    side = design.software["configuration"]["tile"]
+    tile, cell = builtin.TensorType(builtin.bf16, (side, side)), builtin.TensorType(builtin.i32, (1, 1))
+    body = func.FuncOp("forward", ([cell] * ports, [tile]))
+    ops = emit_function(design, "power_of_two", body.args[0], body.args[-1], shape=(side, side))
+    body.body.block.add_ops([*ops, func.ReturnOp(ops[-1].results[0])])
+    source = FrontendProgram.from_prepared_ir("power", ir.print_generic(builtin.ModuleOp([body])))
+    placed = ir.parse(_place(source, design).text)
+    assert [row.mapping for row in outlined.dispatches(placed)] == ["power_of_two"]
+    absent = -1 << 31
+    pairs = [(low, low) for low in (absent, *range(-141, 140), 2 ** 30 - 1, -2 ** 30)]
+    if ports == 2:  # every sum from -282 to 278, an exponent of no value on either side, and a sum that wraps to -2
+        pairs = [(e // 2, e - e // 2) for e in range(-282, 279)] + [(2 ** 31 - 1, 2 ** 31 - 1)]
+        pairs += [pair for e in (-141, -8, 0, 119, absent) for pair in ((absent, e), (e, absent))]
+    for pair in pairs:
+        cells = [np.array([[e]], np.int32) for e in pair[:ports]]
+        expected = _power((sum(0 if e == absent else e for e in pair) + 2 ** 31) % 2 ** 32 - 2 ** 31)
+        for module in (source.module, placed) if pair[0] % 16 == 0 else (placed,):
+            result, = evaluate(module, cells)
+            assert set(result.view(np.uint16).flat) == {expected}, pair
+
+
+def test_a_lane_that_fills_a_tile_reads_each_of_its_cells():
+    from merlin.compiler.interface import InterfaceError
+    from merlin.compiler.interface.unary import match
+
+    design = load_design(ATLAS)
+    block = Block(arg_types=[builtin.TensorType(builtin.i32, (1, 1))] * 2)
+    ops = emit_function(design, "power_of_two", block.args[0], block.args[0], shape=(32, 32))
+    block.add_ops([*ops, func.ReturnOp(ops[-1].results[0])])
+    with pytest.raises(InterfaceError, match="differ from its operands"):
+        match(block, "power_of_two_bf16")
+    ops[-1].operands[1] = block.args[1]
+    assert match(block, "power_of_two_bf16").shape == (32, 32)
 
 
 def _peak_chain(design, count, *, seeded):
@@ -1368,17 +1423,17 @@ def test_a_wrong_seeded_peak_exponent_is_refused(wrong):
     block, peak = body()
     declared = match(block, "finite_peak_exponent")
     assert declared.reduction == "maximum"
-    values = [np.full((side, side), 0x4000, np.uint16).view(storage_dtype("bf16")), np.array([[-5]], np.int32)]
+    values = [np.full((side, side), 0x4000, np.uint16).view(storage_dtype("bf16")), np.array([[-9]], np.int32)]
     good, = evaluate(builtin.ModuleOp([func.FuncOp("f", ([tile, cell], [cell]), Region(block))]), values)
-    assert good.tolist() == [[1]]  # 2.0 lies above the seed
+    assert good.tolist() == [[-7]]  # 2.0 lies above the seed
     block, peak = body()
     inner = peak.body.block
     if wrong == "minimum":
         old = next(op for op in inner.ops if isinstance(op, arith.MaxSIOp))
         Rewriter.replace_op(old, arith.MinSIOp(*old.operands))
     elif wrong == "bias":
-        old = next(op for op in inner.ops if isinstance(op, arith.ConstantOp) and op.value.value.data == 134)
-        old.properties["value"] = builtin.IntegerAttr(133, builtin.i64)
+        old = next(op for op in inner.ops if isinstance(op, arith.ConstantOp) and op.value.value.data == 142)
+        old.properties["value"] = builtin.IntegerAttr(141, builtin.i64)
     else:
         # The seed is an argument that the reduction no longer starts from.
         least, plain = emit_function(design, "peak_exponent", block.args[0])
@@ -1464,7 +1519,7 @@ def test_only_a_tile_transpose_reads_e4m3_codes():
             replace(design, numerics=design.numerics | {"elementwise": rows | {name: rows[name] | {"format": fmt}}})
 
 
-@pytest.mark.parametrize("name", ["relu", "pack_fp8", "pack_scaled", "peak_exponent"])
+@pytest.mark.parametrize("name", ["relu", "pack_fp8", "pack_scaled", "peak_exponent", "power_of_two"])
 def test_a_lane_function_with_one_changed_constant_is_refused_with_its_design(name):
     design = load_design(ATLAS)
     row = design.numerics["elementwise"][name]
@@ -1516,7 +1571,7 @@ def test_the_atlas_lane_functions_equal_an_independent_reading_of_every_word():
 
     assert np.array_equal(lanes("relu").view(np.uint16), np.where(words >> 15, 0, words))
     finite = (words & 0x7f80 != 0x7f80) & (words & 0x7fff != 0)
-    powers = np.frexp((words.astype(np.uint32) << 16).view(np.float32))[1] - 1
+    powers = np.frexp((words.astype(np.uint32) << 16).view(np.float32))[1] - 9
     assert np.array_equal(lanes("peak_exponent"), np.where(finite, powers, -1 << 31))
     for code in (0, 1, 100, 127, 128, 253, 254, 255):
         assert np.array_equal(lanes("pack_fp8", code).view(np.uint8), _expected_codes(words, min(code, 254) - 127)), code

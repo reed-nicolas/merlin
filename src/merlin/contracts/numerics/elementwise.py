@@ -14,8 +14,9 @@ ROUNDED = {"add", "subtract", "multiply"}
 BINARY = ROUNDED | {"maximum"}
 UNARY = ROWS | {"transpose_e4m3"}
 EXACT = {"row_max_total_broadcast", "maximum", "transpose_e4m3"}
-# A lane function reads one lane and at most one parameter for the whole tile, a literal byte or a signed cell.
-PORTS = [[16, False]], [[16, False], [8, False]], [[16, False], [32, True]]
+# A lane function reads one lane and at most one parameter for the whole tile, a literal byte or a signed cell. Or it
+# fills a tile from two signed cells.
+PORTS = [[16, False]], [[16, False], [8, False]], [[16, False], [32, True]], [[32, True], [32, True]]
 OUTPUTS = floating("bf16.raw", 16), floating("fp8.e4m3.raw", 8), signed(32)
 NODES = 128  # different expressions in its record
 
@@ -64,7 +65,10 @@ def _check_function(design, name, row):
     record, output = (view.get(row[key]) if isinstance(row[key], str) else None for view, key in (
         (design.numerics["functions"], "function"), (design.numerics["formats"], "output")))
     if record is None or [list(port) for _, *port in record["arguments"]] not in PORTS:
-        raise ValueError(f"{name}: a lane function reads one 16-bit lane and at most a literal byte or a signed cell")
+        raise ValueError(f"{name}: a lane function reads one 16-bit lane and at most a literal byte or a signed cell, "
+                         "or two signed cells")
+    if design.numerics["formats"][row["format"]]["bits"] != record["arguments"][0][1]:
+        raise ValueError(f"{name}: a lane function reads its first argument in the declared format")
     if output not in OUTPUTS or output["bits"] != record["result"][0]:
         raise ValueError(f"{name}: a lane function returns BF16, E4M3, or i32 words of its record's width")
     if "reduction" in row and (row["reduction"] != "maximum" or len(record["arguments"]) != 1
@@ -94,9 +98,9 @@ def validate_elementwise(design, instructions):
             raise ValueError("invalid elementwise numerical semantics")
         fmt = formats.get(row["format"], {}) if isinstance(row["format"], str) else {}
         operations = row["operations"]
-        # Only a tile transpose reads E4M3 codes. Every other row reads BF16 lanes.
-        lanes = ("fp8.e4m3.raw", 8) if operations == ["transpose_e4m3"] else ("bf16.raw", 16)
-        if ((fmt.get("name"), fmt.get("bits"), fmt.get("kind")) != (*lanes, "floating")
+        # Only a tile transpose reads E4M3 codes, and only a lane function signed cells. Every other row reads BF16 lanes.
+        lanes = [floating("fp8.e4m3.raw", 8) if operations == ["transpose_e4m3"] else floating("bf16.raw", 16)]
+        if (fmt not in [*lanes, *[signed(32)] * function]
                 or not isinstance(operations, list) or not operations
                 or any(not isinstance(op, str) for op in operations)
                 or len(set(operations)) != len(operations)
