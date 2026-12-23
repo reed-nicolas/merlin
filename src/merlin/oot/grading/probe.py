@@ -190,6 +190,7 @@ def draw(count: int, seed: int, *, kinds: tuple[str, ...] = ("matmul",), max_dim
     ``merlin_iface`` dispatch forms (:mod:`merlin.oot.repository.forms`, with ``unit`` as the dispatch's unit)."""
     tile_mappings = getattr(manifest, "tile_mappings", ())
     unknown = [k for k in kinds if k not in PROGRAMS and not forms.is_form(k)]
+    kinds = tuple(k for k in kinds if k != "dispatch_move")  # Only a backend's own capture marks moves.
     if unknown or not kinds:
         raise ValueError(f"unknown program classes {unknown}; known: {', '.join(PROGRAMS)} and dispatch forms")
     for kind in kinds:

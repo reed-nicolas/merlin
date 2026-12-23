@@ -80,6 +80,8 @@ class AtlasTarget:
                 name: {"semantics": name, "columns": cfg.tile, "max_rows": cfg.tile, "instruction": {"id": mnemonic}}
                 for name, mnemonic in self.vector.items()
             },
+            # The scalar core moves E4M3 codes in VMEM one by one.
+            "move_mappings": {"gather": {"formats": ["operand"], "tile": [cfg.tile, cfg.tile], "instructions": ["LBU", "SB"]}},
             "mappings": {f"{dot.unit.lower()}_matmul": dot.mapping(self.tile, cfg.weight_slots) for dot in self.dot},
             "programming": {
                 "image_capacity": self.image_capacity(),
