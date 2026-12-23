@@ -198,7 +198,8 @@ def span(program, width):
     Padded lanes hold +0, and read the padding word in each reduction. A sum
     reduces every tile, places the partials one per lane of a further tile, and
     reduces that, as evaluate does for a wide row. Masks come from the lanes tile and keep every word: a negated maximum
-    with -inf on kept lanes acts as a minimum, so the other lanes read one word.
+    with -inf on kept lanes acts as a minimum, so the other lanes read one word. No partial sum of a softmax is infinite,
+    so a product with 1 or 0 places it.
 
     The logical lanes equal evaluate of the program on the logical row, except
     in a softmax row that holds a negative NaN when width is no multiple of the
@@ -226,34 +227,32 @@ def span(program, width):
         return memo[instruction, *args]
 
     def masks(apart):
-        """+0, -inf, and -inf where apart is +0, and +inf, -0, and +0 where it is at least 1/2."""
+        """-inf and -inf where apart is +0, and -0 and +0 where it is at least 1/2."""
         huge = emit("VMUL_BF16", emit("VMUL_BF16", apart, 0x7f00), 0x7f00)
         below = emit("VRECIP_BF16", emit("VMUL_BF16", huge, 0xbf80))
-        return huge, below, emit("VADD_BF16", below, 0)
+        return below, emit("VADD_BF16", below, 0)
 
     def select(value, kept, other):
         """Keep the lanes where kept is -inf, and read the other lanes of other."""
         flipped = emit("VMAX_BF16", emit("VMUL_BF16", value, 0xbf80), kept)
         return emit("VMAX_BF16", emit("VMUL_BF16", flipped, 0xbf80), other)
 
-    def place(partial, lane):  # the partial at lane, and -0 elsewhere
+    def place(partial, lane):  # the partial at lane, and a zero elsewhere
         offset = emit("VSUB_BF16", "lanes", _word(lane))
-        _, below, above = masks(emit("VMUL_BF16", offset, offset))
+        if program == "softmax":  # exponentials of at most 0 add to a finite sum or NaN, so 1 and 0 suffice
+            apart = emit("VSUB_BF16", emit("VMUL_BF16", offset, offset), 0x3f80)
+            return emit("VMUL_BF16", partial, emit("VMAX_BF16", emit("VMUL_BF16", apart, 0xbf80), 0))
+        below, above = masks(emit("VMUL_BF16", offset, offset))
         return select(partial, above, below)
 
     def reduce(instruction, parts, pad):
         maximum = atlas.vector_operations[instruction] == "row_max"
-        if pad != (0xff80 if maximum else 0):
-            raise ValueError(f"{program}: a spelled row pads a sum with +0 and a maximum with -inf")
+        if pad != (0xff80 if maximum else 0) or maximum and program != "softmax":
+            raise ValueError(f"{program}: a spelled row pads a sum with +0 and the maximum of a softmax with -inf")
         parts = list(parts)
-        if tail:  # padded lanes read the padding word
-            huge, below, above = masks(emit("VMAX_BF16", emit("VSUB_BF16", "lanes", _word(tail - 0.5)), 0))
-            if maximum:
-                flipped = emit("VMUL_BF16", parts[-1], 0xbf80)
-                flipped = emit("VMAX_BF16", flipped, emit("VADD_BF16", huge, below))
-                parts[-1] = emit("VMUL_BF16", flipped, 0xbf80)
-            else:
-                parts[-1] = select(parts[-1], below, above)
+        if tail and program != "softmax":  # padded lanes read the padding word
+            below, above = masks(emit("VMAX_BF16", emit("VSUB_BF16", "lanes", _word(tail - 0.5)), 0))
+            parts[-1] = select(parts[-1], below, above)
         partials = [emit(instruction, part, pad) for part in parts]
         if maximum:  # every lane of a partial holds it
             for partial in partials[1:]:
@@ -272,6 +271,11 @@ def span(program, width):
 
     values = {first: [f"{first}{i}" for i in range(count)], "inv_n": [_word(1.0 / width)] * count}
     values.update((name, [name] * count) for name in rest if name != "inv_n")
+    if tail and program == "softmax":  # -inf pads the maximum, and its exponential is the +0 that pads the sum
+        after = emit("VSUB_BF16", "lanes", _word(tail - 0.5))
+        after = emit("VMUL_BF16", emit("VMUL_BF16", after, 0x7f00), 0x7f00)  # -inf on logical lanes, +inf after them
+        flipped = emit("VMAX_BF16", emit("VMUL_BF16", values[first][-1], 0xbf80), after)
+        values[first][-1] = emit("VMUL_BF16", flipped, 0xbf80)
     for name, instruction, *args in spec["stages"]:
         operands = [values[v] if isinstance(v, str) else [v] * count for v in args]
         if atlas.vector_operations[instruction] in ("row_sum", "row_max"):
@@ -279,7 +283,7 @@ def span(program, width):
         else:
             values[name] = [emit(instruction, *column) for column in zip(*operands)]
     used = {v for stage in stages for v in stage[2:]}
-    inputs = [*values[first], *(["lanes"] if "lanes" in used else []),
+    inputs = [*(f"{first}{i}" for i in range(count)), *(["lanes"] if "lanes" in used else []),
               *(name for name in rest if name != "inv_n")]
     return {"inputs": inputs, "stages": stages, "outputs": values[spec["stages"][-1][0]]}
 

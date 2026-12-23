@@ -216,6 +216,53 @@ def test_spelled_row_matches_the_logical_row_on_hard_words(name, scalars, width)
     np.testing.assert_array_equal(actual, rows.evaluate(name, data, **scalars))
 
 
+def _spelled_softmax(data):
+    from examples.designs.atlas.spec import rows
+
+    width = data.shape[1]
+    count = -(-width // 32)
+    padded = np.zeros((32, 32 * count), dtype=np.uint16)
+    padded[:, :width] = data
+    tiles = {f"x{i}": padded[:, 32 * i:32 * i + 32] for i in range(count)}
+    spelled = rows.span("softmax", width)
+    outputs = rows.evaluate(spelled, tiles.pop("x0"), lanes=rows.lanes(), **tiles)
+    return np.concatenate([np.broadcast_to(o, (32, 32)) for o in outputs], axis=1)[:, :width]
+
+
+@pytest.mark.parametrize("mask", [-1000, -np.inf])
+@pytest.mark.parametrize("width", [24, 40, 64, 70, 96, 1024, 1056])
+def test_spelled_softmax_of_a_row_masked_whole(width, mask):
+    """A padded lane holds +0, far above a row masked with -1000, so its own exponential would be infinite."""
+    from examples.designs.atlas.spec import rows
+
+    draw = np.random.default_rng(width).normal(scale=3, size=(32, width))
+    draw[::2] += mask
+    data = rows._bits(draw.astype(np.float32))
+    actual = _spelled_softmax(data)
+    np.testing.assert_array_equal(actual, rows.evaluate("softmax", data))
+    total = rows._wide(actual).sum(axis=1)
+    if np.isinf(mask):
+        assert np.all(actual[::2] == 0x7fc0)
+        total = total[1::2]
+    np.testing.assert_allclose(total, 1, atol=0.05)
+
+
+@pytest.mark.parametrize("width", [40, 64, 100, 1056])
+def test_spelled_softmax_places_its_sums_beside_every_special_word(width):
+    from examples.designs.atlas.spec import rows
+
+    draw = np.random.default_rng(width).normal(scale=3, size=(32, width))
+    draw[1] -= 1000
+    draw[2] += 1000  # the maximum goes first, so no exponential of a logical lane is above 1
+    draw[3] = np.where(np.arange(width) % 2, -3e38, 3e38)  # the difference overflows
+    data = rows._bits(draw.astype(np.float32))
+    data[4], data[5], data[6], data[7] = 0xff80, 0x8000, 0x7f7f, 0xff7f
+    data[8], data[8, -1] = 0xff80, 0
+    for row, word in enumerate((0x7f80, 0xff80, 0x7fc0, 0x8000, 0x7f7f), 9):
+        data[row, 1] = data[row + 5, -1] = word
+    np.testing.assert_array_equal(_spelled_softmax(data), rows.evaluate("softmax", data))
+
+
 @pytest.mark.parametrize("name, width, reason", [
     ("layer_norm", 1, "sign of zero"), ("silu", 40, "reduces no row"), ("cumsum", 33, "one tile")])
 def test_spelled_row_refuses_a_row_it_cannot_spell(name, width, reason):
