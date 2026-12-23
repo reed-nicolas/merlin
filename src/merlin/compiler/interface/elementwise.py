@@ -325,7 +325,6 @@ def recognize(block, operations=None):
 
 def witness(design, name, operation, rows):
     """Draw a target-neutral BF16 probe at one declared shape and operation."""
-    from merlin.compiler.frontend import ir
     from merlin.compiler.placement import outlined
 
     declared = design.software.get("elementwise_mappings", {}).get(name)
@@ -352,22 +351,8 @@ def witness(design, name, operation, rows):
             empty, compute = emit(block.args[0], operation, table=table, exponent=exponent, nan=arithmetic.get("nan"),
                                   limits=arithmetic.get("exponent"),
                                   scale_code=127 if operation == "scaled_e4m3_rne" else None)
-        result = compute.results[0]
-        block.add_ops([empty, compute, func.ReturnOp(result)])
-        module = builtin.ModuleOp([], {outlined.UNITS: builtin.DictionaryAttr({
-            design.name: builtin.StringAttr(design.sha256),
-        })})
-        entry = func.FuncOp("forward", (block.arg_types, [result.type]))
-        module.body.block.add_op(entry)
-        attributes = {key: builtin.StringAttr(value) for key, value in
-                      {"unit": design.name, "mapping": name, "kind": "elementwise"}.items()}
-        attributes.update(sites=builtin.ArrayAttr([]),
-                          resident=builtin.DenseArrayBase.from_list(builtin.i64, []),
-                          resident_results=builtin.DenseArrayBase.from_list(builtin.i64, []))
-        call = outlined.insert(module, list(entry.args), [result.type], Region(block), attributes)
-        entry.body.block.add_ops((call, func.ReturnOp(*call.results)))
-        outlined.verify(module, [design])
-        return ir.print_generic(module)
+        block.add_ops([empty, compute, func.ReturnOp(*compute.results)])
+        return outlined.witness(design, name, "elementwise", block)
     return _scalar_witness(design, name, operation, rows, declared)
 
 
