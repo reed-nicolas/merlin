@@ -144,12 +144,52 @@ def _lookup(op, words):
     return np.frombuffer(reference_table(ELEMENTWISE[op]), dtype="<u2")[words]
 
 
+def _word(value):
+    return int(_bits(value))
+
+
 def lanes():
     """The tile of lane indices that a spanned row program reads."""
     import numpy as np
 
     tile = AtlasConfig().tile
     return np.tile(_bits(np.arange(tile, dtype=np.float32)), (tile, 1))
+
+
+def _cumsum(width):
+    """Spell the cumulative sums of rows that fit in one tile.
+
+    For each lane the later lanes read +0, and one reduction adds the row pairwise in FP32 and rounds once. A maximum
+    with -inf keeps a word and one with +inf hides it, so an infinity reaches only the sums that hold it. A NaN sum
+    fills its row. Padded lanes read the last sum. The product that negates a row gives each NaN as 0x7fc0.
+    """
+    if not 0 < width <= AtlasConfig().tile:
+        raise ValueError("cumsum: a spelled cumulative sum takes a row of one tile")
+    stages, memo = [], {}
+
+    def emit(instruction, *args):
+        if (instruction, *args) not in memo:
+            memo[instruction, *args] = f"t{len(stages)}"
+            stages.append([memo[instruction, *args], f"{instruction}_BF16", *args])
+        return memo[instruction, *args]
+
+    def negate(value):
+        return emit("VMUL", value, 0xbf80)
+
+    out = before = None
+    for lane in range(width):
+        offset = emit("VSUB", emit("VMUL", "lanes", _word(4)), _word(4 * lane + 2))
+        after = emit("VMUL", offset, 0x7f00)  # -inf up to this lane, +inf after it
+        upto = negate(after)
+        kept = negate(emit("VMAX", upto, 0x8000))  # -inf up to this lane, +0 after it
+        total = emit("VREDSUM_ROW", emit("VMAX", negate(emit("VMAX", negate("x"), after)), kept), 0)
+        if lane < width - 1:
+            total = emit("VMAX", total, after)
+        if lane:
+            total = emit("VMAX", total, before)
+        placed, before = negate(total), upto  # the negated sum in this lane, -inf in the others
+        out = emit("VMAX", out, placed) if lane else placed
+    return {"inputs": ["x", "lanes"], "stages": stages, "outputs": [emit("VSUB", 0, out)]}  # no sum is -0
 
 
 def span(program, width):
@@ -163,9 +203,12 @@ def span(program, width):
     The logical lanes equal evaluate of the program on the logical row, except
     in a softmax row that holds a negative NaN when width is no multiple of the
     tile. Negation makes that NaN positive, so it becomes the maximum.
+    A cumsum has no program for a logical row and fits in one tile.
     """
     from .isa import atlas
 
+    if program == "cumsum":
+        return _cumsum(width)
     tile = AtlasConfig().tile
     count, tail = -(-width // tile), width % tile
     spec = PROGRAMS[program]
@@ -182,9 +225,6 @@ def span(program, width):
             stages.append([memo[instruction, *args], instruction, *args])
         return memo[instruction, *args]
 
-    def word(value):
-        return int(_bits(value))
-
     def masks(apart):
         """+0, -inf, and -inf where apart is +0, and +inf, -0, and +0 where it is at least 1/2."""
         huge = emit("VMUL_BF16", emit("VMUL_BF16", apart, 0x7f00), 0x7f00)
@@ -197,7 +237,7 @@ def span(program, width):
         return emit("VMAX_BF16", emit("VMUL_BF16", flipped, 0xbf80), other)
 
     def place(partial, lane):  # the partial at lane, and -0 elsewhere
-        offset = emit("VSUB_BF16", "lanes", word(lane))
+        offset = emit("VSUB_BF16", "lanes", _word(lane))
         _, below, above = masks(emit("VMUL_BF16", offset, offset))
         return select(partial, above, below)
 
@@ -207,7 +247,7 @@ def span(program, width):
             raise ValueError(f"{program}: a spelled row pads a sum with +0 and a maximum with -inf")
         parts = list(parts)
         if tail:  # padded lanes read the padding word
-            huge, below, above = masks(emit("VMAX_BF16", emit("VSUB_BF16", "lanes", word(tail - 0.5)), 0))
+            huge, below, above = masks(emit("VMAX_BF16", emit("VSUB_BF16", "lanes", _word(tail - 0.5)), 0))
             if maximum:
                 flipped = emit("VMUL_BF16", parts[-1], 0xbf80)
                 flipped = emit("VMAX_BF16", flipped, emit("VADD_BF16", huge, below))
@@ -230,7 +270,7 @@ def span(program, width):
                 partials.append(emit(instruction, total, pad))
         return partials[0]
 
-    values = {first: [f"{first}{i}" for i in range(count)], "inv_n": [word(1.0 / width)] * count}
+    values = {first: [f"{first}{i}" for i in range(count)], "inv_n": [_word(1.0 / width)] * count}
     values.update((name, [name] * count) for name in rest if name != "inv_n")
     for name, instruction, *args in spec["stages"]:
         operands = [values[v] if isinstance(v, str) else [v] * count for v in args]
