@@ -12,7 +12,7 @@ specification rather than from the frontend's lowering.
 Semantics:
 
 * integers wrap at their declared width, and a signed reading takes a true i1 as -1;
-  an int8 x int8 contraction sums exactly;
+  an int8 x int8 contraction sums exactly, and a matmul with an i1 result is refused;
 * float arithmetic runs at the declared precision; a floating contraction sums
   through BLAS, whose order differs from a loop, so float results are an oracle up
   to reassociation and float comparisons are bounded, never exact;
@@ -1045,11 +1045,11 @@ def evaluate_op(op, env: Mapping[int, Any], *, evaluate_branch=None) -> list[Any
             ]
             if not identity:
                 raise LinalgNumpyError(f"linalg.matmul with maps {[str(m.data) for m in maps.data]} is not evaluated")
-        if element == "i1" and {_elem(v.type) for v in op.operands} != {"i1"}:
-            raise LinalgNumpyError("a matmul that narrows its operands to i1 is not evaluated")
-        if element != "i1":  # an integer operand widens to the result's type before the product
-            a, b = (_cast_to(_signed(v, _elem(o.type)), element) if np.asarray(v).dtype.kind in "iub" else v
-                    for v, o in zip((a, b), op.operands))
+        if element == "i1":
+            raise LinalgNumpyError("a matmul with an i1 result is not evaluated")
+        # An integer operand widens to the result's type before the product.
+        a, b = (_cast_to(_signed(v, _elem(o.type)), element) if np.asarray(v).dtype.kind in "iub" else v
+                for v, o in zip((a, b), op.operands))
         product = np.matmul(_load(a, _elem(op.operands[0].type)), _load(b, _elem(op.operands[1].type)))
         return [_store(_cast_to(product + _load(c, element), element), element)]
     if name == "linalg.fill":

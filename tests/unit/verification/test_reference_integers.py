@@ -138,6 +138,20 @@ def test_a_matmul_widens_its_operands_before_the_product(result, dtype):
     assert reference.evaluate(module, [a, b, np.ones((1, 1), dtype)])[0].tolist() == [[100 * 100 - 128 * 127 + 1]]
 
 
+@pytest.mark.parametrize("operand, dtype", [("i1", np.bool_), ("i8", np.int8)])
+def test_a_matmul_with_an_i1_result_is_refused(operand, dtype):
+    module = reference.parse(f"""
+    builtin.module {{
+      func.func @forward(%a: tensor<1x2x{operand}>, %b: tensor<2x1x{operand}>, %c: tensor<1x1xi1>) -> tensor<1x1xi1> {{
+        %r = linalg.matmul ins(%a, %b : tensor<1x2x{operand}>, tensor<2x1x{operand}>) outs(%c : tensor<1x1xi1>)
+            -> tensor<1x1xi1>
+        func.return %r : tensor<1x1xi1>
+      }}
+    }}""")
+    with pytest.raises(reference.ReferenceError, match="a matmul with an i1 result is not evaluated"):
+        reference.evaluate(module, [np.ones((1, 2), dtype), np.ones((2, 1), dtype), np.zeros((1, 1), np.bool_)])
+
+
 @pytest.mark.parametrize("index", [-1, 3])
 @pytest.mark.parametrize("access", ["extract", "insert"])
 def test_an_index_outside_the_tensor_is_refused(access, index):
