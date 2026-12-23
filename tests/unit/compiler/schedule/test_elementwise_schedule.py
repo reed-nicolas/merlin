@@ -320,6 +320,24 @@ def test_elementwise_discovery_reports_only_omitted_matches():
     assert [row["original_sites"] for row in exact["elementwise"]] == [[site] for site in sites]
 
 
+def test_placed_setup_does_not_name_the_sites_that_share_it():
+    module, sites = _relu_chain(3)
+    ops = list(ir.entry_function(module).body.block.ops)[:-1]
+    for i, op in enumerate(ops):
+        op.attributes["prov.original_sites"] = builtin.ArrayAttr([builtin.StringAttr(sites[i // 2])])
+    plan = {"schema": "merlin.plan", "placement": {"sites": {sites[1]: "host"}}}
+    source = FrontendProgram.from_prepared_ir("chain", ir.print_generic(module))
+    lowered = ir.parse(lower_prepared(source, [load_design(ATLAS)], plan, outlined=True).text)
+
+    def named(ops):
+        return [(op.name, [site.data for site in op.attributes.get("prov.original_sites", ())])
+                for op in ops if op.name in ("tensor.empty", "linalg.generic")]
+
+    assert [named(dispatch.block.ops) for dispatch in outlined.dispatches(lowered)] == [
+        [("tensor.empty", []), ("linalg.generic", [site])] for site in (sites[0], sites[2])]
+    assert named(ir.entry_function(lowered).body.block.ops) == [("tensor.empty", sites), ("linalg.generic", [sites[1]])]
+
+
 def test_unary_dispatch_checks_the_lane_equation_and_instruction_policy():
     design = load_design(ATLAS)
     source = witness(design, "relu", "clear_negative_bf16", design.software["configuration"]["tile"])
