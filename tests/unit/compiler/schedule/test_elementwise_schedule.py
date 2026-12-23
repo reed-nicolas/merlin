@@ -169,6 +169,32 @@ def test_the_design_chooses_the_rounding_and_the_nan_word(binary_spec):
             design(**fields)
 
 
+@pytest.mark.parametrize(("name", "change"), [
+    ("scale", {"nan": 0x7fc1}), ("bias", {"rounding": "nearest_even"}), ("sum", {"nan": 0xffc0}),
+    ("pack_scaled", {"exponent": [-126, 127]}), ("reciprocal", None),
+])
+def test_only_a_lane_that_the_design_declares_is_placed(name, change):
+    design = load_design(ATLAS)
+    rows = design.numerics["elementwise"]
+    # The other design differs in one constant, rounding, or range, or has the words of another function.
+    row = rows[name] | (change or {key: rows["exp"][key] for key in ("sha256", "words_xz")})
+    other = replace(design, numerics=design.numerics | {"elementwise": rows | {name: row}})
+    operation, = row["operations"]
+    plan = {"schema": "merlin.plan", "placement": {"automatic": {}}}
+    for author, unit in ((design, other), (other, design)):
+        module = ir.parse(witness(author, name, operation, design.software["configuration"]["tile"]))
+        function = outlined.dispatches(module)[0].function
+        entry = func.FuncOp("forward", function.function_type, function.body.clone())
+        source = FrontendProgram.from_prepared_ir(name, ir.print_generic(builtin.ModuleOp([entry])))
+        for chosen, placed in ((author, [name]), (unit, [])):
+            lowered = ir.parse(lower_prepared(source, [chosen], plan, outlined=True).text)
+            assert [dispatch.mapping for dispatch in outlined.dispatches(lowered)] == placed
+        # Naming the design does not make the lane one of its own.
+        module.attributes[outlined.UNITS] = builtin.DictionaryAttr({unit.name: builtin.StringAttr(unit.sha256)})
+        with pytest.raises(ValueError, match="does not match|numerical limits"):
+            outlined.verify(module, [unit])
+
+
 def _set_scale(dispatch, word):
     literal = next(op for op in dispatch.block.walk() if isinstance(op, arith.ConstantOp))
     literal.properties["value"] = builtin.IntegerAttr(word, builtin.i16)
