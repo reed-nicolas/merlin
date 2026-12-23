@@ -11,7 +11,7 @@ from xdsl.ir import Block, Operation, Region
 from xdsl.ir.affine import AffineMap
 
 from merlin.compiler.interface import InterfaceError
-from merlin.contracts.numerics.elementwise import BINARY, PREDICATES, UNARY, is_nan, reference_table, table_operation
+from merlin.contracts.numerics.elementwise import BINARY, PREDICATES, UNARY, is_nan, table_operation
 
 
 @dataclass(frozen=True)
@@ -335,7 +335,8 @@ def witness(design, name, operation, rows):
     if operation not in PREDICATES or "nan" in arithmetic:
         from xdsl.dialects import builtin
 
-        from merlin.compiler.interface.unary import SOURCES, emit
+        from merlin.compiler.interface.rows import emit_lane
+        from merlin.compiler.interface.unary import SOURCES
 
         typ = TensorType(SOURCES.get(operation, bf16), (rows, declared["columns"]))
         inputs = [typ]
@@ -344,14 +345,8 @@ def witness(design, name, operation, rows):
         elif operation == "exponent_scaled_e4m3_rne":
             inputs.append(TensorType(builtin.i32, (1, 1)))
         block = Block(arg_types=inputs)
-        if operation in BINARY:
-            empty, compute = emit_binary(arithmetic, block.args[0], *(block.args[1:] or [0x3f90]))
-        else:
-            table = reference_table(arithmetic) if arithmetic["rounding"] == "table" else None
-            exponent = block.args[1] if len(block.args) > 1 else None
-            empty, compute = emit(block.args[0], operation, table=table, exponent=exponent, nan=arithmetic.get("nan"),
-                                  limits=arithmetic.get("exponent"),
-                                  scale_code=127 if operation == "scaled_e4m3_rne" else None)
+        literal = {"multiply": 0x3f90, "scaled_e4m3_rne": 127}.get(operation)
+        empty, compute = emit_lane(arithmetic, *block.args, *[literal] * (literal is not None))
         result = compute.results[0]
         block.add_ops([empty, compute, func.ReturnOp(result)])
         module = builtin.ModuleOp([], {outlined.UNITS: builtin.DictionaryAttr({

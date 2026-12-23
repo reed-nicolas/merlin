@@ -217,12 +217,26 @@ def test_spelled_row_matches_the_logical_row_on_hard_words(name, scalars, width)
 
 
 @pytest.mark.parametrize("name, width, reason", [
-    ("layer_norm", 1, "sign of zero"), ("silu", 40, "reduces no row")])
+    ("layer_norm", 1, "sign of zero"), ("silu", 40, "reduces no row"), ("cumsum", 33, "one tile")])
 def test_spelled_row_refuses_a_row_it_cannot_spell(name, width, reason):
     from examples.designs.atlas.spec import rows
 
     with pytest.raises(ValueError, match=reason):
         rows.span(name, width)
+
+
+@pytest.mark.parametrize("width", [1, 2, 31, 32])
+def test_spelled_cumsum_adds_each_prefix_pairwise_and_rounds_once(width):
+    from examples.designs.atlas.spec import rows
+
+    data = np.zeros((32, 32), dtype=np.uint16)
+    data[:, :width] = rows._bits(np.random.default_rng(width).normal(scale=9, size=(32, width)).astype(np.float32))
+    actual, = rows.evaluate(rows.span("cumsum", width), data, lanes=rows.lanes())
+    for lane in range(width):
+        total = rows._wide(np.where(np.arange(32) <= lane, data, 0))
+        while total.shape[1] > 1:
+            total = total[:, ::2] + total[:, 1::2]
+        np.testing.assert_array_equal(actual[:, lane], rows._bits(total)[:, 0])
 
 
 def test_row_program_requires_complete_tiles_and_unique_mappings():

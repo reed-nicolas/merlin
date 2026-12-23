@@ -169,6 +169,42 @@ def test_the_design_chooses_the_rounding_and_the_nan_word(binary_spec):
             design(**fields)
 
 
+@pytest.mark.parametrize(("name", "literals", "change"), [
+    ("scale", [0x4000], {"nan": 0x7fc1}), ("bias", [0x4000], {"rounding": "nearest_even"}),
+    ("sum", [], {"nan": 0xffc0}),
+    ("pack_scaled", [], {"exponent": [-126, 127]}), ("reciprocal", [], None),
+])
+def test_only_a_lane_that_the_design_declares_is_placed(name, literals, change):
+    from merlin.oot.repository.hooks import build_lane
+
+    design = load_design(ATLAS)
+    rows = design.numerics["elementwise"]
+    # The other design has one other constant, rounding, or range, or the words of another function.
+    row = rows[name] | (change or {key: rows["exp"][key] for key in ("sha256", "words_xz")})
+    other = replace(design, numerics=design.numerics | {"elementwise": rows | {name: row}})
+    types = [builtin.TensorType(builtin.bf16, (32, 32))]
+    if name == "pack_scaled":
+        types.append(builtin.TensorType(builtin.i32, (1, 1)))
+
+    def placed(author, unit):
+        block = Block(arg_types=types)
+        setup, lane = build_lane(author, name, *block.args, *literals)
+        block.add_ops([setup, lane, func.ReturnOp(lane.results[0])])
+        entry = func.FuncOp("forward", (types, [lane.results[0].type]), Region(block))
+        source = FrontendProgram.from_prepared_ir(name, ir.print_generic(builtin.ModuleOp([entry])))
+        plan = {"schema": "merlin.plan", "placement": {"automatic": {}}}
+        return ir.parse(lower_prepared(source, [unit], plan, outlined=True).text)
+
+    for unit, foreign in ((design, other), (other, design)):
+        module = placed(unit, unit)
+        assert [row.mapping for row in outlined.dispatches(module)] == [name]
+        assert not outlined.dispatches(placed(foreign, unit))
+        # A module that names this design cannot carry the lane of the other one either.
+        module.attributes[outlined.UNITS] = builtin.DictionaryAttr({unit.name: builtin.StringAttr(foreign.sha256)})
+        with pytest.raises(ValueError, match="does not match|numerical limits"):
+            outlined.verify(module, [foreign])
+
+
 def _set_scale(dispatch, word):
     literal = next(op for op in dispatch.block.walk() if isinstance(op, arith.ConstantOp))
     literal.properties["value"] = builtin.IntegerAttr(word, builtin.i16)

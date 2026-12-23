@@ -35,6 +35,10 @@ computes (numerics, legality, normalization) is fixed by model2MLIR and Merlin; 
 repository chooses among exact alternatives (plan), implements its own passes, and
 states its costs (knobs). A plan cannot make an illegal region legal; a scheme cannot
 change a recipe, only accept or refuse it.
+
+A frontend of the repository builds its lanes through two functions of this module. :func:`build_lane`
+gives the computation of one ``NUMERICS.elementwise`` row, and :func:`build_rows` that of a row program.
+Both return standard MLIR, which Merlin checks against the design at placement.
 """
 
 from __future__ import annotations
@@ -147,6 +151,20 @@ def _read(path: Path, hooks: Hooks, code: str) -> Any:
     except json.JSONDecodeError as exc:
         hooks.problems.append((code, f"{path.relative_to(hooks.root)} is not valid JSON: {exc}"))
         return None
+
+
+def build_lane(design, name: str, *operands) -> tuple:
+    """Apply a ``NUMERICS.elementwise`` row to tensors and literal words: the initial value, if any, and the lane."""
+    from merlin.compiler.interface.rows import emit_lane
+
+    return emit_lane(design.numerics["elementwise"][name], *operands)
+
+
+def build_rows(design, program: dict[str, Any], *inputs) -> list:
+    """Expand a declared or generated row program into its stages, an initial value and a lane for each."""
+    from merlin.compiler.interface.rows import emit_rows
+
+    return emit_rows(design, program, *inputs)
 
 
 def load(repo: Path, manifest: Manifest) -> Hooks:
@@ -833,6 +851,6 @@ def lower(repo: Path, bundle: Path, designs: list[Any], out: Path, *, check_leve
 
 __all__ = [
     "CONTEXT_SCHEMA", "KNOBS", "KNOBS_SCHEMA", "PIPELINE_SCHEMA", "PLAN", "SCHEMES", "SCHEMES_SCHEMA", "HookRefusal",
-    "Hooks", "Knob", "Pass", "admit_forms", "admit_recipe", "check_families", "check_record", "context",
-    "context_file", "family_requirements", "load", "load_schemes", "lower", "recipe_of",
+    "Hooks", "Knob", "Pass", "admit_forms", "admit_recipe", "build_lane", "build_rows", "check_families",
+    "check_record", "context", "context_file", "family_requirements", "load", "load_schemes", "lower", "recipe_of",
 ]
