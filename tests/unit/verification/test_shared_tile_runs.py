@@ -172,6 +172,24 @@ def test_only_operations_with_one_word_in_every_layout_share_a_run(expression, w
     assert (outputs, seen) == run(program(tile), arguments)[:2] and runs == {way: CHAINS * DEPTH}
 
 
+@pytest.mark.parametrize(("predicate", "compare"), [
+    ("ult", np.less), ("ule", np.less_equal), ("ugt", np.greater), ("uge", np.greater_equal)])
+def test_an_unsigned_comparison_gives_the_right_word_in_shared_and_plain_runs(predicate, compare):
+    tile = body().replace("%shifted = arith.shli %sum, %one32 : i32", f"""
+          %u = tensor.extract %a[%row, %zero] : tensor<2x4xi32>
+          %v = tensor.extract %b[%col, %zero] : tensor<3x4xi32>
+          %bit = arith.cmpi {predicate}, %u, %v : i32
+          %shifted = arith.extsi %bit : i1 to i32""")
+    arguments = inputs()
+    arguments[0][0, 0] = arguments[CHAINS + DEPTH - 1][0, 0]  # one equal pair
+    outputs, seen, runs = shared(program(tile), arguments)
+    assert (outputs, seen) == run(program(tile), arguments)[:2] and runs == {"shared": CHAINS * DEPTH}
+    column = arguments[CHAINS + DEPTH - 1][:, 0].view(np.uint32)
+    for a, output in zip(arguments[:CHAINS], outputs, strict=True):
+        expected = -compare(a[:, :1].view(np.uint32), column).astype(np.int32)
+        assert np.array_equal(np.frombuffer(output, np.int32).reshape(2, 3), expected)
+
+
 def test_calls_with_operands_of_different_dynamic_shapes_run_alone():
     text = program(chains=2).replace("tensor<2x4xi32>", "tensor<2x?xi32>")
     arguments = inputs(2)
