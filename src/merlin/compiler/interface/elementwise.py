@@ -11,7 +11,7 @@ from xdsl.ir import Block, Operation, Region
 from xdsl.ir.affine import AffineMap
 
 from merlin.compiler.interface import InterfaceError
-from merlin.contracts.numerics.elementwise import BINARY, PREDICATES, UNARY, is_nan, reference_table, table_operation
+from merlin.contracts.numerics.elementwise import BINARY, EXACT, PREDICATES, UNARY, is_nan, reference_table, table_operation
 
 
 @dataclass(frozen=True)
@@ -187,7 +187,7 @@ def emit_binary(semantics, lhs, rhs):
     operation, = semantics["operations"]
     _require(all(0 <= v <= 65535 for v in (lhs, rhs) if type(v) is int), "invalid BF16 literal")
     inputs = [v for v in (lhs, rhs) if type(v) is not int]
-    _require(operation == "maximum" or "nan" in semantics, f"{operation}: the design names no NaN word")
+    _require(operation in EXACT or "nan" in semantics, f"{operation}: the design names no NaN word")
     _require(operation in BINARY and inputs and all(isinstance(v.type, TensorType)
              and v.type.element_type == bf16 and isinstance(v.type.encoding, NoneAttr) for v in inputs),
              "binary mapping requires dense BF16 inputs")
@@ -206,13 +206,14 @@ def emit_binary(semantics, lhs, rhs):
     args = iter(block.args)
     x, y = [e(arith.BitcastOp, b.constant(v, i16), bf16) if type(v) is int else next(args)
             for v in (lhs, rhs)]
-    if operation == "maximum":
+    if operation in EXACT:
         def key(value):
             bits = e(arith.BitcastOp, value, i16)
             sign = e(arith.ShRSIOp, bits, b.constant(15, i16))
             return e(arith.XOrIOp, bits, e(arith.AndIOp, sign, b.constant(0x7fff, i16)))
 
-        result = e(arith.SelectOp, e(arith.CmpiOp, key(x), key(y), "sgt"), x, y)
+        order = "sgt" if operation == "maximum" else "slt"
+        result = e(arith.SelectOp, e(arith.CmpiOp, key(x), key(y), order), x, y)
     else:
         op = {"add": arith.AddfOp, "subtract": arith.SubfOp, "multiply": arith.MulfOp}[operation]
         total = e(op, e(arith.ExtFOp, x, f32), e(arith.ExtFOp, y, f32))
@@ -242,9 +243,9 @@ def _binary(block, operation):
         _require(isinstance(literal, arith.ConstantOp) and isinstance(literal.value, IntegerAttr)
                  and literal.value.type == i16 and len(block.args) == 1, "missing BF16 literal")
         bits = literal.value.value.data & 0xffff
-    rounding = ("exact" if operation == "maximum" else
+    rounding = ("exact" if operation in EXACT else
                 "nearest_even" if any(isinstance(op, arith.TruncFOp) for op in graph.walk()) else "truncate")
-    nans = [None] if operation == "maximum" else nan_words(graph)
+    nans = [None] if operation in EXACT else nan_words(graph)
     for nan, index in product(nans, (0, 1) if bits is not None else (None,)):
         expected = Block(arg_types=block.arg_types)
         args = list(expected.args)
