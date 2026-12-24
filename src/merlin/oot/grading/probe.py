@@ -340,7 +340,7 @@ def probe(
     programs = draw(count, seed, kinds=kinds, unit=manifest.target,
                     manifest=manifest, design=design)
     report = ProbeReport(seed, programs=[p.describe() for p in programs],
-                         not_drawn=[form for form in manifest.accepts if form not in kinds[:count]])
+                         not_drawn=[form for form in manifest.accepts if form not in {p.family for p in programs}])
     jail = _jail(deny) if sandbox else None
     if manifest.build:
         error = _run(manifest.build, repo, {}, timeout_s * 4, jail)

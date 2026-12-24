@@ -359,7 +359,8 @@ def test_a_probe_leaves_the_moves_to_the_backend(design, monkeypatch, tmp_path):
     monkeypatch.setattr(probe, "load", lambda repo: manifest)
     monkeypatch.setattr(probe, "resolve", lambda repo: SimpleNamespace(problems=()))
     monkeypatch.setattr(probe, "_compile", lambda repo, manifest, plan, program, *_: probe.Result(program.name, {}, True))
-    for count, families, drawn in ((2, None, ["matmul", both[0]]), (1, None, ["matmul"]), (2, both[:1], [both[0]] * 2)):
+    for count, families, drawn in ((2, None, ["matmul", both[0]]), (1, None, ["matmul"]), (0, None, []), (-1, None, []),
+                                   (2, both[:1], [both[0]] * 2)):
         report = probe.probe(tmp_path, count=count, seed=3, design=ATLAS, families=families).to_dict()
         assert [arm["family"] for arm in report["programs"]] == drawn
         assert report["not_drawn"] == [form for form in manifest.accepts if form not in drawn]

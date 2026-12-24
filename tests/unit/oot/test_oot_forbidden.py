@@ -180,13 +180,16 @@ def test_every_accepted_family_is_compiled_and_scanned(tmp_path, monkeypatch):
 def test_an_accepted_form_without_a_program_is_named(tmp_path, monkeypatch):
     monkeypatch.delenv("MERLIN_LOOP_DENY", raising=False)
     repo = make_compiler(tmp_path / "r")
-    for accepts in (("dispatch_move",), ("matmul", "dispatch_move")):
+    for accepts, expected in ((("dispatch_move",), "error"), (("matmul", "dispatch_move"), "warning")):
         accepted = replace(load(repo), accepts=accepts)
         with monkeypatch.context() as patch:
             patch.setattr("merlin.oot.repository.manifest.load", lambda _: accepted)
-            (severity, code, message), = forbidden.check_repository(repo, GEMMINI)
-        assert (severity, code) == ("warning", forbidden.CODE)
+            (severity, code, message), = found = forbidden.check_repository(repo, GEMMINI)
+            accepted = replace(accepted, build=("make",))
+            first, (built, _, reason) = forbidden.check_repository(repo, GEMMINI)
+        assert (severity, code) == (expected, forbidden.CODE)
         assert message.endswith("no program can be drawn for dispatch_move")
+        assert [first] == found and built == "warning" and "the compiler has a build step" in reason
 
 
 def test_a_whole_phase_compile_holding_a_forbidden_op_fails(tmp_path):
