@@ -5,19 +5,24 @@ from hashlib import sha256
 import lzma
 
 from merlin.contracts.isa.policy import forbidden, refuse
+from merlin.contracts.numerics.arithmetic import floating, signed
 
 
 PREDICATES = {"add": "arith.addf", "multiply": "arith.mulf"}
 ROWS = frozenset({"row_sum_f32_tree_broadcast", "row_max_total_broadcast"})
 ROUNDED = {"add", "subtract", "multiply"}
-BINARY = ROUNDED | {"maximum"}
-UNARY = ROWS | {"clear_negative_bf16", "scaled_e4m3_rne", "exponent_scaled_e4m3_rne", "finite_peak_exponent",
-                "transpose_e4m3"}
-EXACT = {"row_max_total_broadcast", "maximum", "finite_peak_exponent", "transpose_e4m3"}
+BINARY = ROUNDED | {"maximum", "minimum"}
+UNARY = ROWS | {"transpose_e4m3"}
+EXACT = {"row_max_total_broadcast", "maximum", "minimum", "transpose_e4m3"}
+# A lane function reads one lane and at most one parameter for the whole tile, a literal byte or a signed cell. Or it
+# fills a tile from two signed cells.
+PORTS = [[16, False]], [[16, False], [8, False]], [[16, False], [32, True]], [[32, True], [32, True]]
+OUTPUTS = floating("bf16.raw", 16), floating("fp8.e4m3.raw", 8), signed(32)
+NODES = 128  # different expressions in its record
 
 
 def table_operation(op):
-    """Designs name their own unary tables without redefining built-in operations."""
+    """Designs name their own unary tables and functions without redefining built-in operations."""
     return isinstance(op, str) and op.isidentifier() and op not in BINARY and op not in UNARY
 
 
@@ -28,17 +33,11 @@ def is_nan(word):
 def _rounds(row):
     """A row with a NaN word names one operation that computes in f32 and then rounds once."""
     operations, rounding = row["operations"], row["rounding"]
-    if "exponent" in row:
-        limits = row["exponent"]
-        return (rounding == "nearest_even" and operations == ["exponent_scaled_e4m3_rne"] and "nan" not in row
-                and isinstance(limits, list) and len(limits) == 2 and all(type(v) is int for v in limits)
-                and -127 <= limits[0] <= limits[1] <= 127)
     if "nan" in row:
         return (type(row["nan"]) is int and is_nan(row["nan"]) and len(operations) == 1
                 and (rounding in ("nearest_even", "truncate") and operations[0] in ROUNDED
                      or rounding == "nearest_even" and operations[0] == "row_sum_f32_tree_broadcast"))
-    plain = (PREDICATES.keys() | UNARY) - EXACT - {"row_sum_f32_tree_broadcast", "exponent_scaled_e4m3_rne"}
-    return (rounding == "nearest_even" and set(operations) <= plain
+    return (rounding == "nearest_even" and set(operations) <= PREDICATES.keys()
             or rounding == "exact" and len(operations) == 1 and operations[0] in EXACT)
 
 
@@ -54,6 +53,31 @@ def reference_table(row):
     return words
 
 
+def _nodes(expression):
+    yield str(expression)
+    for part in expression[1:]:
+        if isinstance(part, (list, tuple)):
+            yield from _nodes(part)
+
+
+def _check_function(design, name, row):
+    """Refuse a record that no lane could hold, which discovery would otherwise leave on the host."""
+    record, output = (view.get(row[key]) if isinstance(row[key], str) else None for view, key in (
+        (design.numerics["functions"], "function"), (design.numerics["formats"], "output")))
+    if record is None or [list(port) for _, *port in record["arguments"]] not in PORTS:
+        raise ValueError(f"{name}: a lane function reads one 16-bit lane and at most a literal byte or a signed cell, "
+                         "or two signed cells")
+    if design.numerics["formats"][row["format"]]["bits"] != record["arguments"][0][1]:
+        raise ValueError(f"{name}: a lane function reads its first argument in the declared format")
+    if output not in OUTPUTS or output["bits"] != record["result"][0]:
+        raise ValueError(f"{name}: a lane function returns BF16, E4M3, or i32 words of its record's width")
+    if "reduction" in row and (row["reduction"] != "maximum" or len(record["arguments"]) != 1
+                               or list(record["result"]) != [32, True]):
+        raise ValueError(f"{name}: only a function of the lane alone with an i32 result reduces to a maximum")
+    if len(set(_nodes(record["expression"]))) > NODES:
+        raise ValueError(f"{name}: a lane function holds at most {NODES} different expressions")
+
+
 def validate_elementwise(design, instructions):
     semantics = design.numerics.get("elementwise", {})
     mappings = design.software.get("elementwise_mappings", {})
@@ -62,28 +86,32 @@ def validate_elementwise(design, instructions):
     formats = design.numerics["formats"]
     for name, row in semantics.items():
         fields = {"format", "rounding", "operations"}
-        table = isinstance(row, dict) and row.get("rounding") == "table"
+        table, function = (isinstance(row, dict) and row.get("rounding") == kind for kind in ("table", "function"))
         if table:
             fields.update({"sha256", "words_xz"})
+        elif function:
+            fields |= {"function", "output"} | {"reduction"} & row.keys()
         elif isinstance(row, dict):
-            fields |= {"nan", "exponent"} & row.keys()
+            fields |= {"nan"} & row.keys()
         if (not isinstance(name, str) or not name.isidentifier()
                 or not isinstance(row, dict) or set(row) != fields):
             raise ValueError("invalid elementwise numerical semantics")
         fmt = formats.get(row["format"], {}) if isinstance(row["format"], str) else {}
         operations = row["operations"]
-        # Only a tile transpose reads E4M3 codes. Every other row reads BF16 lanes.
-        lanes = ("fp8.e4m3.raw", 8) if operations == ["transpose_e4m3"] else ("bf16.raw", 16)
-        if ((fmt.get("name"), fmt.get("bits"), fmt.get("kind")) != (*lanes, "floating")
+        # Only a tile transpose reads E4M3 codes, and only a lane function signed cells. Every other row reads BF16 lanes.
+        lanes = [floating("fp8.e4m3.raw", 8) if operations == ["transpose_e4m3"] else floating("bf16.raw", 16)]
+        if (fmt not in [*lanes, *[signed(32)] * function]
                 or not isinstance(operations, list) or not operations
                 or any(not isinstance(op, str) for op in operations)
                 or len(set(operations)) != len(operations)
-                or not (table or _rounds(row))):
-            raise ValueError(f"{name}: expected supported BF16 lane operations, rounding, NaN word, and exponent range")
+                or not (table or function or _rounds(row))):
+            raise ValueError(f"{name}: expected supported BF16 lane operations, rounding, and NaN word")
+        if (table or function) and (len(operations) != 1 or not table_operation(operations[0])):
+            raise ValueError(f"{name}: expected one distinct unary table operation or lane function")
         if table:
-            if len(operations) != 1 or not table_operation(operations[0]):
-                raise ValueError(f"{name}: expected one distinct unary table operation")
             reference_table(row)
+        elif function:
+            _check_function(design, name, row)
 
     for name, mapping in mappings.items():
         if (not isinstance(name, str) or not name.isidentifier() or name in design.software["mappings"]
@@ -97,7 +125,7 @@ def validate_elementwise(design, instructions):
         if set(operations) & ROWS and mapping["columns"] & (mapping["columns"] - 1):
             raise ValueError(f"{name}: row broadcast requires a power-of-two width")
         binding = mapping["instruction"]
-        if (arithmetic["rounding"] == "table" or set(operations) <= UNARY
+        if (arithmetic["rounding"] in ("table", "function") or set(operations) <= UNARY
                 or isinstance(binding, dict) and set(binding) == {"id"}):
             if (len(operations) != 1 or not isinstance(binding, dict) or set(binding) != {"id"}
                     or not isinstance(binding["id"], str) or binding["id"] not in instructions):
