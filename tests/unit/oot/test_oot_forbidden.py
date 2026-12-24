@@ -186,10 +186,11 @@ def test_an_accepted_form_without_a_program_is_named(tmp_path, monkeypatch):
             patch.setattr("merlin.oot.repository.manifest.load", lambda _: accepted)
             (severity, code, message), = found = forbidden.check_repository(repo, GEMMINI)
             accepted = replace(accepted, build=("make",))
-            first, (built, _, reason) = forbidden.check_repository(repo, GEMMINI)
+            first, *built = forbidden.check_repository(repo, GEMMINI)
         assert (severity, code) == (expected, forbidden.CODE)
         assert message.endswith("no program can be drawn for dispatch_move")
-        assert [first] == found and built == "warning" and "the compiler has a build step" in reason
+        assert [first] == found and [(kind, "the compiler has a build step" in reason) for kind, _, reason in built] == (
+            [("warning", True)] if expected == "warning" else [])
 
 
 def test_a_whole_phase_compile_holding_a_forbidden_op_fails(tmp_path):
