@@ -19,8 +19,9 @@ def move_bf16_as_integers(text: str) -> str:
     """
     lines = text.splitlines(keepends=True)
     for index, line in enumerate(lines):
-        # A pointer has no element type, so a global can keep its BF16 initializer.
-        if "bf16" not in line or line.lstrip().startswith("llvm.mlir.global"):
+        # A pointer has no element type, so a global can keep its BF16 initializer. Its name can contain "bf16" too.
+        types = re.sub(r'@("[^"]*"|[\w$.-]+)', "", line)
+        if "bf16" not in types or line.lstrip().startswith("llvm.mlir.global"):
             continue
         operation = re.search(r"\bllvm\.((?:mlir\.)?\w+)", line)
         block = line.lstrip().startswith("^")
