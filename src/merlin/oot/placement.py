@@ -22,10 +22,12 @@ class PlacedProgram:
 
     Indices always refer to the original entry's lexical dispatch sequence.
     Backend code owns routine emission and any ABI layout adapters.
+    A module is copied before the checks, so that nothing outside can change what they passed.
     """
 
-    def __init__(self, source: str, design: Design | Sequence[Design], *, dialects=(), schedule: str | None = None):
-        self.module = ir.parse(source, dialects=dialects)
+    def __init__(self, source: str | builtin.ModuleOp, design: Design | Sequence[Design], *, dialects=(),
+                 schedule: str | None = None):
+        self.module = source.clone() if isinstance(source, builtin.ModuleOp) else ir.parse(source, dialects=dialects)
         designs = [design] if isinstance(design, Design) else design
         outlined.verify(self.module, designs)
         self.schedule = (program.build(self.module, verified=True) if schedule is None

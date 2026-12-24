@@ -206,6 +206,27 @@ def test_image_refuses_calls_of_two_units(program):
     assert len(placed.image_graph({(0,): "a", (1,): "b", (2,): "c"})[1]) == 3
 
 
+def test_a_module_in_memory_is_checked_as_its_text_and_copied(program):
+    design, source = program
+    module = ir.parse(source)
+    placed = PlacedProgram(module, design)
+    graph = placed.image_graph(SELECTION)
+    assert graph == PlacedProgram(source, design).image_graph(SELECTION)
+
+    # What happens to the module after the checks does not reach the program.
+    block = ir.entry_function(module).body.block
+    first, second, *_ = block.ops
+    second.detach()
+    block.insert_op_before(second, first)
+    module.attributes.clear()
+    assert ir.print_generic(placed.module) == source and placed.image_graph(SELECTION) == graph
+    with raises(ValueError, contains="pinned design table"):
+        PlacedProgram(module, design)
+    outlined.stamp(module, {design.name: design.sha256})
+    with raises(ValueError, contains="reads undefined slots"):
+        PlacedProgram(module, design)
+
+
 @pytest.mark.parametrize("shared", [True, False])
 def test_independent_image_keeps_ssa_identity_and_return_order(program, shared, tmp_path):
     design, source = program
