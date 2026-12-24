@@ -3,6 +3,7 @@
 from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict
+from functools import cached_property
 from itertools import pairwise
 
 from xdsl.dialects import builtin, func
@@ -30,12 +31,19 @@ class PlacedProgram:
         self.module = source.clone() if isinstance(source, builtin.ModuleOp) else ir.parse(source, dialects=dialects)
         designs = [design] if isinstance(design, Design) else design
         outlined.verify(self.module, designs)
-        self.schedule = (program.build(self.module, verified=True) if schedule is None
-                         else program.read(schedule, self.module, verified=True))
+        if schedule is None:
+            self._draft = program.draft(self.module, verified=True)
+        else:
+            self.schedule = program.read(schedule, self.module, verified=True)
         self.dispatches = tuple(outlined.dispatches(self.module))
         self._calls = Counter(row.function for row in self.dispatches)
         self._bound: set[int] = set()
         self._bindings: dict[str, str] = {}
+
+    @cached_property
+    def schedule(self) -> program.ProgramSchedule:
+        """The checked schedule, whose digest takes a print of the whole program and so waits for its first reader."""
+        return program.sign(self._draft, self.module)
 
     def _release(self, function):
         """Erase a definition once its last call is bound."""
@@ -49,6 +57,7 @@ class PlacedProgram:
             raise ValueError(f"expected an unbound placed dispatch index, got {index}")
         dispatch = self.dispatches[index]
         contract = self._contract(index, dispatch)
+        self.schedule  # names the program without the calls that are bound from here on
         bind_dispatch(self.module, ir.entry_function(self.module), dispatch.call, symbol, contract=contract,
                       arguments=arguments, result_types=result_types, restore=restore)
         self._release(dispatch.function)

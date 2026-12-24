@@ -14,6 +14,7 @@ from merlin.compiler.interface.elementwise import witness
 from merlin.compiler.interface.tiles import PINS, SOURCE, TILE, reference_recipe, tile_op, tile_program
 from merlin.compiler.pipeline import lower_prepared
 from merlin.compiler.placement import outlined
+from merlin.compiler.schedule.program import build
 from merlin.contracts import load_design
 from merlin.contracts.machine import isa_digest
 from merlin.oot.placement import PlacedProgram
@@ -225,6 +226,18 @@ def test_a_module_in_memory_is_checked_as_its_text_and_copied(program):
     outlined.stamp(module, {design.name: design.sha256})
     with raises(ValueError, contains="reads undefined slots"):
         PlacedProgram(module, design)
+
+
+def test_a_schedule_names_the_program_before_its_calls_are_bound(program, monkeypatch):
+    design, source = program
+    printed, print_generic = [], ir.print_generic
+    monkeypatch.setattr(ir, "print_generic", lambda module: printed.append(module) or print_generic(module))
+    placed = PlacedProgram(source, design)
+    assert not printed  # The checks of the constructor need no digest, which prints the whole program.
+    placed.bind(0, "first")
+    monkeypatch.undo()
+    assert placed.schedule.record()["source_sha256"] == sha256_bytes(source.encode())
+    assert placed.schedule.text == PlacedProgram(source, design).schedule.text == build(ir.parse(source)).text
 
 
 @pytest.mark.parametrize("shared", [True, False])
