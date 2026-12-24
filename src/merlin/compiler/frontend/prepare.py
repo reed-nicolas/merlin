@@ -242,16 +242,18 @@ def _contraction_rules(module: ModuleOp, program: Program, numerics: str, checke
     checker.check("C11", "W", untraced, "integer contraction operands not traced to a quantize or i8 weight")
 
 
-def _round_trip(module: ModuleOp, checker: _Checker, dialects: tuple[Dialect, ...]) -> str:
+def _round_trip(module: ModuleOp, checker: _Checker, dialects: tuple[Dialect, ...]) -> tuple[str, ModuleOp]:
+    """The printed module, and the module read back from that text."""
     try:
         module.verify()
     except Exception as error:  # noqa: BLE001 - reported as a finding
         checker.check("C07", "E", [str(error)[:600]], "module does not verify")
-        return ""
+        return "", module
     text = ir.print_generic(module)
-    if ir.print_generic(ir.parse(text, dialects=dialects)) != text:
+    reread = ir.parse(text, dialects=dialects)
+    if ir.print_generic(reread) != text:
         checker.check("C07", "E", ["generic print -> parse -> print differs"], "printing is not a fixed point")
-    return text
+    return text, reread
 
 
 def prepare_program(program: Program, numerics: str, *, elements: frozenset[str] = frozenset(),
@@ -292,7 +294,7 @@ def prepare_program(program: Program, numerics: str, *, elements: frozenset[str]
     dequantized = quant.lower_channel_dequantize(module)
     lowered_at = time.perf_counter()
     prepared = _Checker("prepared")
-    prepared_text = _round_trip(module, prepared, dialects)
+    prepared_text, reread = _round_trip(module, prepared, dialects)
     _structure_rules(module, program, prepared, received=False, elements=elements, tile_values=tile_values, dialects=dialects)
     _signature_rule(module, program, prepared, storage_type)
     bodies = [op for op in module.walk() if quant.is_lowered_quantize(op)]
@@ -318,7 +320,7 @@ def prepare_program(program: Program, numerics: str, *, elements: frozenset[str]
         name=program.name, entry=program.entry, numerics=numerics,
         received_text=received_text, received_sha256=text_sha256(received_text),
         prepared_text=prepared_text, prepared_sha256=text_sha256(prepared_text),
-        module=module, program=program, dialects=dialects, rewrites=rewrites,
+        module=reread, program=program, dialects=dialects, rewrites=rewrites,
         findings=findings, census=census, timing={k: round(v, 3) for k, v in timing.items()})
 
 

@@ -66,7 +66,7 @@ class Normalized:
 
 def normalize(prepared: Any, *, trace_origins=False, elementwise_designs=(), supports_region=None) -> Normalized:
     """Normalize a prepared program; ``prepared`` and its module are not modified."""
-    module = ir.parse(prepared.prepared_text, dialects=getattr(prepared, "dialects", ()))
+    module = prepared.module.clone()
     function = ir.entry_function(module)
     arguments = prepared.program.arguments if prepared.program is not None else ()
     kinds = {a.index: a.kind for a in arguments}
