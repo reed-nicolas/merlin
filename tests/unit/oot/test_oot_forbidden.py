@@ -2,6 +2,7 @@
 
 import json
 import subprocess
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -10,6 +11,7 @@ from oot_fixtures import make_compiler
 
 from merlin.oot.grading import forbidden
 from merlin.oot.repository import layout
+from merlin.oot.repository.manifest import load
 
 GEMMINI = Path(__file__).resolve().parents[3] / "examples" / "designs" / "gemmini"
 MX = GEMMINI.parent / "mx_gemmini"
@@ -173,6 +175,18 @@ def test_every_accepted_family_is_compiled_and_scanned(tmp_path, monkeypatch):
     late = forbidden.check_repository(repo, GEMMINI, budget_s=0)
     assert len(late) == 2
     assert all(severity == "warning" and "budget" in message for severity, _, message in late)
+
+
+def test_an_accepted_form_without_a_program_is_named(tmp_path, monkeypatch):
+    monkeypatch.delenv("MERLIN_LOOP_DENY", raising=False)
+    repo = make_compiler(tmp_path / "r")
+    for accepts in (("dispatch_move",), ("matmul", "dispatch_move")):
+        accepted = replace(load(repo), accepts=accepts)
+        with monkeypatch.context() as patch:
+            patch.setattr("merlin.oot.repository.manifest.load", lambda _: accepted)
+            (severity, code, message), = forbidden.check_repository(repo, GEMMINI)
+        assert (severity, code) == ("warning", forbidden.CODE)
+        assert message.endswith("no program can be drawn for dispatch_move")
 
 
 def test_a_whole_phase_compile_holding_a_forbidden_op_fails(tmp_path):

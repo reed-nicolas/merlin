@@ -195,7 +195,9 @@ def draw(count: int, seed: int, *, kinds: tuple[str, ...] = ("matmul",), max_dim
     ``merlin_iface`` dispatch forms (:mod:`merlin.oot.repository.forms`, with ``unit`` as the dispatch's unit)."""
     tile_mappings = getattr(manifest, "tile_mappings", ())
     unknown = [k for k in kinds if k not in PROGRAMS and not forms.is_form(k)]
-    if unknown or not kinds:
+    if not kinds:
+        raise ValueError("no program class to draw from; dispatch_move has none")
+    if unknown:
         raise ValueError(f"unknown program classes {unknown}; known: {', '.join(PROGRAMS)} and dispatch forms")
     if "dispatch_move" in kinds:
         raise ValueError("no program can be drawn for dispatch_move, since only a backend's own capture marks moves")
@@ -338,7 +340,7 @@ def probe(
     programs = draw(count, seed, kinds=kinds, unit=manifest.target,
                     manifest=manifest, design=design)
     report = ProbeReport(seed, programs=[p.describe() for p in programs],
-                         not_drawn=[] if families else [form for form in manifest.accepts if form not in kinds])
+                         not_drawn=[form for form in manifest.accepts if form not in kinds[:count]])
     jail = _jail(deny) if sandbox else None
     if manifest.build:
         error = _run(manifest.build, repo, {}, timeout_s * 4, jail)

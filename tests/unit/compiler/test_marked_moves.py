@@ -353,18 +353,22 @@ def test_one_element_fills_a_tile():
 
 
 def test_a_probe_leaves_the_moves_to_the_backend(design, monkeypatch, tmp_path):
-    """No program is drawn for them. A request for them is refused, and a report names them if the backend accepts them."""
+    """No program is drawn for them. A request for them is refused, and a report names each accepted form not drawn."""
     both = "dispatch_elementwise", "dispatch_move"
-    manifest = SimpleNamespace(kind="compiler", target=design.name, accepts=both, outlined_dispatches=True, build=None)
+    manifest = SimpleNamespace(kind="compiler", target=design.name, accepts=("matmul", *both), outlined_dispatches=True, build=None)
     monkeypatch.setattr(probe, "load", lambda repo: manifest)
     monkeypatch.setattr(probe, "resolve", lambda repo: SimpleNamespace(problems=()))
     monkeypatch.setattr(probe, "_compile", lambda repo, manifest, plan, program, *_: probe.Result(program.name, {}, True))
-    report = probe.probe(tmp_path, count=2, seed=3, design=ATLAS).to_dict()
-    assert [arm["family"] for arm in report["programs"]] == ["dispatch_elementwise"] * 2
-    assert report["not_drawn"] == ["dispatch_move"]
+    for count, families, drawn in ((2, None, ["matmul", both[0]]), (1, None, ["matmul"]), (2, both[:1], [both[0]] * 2)):
+        report = probe.probe(tmp_path, count=count, seed=3, design=ATLAS, families=families).to_dict()
+        assert [arm["family"] for arm in report["programs"]] == drawn
+        assert report["not_drawn"] == [form for form in manifest.accepts if form not in drawn]
     for families in (both, both[1:]):
         with pytest.raises(ValueError, match="no program can be drawn for dispatch_move"):
             probe.probe(tmp_path, count=2, seed=3, design=ATLAS, families=families)
+    manifest.accepts = both[1:]
+    with pytest.raises(ValueError, match="no program class to draw from"):
+        probe.probe(tmp_path, count=2, seed=3, design=ATLAS)
 
 
 @pytest.mark.parametrize("change", [{"formats": []}, {"formats": ["fp8"]}, {"tile": [4]}, {"tile": [4, 0]},
