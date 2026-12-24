@@ -6,6 +6,7 @@ and register-use rules.
 
 from dataclasses import dataclass
 
+from .nums import SCALED_PACK_HEADROOM
 from .rows import PROGRAMS
 
 WEIGHT = {"field": "weight_slot", "selector": "weight_slot"}
@@ -47,8 +48,9 @@ class AtlasTarget:
                     MatrixCapability("MXU1", "anchored_dot", seeded=True))       # rounds once per instruction
         self.vector = {"relu": "VRELU", "pack_fp8": "VFP8PACK",
                        "peak_exponent": "VREDMAX_BF16", "pack_scaled": "VFP8PACK",
+                       "power_of_two": "VREDMAX_BF16",
                        "peak": "VREDMAX_ROW_BF16", "sum": "VREDSUM_ROW_BF16",
-                       "maximum": "VMAX_BF16", "subtract": "VSUB_BF16",
+                       "maximum": "VMAX_BF16", "minimum": "VMIN_BF16", "subtract": "VSUB_BF16",
                        "scale": "VMUL_BF16", "bias": "VADD_BF16",
                        "exp": "VEXP", "reciprocal": "VRECIP_BF16",
                        "square": "VSQUARE_BF16", "sqrt": "VSQRT", "tanh": "VTANH",
@@ -85,8 +87,8 @@ class AtlasTarget:
                 "image_capacity": self.image_capacity(),
                 # A lane with a port of one of these types runs as one generated program, so its runs share no image.
                 "separate_port_types": ["i32"],
-                # A pack scaled at run time subtracts the exponent of the largest E4M3 binade from its peak exponent.
-                "scaled_pack_headroom": 8,
+                # The peak exponent of a tile has the exponent of the largest E4M3 binade already subtracted.
+                "scaled_pack_headroom": SCALED_PACK_HEADROOM,
                 "ingress": "host_run_csr", "issue_order": "in_order", "hazard_policy": "software_scheduled",
                 "retirement": "scalar_issue_with_asynchronous_engine_completion",
                 "wait_instructions": list(self.wait_instructions),

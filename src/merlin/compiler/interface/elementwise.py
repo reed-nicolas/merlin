@@ -11,7 +11,7 @@ from xdsl.ir import Block, Operation, Region
 from xdsl.ir.affine import AffineMap
 
 from merlin.compiler.interface import InterfaceError
-from merlin.contracts.numerics.elementwise import BINARY, PREDICATES, UNARY, is_nan, reference_table, table_operation
+from merlin.contracts.numerics.elementwise import BINARY, EXACT, PREDICATES, UNARY, is_nan, reference_table, table_operation
 
 
 @dataclass(frozen=True)
@@ -187,7 +187,7 @@ def emit_binary(semantics, lhs, rhs):
     operation, = semantics["operations"]
     _require(all(0 <= v <= 65535 for v in (lhs, rhs) if type(v) is int), "invalid BF16 literal")
     inputs = [v for v in (lhs, rhs) if type(v) is not int]
-    _require(operation == "maximum" or "nan" in semantics, f"{operation}: the design names no NaN word")
+    _require(operation in EXACT or "nan" in semantics, f"{operation}: the design names no NaN word")
     _require(operation in BINARY and inputs and all(isinstance(v.type, TensorType)
              and v.type.element_type == bf16 and isinstance(v.type.encoding, NoneAttr) for v in inputs),
              "binary mapping requires dense BF16 inputs")
@@ -206,13 +206,14 @@ def emit_binary(semantics, lhs, rhs):
     args = iter(block.args)
     x, y = [e(arith.BitcastOp, b.constant(v, i16), bf16) if type(v) is int else next(args)
             for v in (lhs, rhs)]
-    if operation == "maximum":
+    if operation in EXACT:
         def key(value):
             bits = e(arith.BitcastOp, value, i16)
             sign = e(arith.ShRSIOp, bits, b.constant(15, i16))
             return e(arith.XOrIOp, bits, e(arith.AndIOp, sign, b.constant(0x7fff, i16)))
 
-        result = e(arith.SelectOp, e(arith.CmpiOp, key(x), key(y), "sgt"), x, y)
+        order = "sgt" if operation == "maximum" else "slt"
+        result = e(arith.SelectOp, e(arith.CmpiOp, key(x), key(y), order), x, y)
     else:
         op = {"add": arith.AddfOp, "subtract": arith.SubfOp, "multiply": arith.MulfOp}[operation]
         total = e(op, e(arith.ExtFOp, x, f32), e(arith.ExtFOp, y, f32))
@@ -242,9 +243,9 @@ def _binary(block, operation):
         _require(isinstance(literal, arith.ConstantOp) and isinstance(literal.value, IntegerAttr)
                  and literal.value.type == i16 and len(block.args) == 1, "missing BF16 literal")
         bits = literal.value.value.data & 0xffff
-    rounding = ("exact" if operation == "maximum" else
+    rounding = ("exact" if operation in EXACT else
                 "nearest_even" if any(isinstance(op, arith.TruncFOp) for op in graph.walk()) else "truncate")
-    nans = [None] if operation == "maximum" else nan_words(graph)
+    nans = [None] if operation in EXACT else nan_words(graph)
     for nan, index in product(nans, (0, 1) if bits is not None else (None,)):
         expected = Block(arg_types=block.arg_types)
         args = list(expected.args)
@@ -272,13 +273,18 @@ def mapping(design, name, result):
     declared = design.software.get("elementwise_mappings", {}).get(name)
     _require(declared is not None, "elementwise dispatch requires a declared elementwise mapping")
     arithmetic = design.numerics["elementwise"][declared["semantics"]]
+    digest = arithmetic.get("sha256")
+    if arithmetic["rounding"] == "function":
+        from merlin.compiler.interface.functions import function_sha256
+
+        digest = function_sha256(design, arithmetic)
     rows, columns = result.shape
     _require(columns == declared["columns"] and rows <= declared["max_rows"]
              and result.operation in arithmetic["operations"]
              and result.rounding == arithmetic["rounding"]
-             and getattr(result, "sha256", None) == arithmetic.get("sha256")
+             and getattr(result, "sha256", None) == digest
              and getattr(result, "nan", None) == arithmetic.get("nan")
-             and list(getattr(result, "exponent", None) or ()) == arithmetic.get("exponent", []),
+             and getattr(result, "reduction", None) == arithmetic.get("reduction"),
              "elementwise body exceeds the mapping's shape or numerical limits")
     if isinstance(result, Binary):
         _require(set(declared["instruction"]) == {"id"}, "binary lanes require a direct mapping")
@@ -335,25 +341,31 @@ def witness(design, name, operation, rows):
     if operation not in PREDICATES or "nan" in arithmetic:
         from xdsl.dialects import builtin
 
+        from merlin.compiler.interface.functions import emit_function
         from merlin.compiler.interface.unary import SOURCES, emit
 
-        typ = TensorType(SOURCES.get(operation, bf16), (rows, declared["columns"]))
+        columns, function = declared["columns"], arithmetic["rounding"] == "function"
+        # The widths of the ports of a lane function. A signed lane is one cell, and a tile is filled from two of them.
+        lane, *cell = ([bits for _, bits, _ in design.numerics["functions"][arithmetic["function"]]["arguments"]]
+                       if function else [16])
+        signed = TensorType(builtin.i32, (1, 1))
+        typ = signed if lane == 32 else TensorType(SOURCES.get(operation, bf16), (rows, columns))
         inputs = [typ]
         if operation in BINARY and operation != "multiply":
-            inputs.append(TensorType(bf16, (declared["columns"],)) if operation == "add" else typ)
-        elif operation == "exponent_scaled_e4m3_rne":
-            inputs.append(TensorType(builtin.i32, (1, 1)))
+            inputs.append(TensorType(bf16, (columns,)) if operation == "add" else typ)
+        elif cell == [32]:
+            inputs.append(signed)
         block = Block(arg_types=inputs)
         if operation in BINARY:
-            empty, compute = emit_binary(arithmetic, block.args[0], *(block.args[1:] or [0x3f90]))
+            ops = emit_binary(arithmetic, block.args[0], *(block.args[1:] or [0x3f90]))
+        elif function:
+            ops = emit_function(design, declared["semantics"], *block.args, *[127] * (cell == [8]),
+                                shape=(rows, columns) if lane == 32 else None)
         else:
             table = reference_table(arithmetic) if arithmetic["rounding"] == "table" else None
-            exponent = block.args[1] if len(block.args) > 1 else None
-            empty, compute = emit(block.args[0], operation, table=table, exponent=exponent, nan=arithmetic.get("nan"),
-                                  limits=arithmetic.get("exponent"),
-                                  scale_code=127 if operation == "scaled_e4m3_rne" else None)
-        result = compute.results[0]
-        block.add_ops([empty, compute, func.ReturnOp(result)])
+            ops = emit(block.args[0], operation, table=table, nan=arithmetic.get("nan"))
+        result = ops[-1].results[0]
+        block.add_ops([*ops, func.ReturnOp(result)])
         module = builtin.ModuleOp([], {outlined.UNITS: builtin.DictionaryAttr({
             design.name: builtin.StringAttr(design.sha256),
         })})
