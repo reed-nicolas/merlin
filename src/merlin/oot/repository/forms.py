@@ -29,7 +29,10 @@ move mapping.
 from __future__ import annotations
 
 import random
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from xdsl.dialects import builtin
 
 FEATURES = ("batched", "shared", "bias", "relu", "scale")
 PREFIX = "dispatch"
@@ -128,12 +131,12 @@ def form_of(dispatch: Any) -> str:
     return form_name(features)
 
 
-def forms_of(text: str, *, dialects=()) -> list[dict[str, Any]]:
-    """Forms and admission attributes for every dispatch, in program order."""
+def forms_of(source: str | builtin.ModuleOp, *, dialects=()) -> list[dict[str, Any]]:
+    """Forms and admission attributes for every dispatch of a program or its text, in program order."""
     from merlin.compiler.frontend import ir
     from merlin.compiler.placement import outlined
 
-    module = ir.parse(text, dialects=dialects)
+    module = ir.parse(source, dialects=dialects) if isinstance(source, str) else source
     if outlined.UNITS in module.attributes:
         outlined.verify(module)
         rows = []

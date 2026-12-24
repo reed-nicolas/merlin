@@ -297,6 +297,17 @@ def build(placed: builtin.ModuleOp, *, verified=False) -> ProgramSchedule:
 
 
 def _build(placed, *, verified, legacy):
+    return sign(draft(placed, verified=verified, legacy=legacy), placed)
+
+
+def sign(schedule: ProgramSchedule, placed: builtin.ModuleOp) -> ProgramSchedule:
+    """Name the placed program in its draft by the digest of its whole text."""
+    schedule.module.body.block.first_op.source_sha256 = builtin.StringAttr(sha256_text(ir.print_generic(placed)))
+    return schedule
+
+
+def draft(placed: builtin.ModuleOp, *, verified=False, legacy=False) -> ProgramSchedule:
+    """Build and check a schedule that does not name its program yet."""
     if not verified:
         outlined.verify(placed)
     entry = ir.entry_function(placed)
@@ -316,7 +327,7 @@ def _build(placed, *, verified, legacy):
     body = _schedule_block(block, block.args, dispatches, conditionals, legacy=legacy)
     program = ProgramOp.create(
         properties={"entry": entry.sym_name,
-                    "source_sha256": builtin.StringAttr(sha256_text(ir.print_generic(placed))),
+                    "source_sha256": builtin.StringAttr("0" * 64),
                     "residency_requests": requests},
         regions=[Region(body)],
     )

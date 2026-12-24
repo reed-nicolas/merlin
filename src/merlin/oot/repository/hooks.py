@@ -757,7 +757,8 @@ def context_file(repo: Path, manifest: Manifest, *, recipe: dict[str, Any] | Non
 
 
 def lower(repo: Path, bundle: Path, designs: list[Any], out: Path, *, check_level: str = "final",
-          elements: frozenset[str] = frozenset(), dialects=(), storage_type=None) -> dict[str, Any]:
+          elements: frozenset[str] = frozenset(), dialects=(), storage_type=None,
+          modules: dict[str, Any] | None = None) -> dict[str, Any]:
     """Lower ``bundle`` the way this repository asked, and check that it can take the result.
 
     The recipe must be within ``schemes.json`` (else :class:`HookRefusal` before any work), the
@@ -765,7 +766,8 @@ def lower(repo: Path, bundle: Path, designs: list[Any], out: Path, *, check_leve
     must have a form the manifest accepts. Writes the lowering (``interface.mlir``,
     ``placement.json``, ``lowering.json`` per program), each program's ``context.json`` and
     ``hooks.json`` (``merlin.oot.lowering``); returns that record, ``ok`` false on a refused
-    dispatch.
+    dispatch. ``modules`` receives each program's module, read from the text of its ``interface.mlir``,
+    by name.
     """
     from merlin.compiler.pipeline import digest, write
     from merlin.compiler.pipeline import lower as pipeline_lower
@@ -801,9 +803,13 @@ def lower(repo: Path, bundle: Path, designs: list[Any], out: Path, *, check_leve
         paths[design.name] = str(directory.resolve())
     programs = {}
     for result in lowered:
+        from merlin.compiler.frontend import ir
         from merlin.oot.repository.forms import forms_of
 
-        rows = forms_of(result.text, dialects=dialects)
+        module = ir.parse(result.text, dialects=dialects) if result.module is None else result.module
+        if modules is not None:
+            modules[result.name] = module
+        rows = forms_of(module)
         census: dict[str, int] = {}
         for row in rows:
             census[row["form"]] = census.get(row["form"], 0) + 1
@@ -814,8 +820,7 @@ def lower(repo: Path, bundle: Path, designs: list[Any], out: Path, *, check_leve
         if manifest.outlined_dispatches:
             from merlin.oot.placement import PlacedProgram
 
-            placed = PlacedProgram(result.text, designs, dialects=dialects,
-                                   schedule=result.program_schedule.text)
+            placed = PlacedProgram(module, designs, schedule=result.program_schedule.text)
             driver_context["dispatches"] = placed.contracts()
             driver_context["program_schedule"] = placed.schedule.record()
         (directory / "context.json").write_text(json.dumps(driver_context, indent=1) + "\n")
