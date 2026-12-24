@@ -18,7 +18,7 @@ class _Names(dict):
 
 
 class ScopedParser(Parser):
-    """xDSL's parser without its copy of every visible name for each region.
+    """xDSL's parser without its copy of every visible name for each region, and with each line's function type read once.
 
     xDSL puts that copy back when the region ends. Here all regions share one table, and each drops the names that it
     defined. They are the newest ones, since xDSL refuses a second definition of a visible name.
@@ -27,6 +27,7 @@ class ScopedParser(Parser):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.ssa_values = _Names(self.ssa_values)
+        self._function_types = {}
 
     def parse_optional_region(self, arguments=None):
         outer = len(self.ssa_values)
@@ -34,6 +35,20 @@ class ScopedParser(Parser):
         while len(self.ssa_values) > outer:
             self.ssa_values.popitem()
         return region
+
+    def parse_function_type(self):
+        text, start = self.lexer.input.content, self.pos
+        line = text[start : text.find("\n", start) + 1]  # empty for a last line without its end
+        end = start + len(line)
+        if line in self._function_types:
+            known, size = self._function_types[line]
+            self._resume_from(start + size)
+            return known
+        parsed = super().parse_function_type()
+        # The meaning of an alias is not in the line, nor is the rest of a type that goes on in the next one.
+        if not {"!", "#"} & set(line) and (self.pos <= end or text[end : self.pos].isspace()):
+            self._function_types[line] = parsed, min(self.pos, end) - start
+        return parsed
 
 
 class DenseFloatParser(ScopedParser):

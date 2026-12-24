@@ -1,4 +1,4 @@
-"""ScopedParser reads and refuses what xDSL's own parser does, and copies no table of names."""
+"""ScopedParser reads and refuses what xDSL's own parser does, copies no table of names, and reads equal types once."""
 
 import pytest
 from xdsl.parser import Parser
@@ -64,3 +64,37 @@ def test_all_regions_share_one_table_of_names():
 
     parse_module(ir.context(), NESTED, parser=Watched)
     assert len(tables) > 10 and all(table is tables[0] for table in tables)
+
+
+TYPES = """!pair = tuple<i32, i32>
+%a, %b = "t.a"() : () -> (i32, f32)
+%c = "t.b"(%a, %b) : (i32, f32) -> tensor<4xf32>
+%d = "t.b"(%a, %b) : (i32, f32) -> tensor<4xf64>
+%e = "t.b"(%a, %b) : (i32, f32) -> tensor<4xf32>
+%f = "t.b"(%a, %b) : (i32, f32) -> tensor<4xf32> loc("here")
+%g = "t.c"(%a) : (i32) -> !pair
+%h = "t.d"(%a, %b) : (i32,
+  f32) -> i32
+%i = "t.d"(%a, %b) : (i32,
+  f32) -> i64
+%j = "t.d"(%a) : (i32) ->
+  i32
+%k = "t.d"(%a) : (i32) ->
+  i64
+%l = "t.e"(%a) : (i32) -> i3
+%m = "t.e"(%a) : (i32) -> i32"""
+
+
+@pytest.mark.parametrize("ending", ["", "\n"])
+def test_types_that_differ_stay_different(ending):
+    read = parse_module(ir.context(), TYPES + ending)
+    assert ir.print_generic(read) == ir.print_generic(Parser(ir.context(), TYPES + ending).parse_module())
+    first, other, again = [op.results[0].type for op in read.ops][1:4]
+    assert first is again and first != other
+
+
+def test_an_alias_has_the_meaning_of_its_own_module():
+    line = '%a = "t.a"() : () -> !it'
+    for kind in ("i32", "i64"):
+        read = parse_module(ir.context(), f"!it = {kind}\n{line}\n{line.replace('%a', '%b')}")
+        assert [str(op.results[0].type) for op in read.ops] == [kind, kind]
