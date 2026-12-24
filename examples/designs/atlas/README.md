@@ -6,6 +6,10 @@ The virtual tile dialect models MXU0's ordered FP8-to-BF16 multiply-add and MXU1
 
 Both matrix mappings accept a third operand with the previous K32 tile's BF16 result. MXU0 rounds after each product addition. A zero product preserves the partial, including negative zero, while exact cancellation produces positive zero (atlas-torchao `eea3fae`, `src/mxu/accum_torch.py`, `sa_prod_add_bf16`). Run `python -m pytest tests/unit/contracts/test_atlas_stages.py` from the Merlin checkout for a seeded example and a replay of the stored K256 chain.
 
+## Fields for the backend
+
+Merlin keeps three fields of `SOFTWARE.programming` for the backend and reads none of them itself. `image_capacity` gives the bytes of an argument slot, the instruction memory, the stack frame, and its guard, from which a backend decides which calls fit in one program. `separate_port_types` lists the element types whose lanes need a program of their own, and `scaled_pack_headroom` is the exponent that a pack with a run-time scale subtracts from its peak exponent.
+
 ## Generate and verify the dialects
 
 From the Merlin checkout:
