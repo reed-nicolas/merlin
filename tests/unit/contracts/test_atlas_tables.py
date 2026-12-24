@@ -48,6 +48,22 @@ def test_named_unary(name, instruction):
         design.validate()
 
 
+def test_a_table_is_unpacked_once_and_checked_for_each_digest(monkeypatch):
+    from merlin.contracts.numerics import elementwise
+
+    rows = [load_design(SPEC).numerics["elementwise"][name] for name in ("exp", "reciprocal")]
+    unpacked = []
+    unpack = lzma.LZMADecompressor
+    elementwise._table.cache_clear()
+    monkeypatch.setattr(lzma, "LZMADecompressor", lambda **options: unpacked.append(options) or unpack(**options))
+    first = [reference_table(row) for row in rows]
+    assert [reference_table(dict(row)) for row in rows * 3] == first * 3 and len(unpacked) == 2
+    for _ in range(2):  # A refusal is not kept.
+        with pytest.raises(ValueError, match="digest mismatch"):
+            reference_table(rows[0] | {"sha256": rows[1]["sha256"]})
+    assert len(unpacked) == 4
+
+
 def test_design_names_its_unary_table():
     design = load_design(SPEC)
     row = design.numerics["elementwise"]["exp"]
