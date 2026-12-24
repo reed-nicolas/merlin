@@ -339,14 +339,37 @@ def test_moves_take_dense_tensors_of_static_shape(monkeypatch, port):
         trace(ir.parse(f"func.func @f(%a: {port}) -> {port} {{ return %a : {port} }}").body.block.first_op.body.block)
 
 
-def test_a_probe_leaves_the_moves_to_the_backend(design):
-    def draw(*kinds):
-        return probe.draw(2, 3, kinds=kinds, unit=design.name, design=ATLAS,
-                          manifest=SimpleNamespace(outlined_dispatches=True))
+def test_one_element_fills_a_tile():
+    text = f"""func.func @f(%a: tensor<f8E4M3FN>) -> tensor<32x32xf8E4M3FN> {{
+        %room = tensor.empty() : tensor<32x32xf8E4M3FN>
+        %tile = linalg.generic {{indexing_maps = [affine_map<(d0, d1) -> ()>, {SAME}], iterator_types = ["parallel", "parallel"]}}
+            ins(%a : tensor<f8E4M3FN>) outs(%room : tensor<32x32xf8E4M3FN>) {{
+          ^bb0(%code: f8E4M3FN, %unused: f8E4M3FN):
+            linalg.yield %code : f8E4M3FN
+        }} -> tensor<32x32xf8E4M3FN>
+        return %tile : tensor<32x32xf8E4M3FN> }}"""
+    tile, = trace(ir.parse(text).body.block.first_op.body.block)
+    assert tile.shape == (32, 32) and (tile == 1).all()
 
-    assert [arm.family for arm in draw("dispatch_elementwise", "dispatch_move")] == ["dispatch_elementwise"] * 2
-    with pytest.raises(ValueError, match="alone"):
-        draw("dispatch_move")
+
+def test_a_probe_leaves_the_moves_to_the_backend(design, monkeypatch, tmp_path):
+    """No program is drawn for them. A request for them is refused, and a report names each accepted form not drawn."""
+    both = "dispatch_elementwise", "dispatch_move"
+    manifest = SimpleNamespace(kind="compiler", target=design.name, accepts=("matmul", *both), outlined_dispatches=True, build=None)
+    monkeypatch.setattr(probe, "load", lambda repo: manifest)
+    monkeypatch.setattr(probe, "resolve", lambda repo: SimpleNamespace(problems=()))
+    monkeypatch.setattr(probe, "_compile", lambda repo, manifest, plan, program, *_: probe.Result(program.name, {}, True))
+    for count, families, drawn in ((2, None, ["matmul", both[0]]), (1, None, ["matmul"]), (0, None, []), (-1, None, []),
+                                   (2, both[:1], [both[0]] * 2)):
+        report = probe.probe(tmp_path, count=count, seed=3, design=ATLAS, families=families).to_dict()
+        assert [arm["family"] for arm in report["programs"]] == drawn
+        assert report["not_drawn"] == [form for form in manifest.accepts if form not in drawn]
+    for families in (both, both[1:]):
+        with pytest.raises(ValueError, match="no program can be drawn for dispatch_move"):
+            probe.probe(tmp_path, count=2, seed=3, design=ATLAS, families=families)
+    manifest.accepts = both[1:]
+    with pytest.raises(ValueError, match="no program class to draw from"):
+        probe.probe(tmp_path, count=2, seed=3, design=ATLAS)
 
 
 @pytest.mark.parametrize("change", [{"formats": []}, {"formats": ["fp8"]}, {"tile": [4]}, {"tile": [4, 0]},

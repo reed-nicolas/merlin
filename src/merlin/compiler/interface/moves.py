@@ -65,7 +65,7 @@ def _copy(op, source):
     if len(index) != source.ndim or any(part.min() < 0 or part.max() >= size
                                        for part, size in zip(index, source.shape, strict=True)):
         raise InterfaceError("a static move reads outside its source")
-    return source[index]
+    return np.broadcast_to(source[index], shape)  # an empty map reads one element for the whole result
 
 
 def trace(block):
