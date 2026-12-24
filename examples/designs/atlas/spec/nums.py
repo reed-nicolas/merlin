@@ -1,13 +1,17 @@
 """Atlas lane equations for FP8 conversion and BF16 matrix accumulation."""
 
+from base64 import b64encode
 from dataclasses import dataclass
+from pathlib import Path
 
 from merlin.contracts import floating
 
 OPERAND, ACCUMULATOR = floating("fp8.e4m3.raw", 8), floating("bf16.raw", 16)
 
-# MXU0 admits normal operand exponents 1–14 and signed zeros, flushing subnormals.
-MXU0_RAW_OPERAND_EXPONENT_RANGE = (1, 14)
+# MXU0 admits normal operand exponents 1–15 and signed zeros, flushing subnormals. Field 15 reaches
+# ±448, and the E4M3FN NaN codes 0x7F and 0xFF stay outside. The multiplier decodes every nonzero
+# field alike (sp26-fp-units 9a0cc09 E4M3Mul.scala, under atlas-npu 0079c054), so 0x7F would multiply as 480.
+MXU0_RAW_OPERAND_EXPONENT_RANGE = (1, 15)
 MXU0_FLUSH_SUBNORMAL_OPERANDS = True
 MXU0_PRESERVE_SIGNED_ZERO = True
 
@@ -16,6 +20,8 @@ MXU0_PRESERVE_SIGNED_ZERO = True
 PACK_EXPONENT_RANGE = (-6, 7)
 PACK_DROPPED_FRACTION_BITS = 4
 E8M0_MAX_FINITE = 254
+# A pack scale of 2^e saturates in this range, which an E8M0 byte holds as e + 127.
+SCALE_EXPONENT_RANGE = (-127, 127)
 
 
 @dataclass(frozen=True)
@@ -58,7 +64,7 @@ class AtlasMath:
             "operand_dtype": "fp8_e4m3", "accumulator_dtype": "bf16", "readout_dtype": "bf16",
             "encoding": {"admitted_codes": [[0, 0], [8, 126], [136, 254]], "finite_max": 448,
                          "rounding": "rne", "underflow": "flush_after_rounding", "zero": "positive"},
-            "scale": {"kind": "power_of_two", "exponent": [-127, 127], "sum": [-133, 127],
+            "scale": {"kind": "power_of_two", "exponent": list(SCALE_EXPONENT_RANGE), "sum": [-133, 127],
                       "constant_over": "reduction", "restore": "after_last_readout",
                       "restored_domain": "finite_normal_or_zero", "bias": "after_output_cast"},
             "reduction_order": "index_sequential", "reduction_cadence": "per_instruction",
@@ -94,10 +100,46 @@ class AtlasMath:
         }
 
 
+# Raw little-endian BF16 words indexed by the input encoding, from Penguin
+# 6184baa rtl-math. check_tables.py compares each against atlas-torchao eea3fae.
+TABLES = {
+    "sin": ("sin", "4d79d2af9d2cf5fe6f843356e3fd35dd76414dbd6990c2666c2ddda4b1e9e925"),
+    "cos": ("cos", "0e3fd07a75e0c0dd99727787e388a956fb74b2493da2dc5a47116796692e754d"),
+    "tanh": ("tanh", "b3aa936ac8b5591f3cf38ded8b7d383b9c6729a3ab304d0b53f029af55accbc6"),
+    "square": ("square", "6f08614d1fe61cbfd7b4f4275808cf1b5e79c4da403194fb08b9a98965ddba17"),
+    "sqrt": ("sqrt", "7bd5222d1e3af2b82b6a5fc56c3c763fc8d1aa231bd8104790368c663148eed9"),
+    "exp": ("exp", "2a7c2926e33679d733be4da69c15e9bdd790c9399dcefdbfaa4bc5059a34b59c"),
+    "reciprocal": ("rcp", "c61286dc1754fcd6be2cb578042df5162395050ae300f064206863060e2c0109"),
+}
+
+
+def _reference(name):
+    file, digest = TABLES[name]
+    compressed = (Path(__spec__.origin).parent / "tables" / f"{file}.bin.xz").read_bytes()
+    return {"format": "result", "rounding": "table", "operations": [name],
+            "sha256": digest, "words_xz": b64encode(compressed).decode("ascii")}
+
+
+# VMUL_BF16 restores the scale after the last readout. VADD_BF16 adds bias
+# in f32 after the output cast, then keeps bits 31:16. Both canonicalize
+# every NaN result, including negative NaNs, and preserve signed zeros.
+NAN = 0x7fc0
+
 # Portable names for the lane equations of relu_bf16 and VFP8PACK.
 ELEMENTWISE = {
+    **{name: _reference(name) for name in TABLES},
+    "peak": {"format": "result", "rounding": "exact", "operations": ["row_max_total_broadcast"]},
+    "sum": {"format": "result", "rounding": "nearest_even", "nan": NAN, "operations": ["row_sum_f32_tree_broadcast"]},
+    "maximum": {"format": "result", "rounding": "exact", "operations": ["maximum"]},
+    "subtract": {"format": "result", "rounding": "truncate", "nan": NAN, "operations": ["subtract"]},
+    "scale": {"format": "result", "rounding": "nearest_even", "nan": NAN, "operations": ["multiply"]},
+    "bias": {"format": "result", "rounding": "truncate", "nan": NAN, "operations": ["add"]},
     "relu": {"format": "result", "rounding": "nearest_even", "operations": ["clear_negative_bf16"]},
     "pack_fp8": {"format": "result", "rounding": "nearest_even", "operations": ["scaled_e4m3_rne"]},
+    "peak_exponent": {"format": "result", "rounding": "exact", "operations": ["finite_peak_exponent"]},
+    "pack_scaled": {"format": "result", "rounding": "nearest_even", "exponent": list(SCALE_EXPONENT_RANGE),
+                    "operations": ["exponent_scaled_e4m3_rne"]},
+    "transpose": {"format": "operand", "rounding": "exact", "operations": ["transpose_e4m3"]},
 }
 
 
