@@ -202,9 +202,9 @@ class Lowered:
 
 
 def _run(
-    text: str, arguments: list[np.ndarray], *, dialects=(), evaluate_bound=None, tile_runs=None, share_runs=False
+    program, arguments: list[np.ndarray], *, dialects=(), evaluate_bound=None, tile_runs=None, share_runs=False
 ) -> tuple[list[np.ndarray], dict[int, np.ndarray]]:
-    """Outputs and every recorded int8 conversion, including those committed inside dispatches."""
+    """Outputs and every recorded int8 conversion of a program, which is a text or its module, also inside dispatches."""
     from merlin.verification import reference
     from merlin.verification.interface import evaluate_dispatch
     from merlin.verification.numerical import conversion_index
@@ -224,7 +224,8 @@ def _run(
         if results:
             record(op, results[0])
 
-    return reference.evaluate(reference.parse(text, dialects=dialects), arguments, observe=observe,
+    module = reference.parse(program, dialects=dialects) if isinstance(program, str) else program
+    return reference.evaluate(module, arguments, observe=observe,
                               evaluate_bound=evaluate, tile_runs=tile_runs, share_runs=share_runs), conversions
 
 
@@ -244,7 +245,10 @@ def check(bundle_dir: Path, prepared: Any, normalized: Any, text: str, *, before
         golden = load_program(bundle_dir, prepared.name, io_only=True)
         arguments = golden.arguments
     options = {"dialects": prepared.dialects, "evaluate_bound": evaluate_bound}
-    before = before or _run(prepared.prepared_text, arguments, **options)
+    if before is None:
+        # prepare has read this module from the prepared text. One that no longer prints as the text is not used.
+        same = ir.print_generic(prepared.module) == prepared.prepared_text
+        before = _run(prepared.module if same else prepared.prepared_text, arguments, **options)
     after = _run(text, normalized.bind(arguments), tile_runs=(tile_runs := Counter()), share_runs=share_runs, **options)
     if evaluate_bound is None:
         outputs = [bool(np.array_equal(a, b, equal_nan=np.issubdtype(np.asarray(a).dtype, np.floating)))
