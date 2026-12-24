@@ -11,6 +11,7 @@ from xdsl.ir.affine import AffineMap
 
 from . import InterfaceError
 
+REGION = "merlin.region"  # The operations of one computation that a backend chose, until it is placed.
 SETUP = (arith.ConstantOp, tensor.SplatOp, tensor.EmptyOp)
 VIEWS = (tensor.CollapseShapeOp, tensor.ExpandShapeOp, tensor.ExtractSliceOp, tensor.InsertSliceOp, tensor.ConcatOp,
          TransposeOp)

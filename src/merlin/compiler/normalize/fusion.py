@@ -32,8 +32,8 @@ from xdsl.ir import Block, Operation, Region
 from xdsl.ir.affine import AffineMap
 from xdsl.rewriter import InsertPoint, Rewriter
 
-from merlin.common.placed_ir import REGION
 from merlin.compiler.frontend import ir
+from merlin.compiler.interface.moves import REGION
 
 ANCHOR = "prov.int8_conversion"
 

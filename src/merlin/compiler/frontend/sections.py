@@ -379,8 +379,6 @@ class Partition:
         return ir.print_generic(module), inputs, outputs, conversions
 
     def _extract(self, ops: list[int]) -> tuple[ModuleOp, list[Ref], list[Ref], list[int]]:
-        from merlin.compiler.discovery.moves import restate
-
         chosen = set(ops)
         inputs = self._inputs(ops)
         outputs = [(j, r) for j in ops for r in range(len(self._ops[j].results))
@@ -398,12 +396,9 @@ class Partition:
                         materialize(self._ops[ref[0]])
                         block.add_op(self._ops[ref[0]].clone(mapper))
 
-        copies = {}
         for j in ops:
             materialize(self._ops[j])
-            copies[self._ops[j]] = self._ops[j].clone(mapper)
-            block.add_op(copies[self._ops[j]])
-        restate(copies)
+            block.add_op(self._ops[j].clone(mapper))
         block.add_op(func.ReturnOp(*[mapper[self._value(ref)] for ref in outputs]))
         function = func.FuncOp("forward", ([self.value_type(r) for r in inputs], [self.value_type(r) for r in outputs]),
                                Region(block))  # fmt: skip
