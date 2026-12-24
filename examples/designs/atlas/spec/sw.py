@@ -50,7 +50,7 @@ class AtlasTarget:
                        "peak_exponent": "VREDMAX_BF16", "pack_scaled": "VFP8PACK",
                        "power_of_two": "VREDMAX_BF16",
                        "peak": "VREDMAX_ROW_BF16", "sum": "VREDSUM_ROW_BF16",
-                       "maximum": "VMAX_BF16", "subtract": "VSUB_BF16",
+                       "maximum": "VMAX_BF16", "minimum": "VMIN_BF16", "subtract": "VSUB_BF16",
                        "scale": "VMUL_BF16", "bias": "VADD_BF16",
                        "exp": "VEXP", "reciprocal": "VRECIP_BF16",
                        "square": "VSQUARE_BF16", "sqrt": "VSQRT", "tanh": "VTANH",

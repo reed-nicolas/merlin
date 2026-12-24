@@ -11,9 +11,9 @@ from merlin.contracts.numerics.arithmetic import floating, signed
 PREDICATES = {"add": "arith.addf", "multiply": "arith.mulf"}
 ROWS = frozenset({"row_sum_f32_tree_broadcast", "row_max_total_broadcast"})
 ROUNDED = {"add", "subtract", "multiply"}
-BINARY = ROUNDED | {"maximum"}
+BINARY = ROUNDED | {"maximum", "minimum"}
 UNARY = ROWS | {"transpose_e4m3"}
-EXACT = {"row_max_total_broadcast", "maximum", "transpose_e4m3"}
+EXACT = {"row_max_total_broadcast", "maximum", "minimum", "transpose_e4m3"}
 # A lane function reads one lane and at most one parameter for the whole tile, a literal byte or a signed cell. Or it
 # fills a tile from two signed cells.
 PORTS = [[16, False]], [[16, False], [8, False]], [[16, False], [32, True]], [[32, True], [32, True]]

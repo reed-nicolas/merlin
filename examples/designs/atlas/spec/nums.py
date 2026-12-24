@@ -185,6 +185,7 @@ ELEMENTWISE = {
     "peak": {"format": "result", "rounding": "exact", "operations": ["row_max_total_broadcast"]},
     "sum": {"format": "result", "rounding": "nearest_even", "nan": NAN, "operations": ["row_sum_f32_tree_broadcast"]},
     "maximum": {"format": "result", "rounding": "exact", "operations": ["maximum"]},
+    "minimum": {"format": "result", "rounding": "exact", "operations": ["minimum"]},
     "subtract": {"format": "result", "rounding": "truncate", "nan": NAN, "operations": ["subtract"]},
     "scale": {"format": "result", "rounding": "nearest_even", "nan": NAN, "operations": ["multiply"]},
     "bias": {"format": "result", "rounding": "truncate", "nan": NAN, "operations": ["add"]},
