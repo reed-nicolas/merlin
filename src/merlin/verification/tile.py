@@ -10,9 +10,8 @@ from merlin.verification.reference import ReferenceError, storage_dtype
 
 def evaluator(designs):
     """Bind evaluators only for mappings with executable numerical semantics."""
-    # A design hashes its whole record at each request, and a program can hold a hundred thousand tiles.
-    designs = {design.name: (design, design.sha256) for design in designs}
-    signatures = {name: virtual_tile_signatures(design) for name, (design, _) in designs.items()}
+    designs = {design.name: design for design in designs}
+    signatures = {name: virtual_tile_signatures(design) for name, design in designs.items()}
     return partial(_evaluate, designs, signatures)
 
 
@@ -57,10 +56,10 @@ def _evaluate(designs, signatures, op, env):
     if name not in ("m2m_contract.tile", "merlin_iface.tile"):
         return None
     unit, mapping = (op.attributes[name].data for name in ("unit", "mapping"))
-    design, digest = designs.get(unit, (None, None))
+    design = designs.get(unit)
     if design is None:
         raise ReferenceError(f"no selected design for tile unit {unit}")
-    if op.attributes["design_sha256"].data != digest:
+    if op.attributes["design_sha256"].data != design.sha256:
         raise ReferenceError(f"{unit}.{mapping} has a different selected design")
     signature = signatures[unit].get(mapping)
     if signature is None or len(op.operands) not in ((2, 3) if signature.seeded else (2,)) or len(op.results) != 1:

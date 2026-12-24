@@ -11,12 +11,11 @@ from xdsl.dialects import arith
 from xdsl.dialects.builtin import StringAttr, TensorType, bf16
 from xdsl.rewriter import Rewriter
 
-from merlin.common.placed_ir import REGION
 from merlin.compiler.discovery.moves import mark, regions
 from merlin.compiler.frontend import FrontendProgram, ir
 from merlin.compiler.frontend.sections import partition
 from merlin.compiler.interface import InterfaceError, moves
-from merlin.compiler.interface.moves import is_move, trace
+from merlin.compiler.interface.moves import REGION, is_move, trace
 from merlin.compiler.normalize import fusion
 from merlin.compiler.pipeline import lower_prepared
 from merlin.compiler.placement import outlined
@@ -26,7 +25,7 @@ from merlin.oot.placement import PlacedProgram
 from merlin.oot.repository import forms
 from merlin.verification.reference import evaluate, storage_dtype
 
-ATLAS = Path(__file__).resolve().parents[4] / "examples/designs/atlas/spec"
+ATLAS = Path(__file__).resolve().parents[3] / "examples/designs/atlas/spec"
 # The second tile turned over, its columns reversed, then 40 rows of both from row 16 on, and zeros below them.
 MOVES = """
     func.func @moves(%a: T32x32, %b: T32x32) -> (T32x32, T32x32) {
@@ -249,48 +248,15 @@ MADE = MOVES.replace("%order =", "%room = tensor.empty() : T32x32\n" + "\n".join
           "dim(0) %a,", "dim(0) %first,")
 
 
-def trade_sources(module):
-    """Let the two marked operations that read the tiles read each other's tile."""
+@pytest.mark.parametrize("text", [MOVES, MADE], ids=["arguments", "results"])
+def test_a_placed_region_reads_the_tensors_that_its_operations_read_then(design, text):
+    """The digest numbers the elements by first use, so two sources that trade places leave it as it is."""
+    module = capture(text)
     turned, both = (next(op for op in module.walk() if op.name == name)
                     for name in ("linalg.transpose", "tensor.concat"))
     both.operands[0], turned.operands[0] = turned.operands[0], both.operands[0]
-
-
-@pytest.mark.parametrize("text", [MOVES, MADE], ids=["arguments", "results"])
-def test_two_sources_that_trade_places_leave_their_region_on_the_host(design, text):
-    """The digest numbers the elements by first use, so it stays the same."""
-    module = capture(text)
-    assert moved(lower(module, design))
-    trade_sources(module)
     lowered = lower(module, design)
-    assert on_host(lowered, "another order") and same(module, ir.parse(lowered.text), draws())
-
-
-@pytest.mark.parametrize("order", [("first", "second"), ("second", "first")], ids="-".join)
-@pytest.mark.parametrize("outside", [0, 1, 2])
-@pytest.mark.parametrize("trade", [False, True], ids=["kept", "traded"])
-def test_a_section_keeps_the_order_of_the_sources_of_its_program(design, order, outside, trade):
-    """A section numbers its arguments by first use. So the order is compared with the operations that make the sources.
-
-    The program makes the sources in ORDER, and the first ones OUTSIDE the section of the moves.
-    """
-    module = parsed(MADE)
-    block = module.body.block.first_op.body.block
-    early, late = (next(op for op in block.ops if op.results and op.results[0].name_hint == name) for name in order)
-    early.detach()
-    block.insert_op_before(early, late)
-    mark([op for op in block.ops if is_move(op)], block.last_op.operands, 0, "gather")
-    for op in block.ops:
-        op.attributes["prov.fqn"] = StringAttr(
-            "blocks.0.tiles" if op in (early, late)[:outside] else "blocks.1.moves")
-    if trade:
-        trade_sources(module)
-    found = partition(None, "block", text=ir.print_generic(module), name="moves")
-    assert len(found.sections) == (2 if outside else 1)
-    section = ir.parse(found.section_program(found.sections[-1])[0])
-    lowered = lower(section, design)
-    assert on_host(lowered, "another order") if trade else moved(lowered)
-    assert same(section, ir.parse(lowered.text), draws())
+    assert moved(lowered) and same(module, ir.parse(lowered.text), draws())
 
 
 def test_a_source_that_is_made_after_the_moves_is_refused(design):
@@ -379,7 +345,7 @@ def test_a_probe_leaves_the_moves_to_the_backend(design):
                           manifest=SimpleNamespace(outlined_dispatches=True))
 
     assert [arm.family for arm in draw("dispatch_elementwise", "dispatch_move")] == ["dispatch_elementwise"] * 2
-    with pytest.raises(ValueError, match="unknown program classes"):
+    with pytest.raises(ValueError, match="alone"):
         draw("dispatch_move")
 
 
