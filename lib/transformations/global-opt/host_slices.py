@@ -1,4 +1,7 @@
-"""Rewrite the joins and slices of a host phase, so that it writes no tensor of which it reads or returns parts."""
+"""Rewrite the static joins and slices of a host phase.
+
+It then need not write a whole tensor to read or return parts of it.
+"""
 
 from functools import reduce
 
