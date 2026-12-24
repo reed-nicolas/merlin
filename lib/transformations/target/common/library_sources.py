@@ -122,6 +122,7 @@ CURRENT_LIBRARY_MODULES = (
     "merlin.compiler.schedule.kernel_ir.loops",
     "merlin.common.paths",
     "merlin.common.digest",
+    "merlin.common.xdsl_parse",
     "merlin.compiler.linalg.linalg_mlir",
     "merlin.compiler.lower.source.dense",
     "merlin.compiler.target.systolic.convolution.exploration",
