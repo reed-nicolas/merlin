@@ -3,7 +3,7 @@ from dataclasses import dataclass
 from .abi import Param, prototype
 from .device_calls import HOST_TEMPORARY_ALIGNMENT as HOST_TEMPORARY_ALIGNMENT
 
-ALIGNMENT = 16
+ALIGNMENT = HOST_TEMPORARY_ALIGNMENT  # A device can read a slot in place, so every slot rounds up to 64 bytes.
 # A table entry is a multiple of ALIGNMENT into the workspace, or it names an input (bit 0) or an output (bit 1).
 _FILL_LIST = """static void merlin_list(void **list, const uint32_t *table, size_t count, const void *const *inputs,
                         void *const *outputs, unsigned char *scratch) {
@@ -16,6 +16,7 @@ _FILL_LIST = """static void merlin_list(void **list, const uint32_t *table, size
 class StaticDriver:
     source: str
     workspace_bytes: int
+    offsets: dict  # The first byte in the workspace of each slot there. Slots whose lives do not overlap can share it.
 
 
 def static_driver(graph, *, inputs, returns, types, entries, host_temporaries=None, pointer_lists=False,
@@ -45,7 +46,7 @@ def static_driver(graph, *, inputs, returns, types, entries, host_temporaries=No
     declarations, calls = [], []
     empty, list_length, has_callbacks = None, 0, False
     first = max((i for i, (_, native) in enumerate(entries) if native is None), default=-1) + 1
-    placed, overlaps = {}, []
+    placed, overlaps, offsets = {}, [], {}
     for i, step in enumerate(graph.steps[first:] if results_in_place else (), first):
         for slot in step.outputs:
             if returns.count(slot) == 1 and types[slot].nbytes:
@@ -79,7 +80,7 @@ def static_driver(graph, *, inputs, returns, types, entries, host_temporaries=No
             else:
                 free.remove(block)
             frames[slot] = block
-            slots[slot] = block[0]
+            slots[slot] = offsets[slot] = block[0]
         table = [slots[slot] for slot in (*step.inputs, *step.outputs)]
         if table and (native is None or pointer_lists):
             list_length = max(list_length, len(table))
@@ -127,18 +128,16 @@ def static_driver(graph, *, inputs, returns, types, entries, host_temporaries=No
         lines.append(f"  if ({' || '.join(checks)}) return -1;")
     if inputs:  # a program can have 100,000 inputs, too many terms for one condition
         lines.append(f"  for (size_t i = 0; i < {len(inputs)}; ++i) if (!inputs[i]) return -1;")
-    alignment = ALIGNMENT
     if temporary_bytes:
-        alignment = HOST_TEMPORARY_ALIGNMENT
-        offset = -(-workspace_bytes // alignment) * alignment
-        workspace_bytes = offset + temporary_bytes
+        offset = workspace_bytes
+        workspace_bytes += temporary_bytes
     if list_length:
         list_offset = -(-workspace_bytes // ALIGNMENT) * ALIGNMENT
         workspace_bytes = list_offset + 8 * list_length
         if workspace_bytes >> 32:
             raise ValueError("static driver workspace exceeds the 32-bit offsets of its pointer tables")
     if workspace_bytes:
-        lines.extend([f"  if (!workspace || capacity < {workspace_bytes}u || (uintptr_t)workspace % {alignment}u) return -1;",
+        lines.extend([f"  if (!workspace || capacity < {workspace_bytes}u || (uintptr_t)workspace % {ALIGNMENT}u) return -1;",
                       "  unsigned char *scratch = workspace;"])
         overlaps += [(i, types[slot].nbytes, "workspace", workspace_bytes) for slot, i in placed.items()]
     lines.extend(f"  if ((uintptr_t)outputs[{i}] < (uintptr_t){other} + {other_size}u && "
@@ -154,4 +153,4 @@ def static_driver(graph, *, inputs, returns, types, entries, host_temporaries=No
     lines.extend(f"  memmove(outputs[{i}], {pointer(slot)}, {types[slot].nbytes}u);"
                  for i, slot in enumerate(returns) if slot not in placed)
     lines.extend(["  return 0;", "}", ""])
-    return StaticDriver("\n".join(lines), workspace_bytes)
+    return StaticDriver("\n".join(lines), workspace_bytes, offsets)

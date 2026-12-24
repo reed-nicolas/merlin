@@ -70,7 +70,7 @@ int main(void) {
     int32_t position = 1, token = 7, score = -1, updated[8] = {0};
     const void *inputs[] = {prompt, prior, &position, &token};
     void *outputs[] = {updated, &score};
-    _Alignas(16) unsigned char workspace[WORKSPACE_BYTES];
+    _Alignas(64) unsigned char workspace[WORKSPACE_BYTES];
     if (merlin_forward(NULL, inputs, outputs, workspace, sizeof(workspace))) return 1;
     const int32_t expected[] = {10, 20, 2, 12, 4, 14, 70, 80};
     if (memcmp(updated, expected, sizeof(expected)) || score != 219) return 2;
