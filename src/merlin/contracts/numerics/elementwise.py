@@ -1,6 +1,7 @@
 """Portable declarations for strict BF16 elementwise mappings."""
 
 from base64 import b64decode
+from functools import lru_cache
 from hashlib import sha256
 import lzma
 
@@ -43,12 +44,17 @@ def _rounds(row):
 
 def reference_table(row):
     """Recover and check one complete little-endian BF16 unary reference."""
+    return _table(str(row["words_xz"]), str(row["sha256"]))
+
+
+@lru_cache(maxsize=8)  # An interpreter looks up a tile at a time, and a softmax takes turns between two tables.
+def _table(words_xz, digest):
     try:
         decoder = lzma.LZMADecompressor(format=lzma.FORMAT_XZ, memlimit=32 << 20)
-        words = decoder.decompress(b64decode(row["words_xz"], validate=True), max_length=131073)
+        words = decoder.decompress(b64decode(words_xz, validate=True), max_length=131073)
     except (lzma.LZMAError, TypeError, ValueError) as error:
         raise ValueError("invalid compressed unary table") from error
-    if not decoder.eof or decoder.unused_data or len(words) != 131072 or sha256(words).hexdigest() != row["sha256"]:
+    if not decoder.eof or decoder.unused_data or len(words) != 131072 or sha256(words).hexdigest() != digest:
         raise ValueError("unary table length or digest mismatch")
     return words
 
