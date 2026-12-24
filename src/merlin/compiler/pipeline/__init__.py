@@ -45,6 +45,8 @@ from merlin.compiler.frontend import ir
 from merlin.compiler.normalize.fusion import live_contractions
 
 if TYPE_CHECKING:
+    from xdsl.dialects.builtin import ModuleOp
+
     from merlin.compiler.schedule.program import ProgramSchedule
 
 SCHEMA = "merlin.plan"
@@ -199,6 +201,7 @@ class Lowered:
     stages: dict[str, str] = field(default_factory=dict)
     dispatch_search: dict[str, Any] | None = None
     program_schedule: ProgramSchedule | None = None
+    module: ModuleOp | None = None  # as the final check has read it from the text
 
 
 def _run(
@@ -229,9 +232,9 @@ def _run(
                               evaluate_bound=evaluate, tile_runs=tile_runs, share_runs=share_runs), conversions
 
 
-def check(bundle_dir: Path, prepared: Any, normalized: Any, text: str, *, before=None,
+def check(bundle_dir: Path, prepared: Any, normalized: Any, text: str | ModuleOp, *, before=None,
           evaluate_bound=None) -> dict[str, Any]:
-    """``text`` (on the normalized signature) against the prepared program, bit for bit."""
+    """``text`` or its module (on the normalized signature) against the prepared program, bit for bit."""
     from merlin.compiler.normalize.check import _arguments, read_conversions
     from merlin.verification.tile import answers_source_tiles_only
 
@@ -601,14 +604,16 @@ def _lower_programs(programs, bundle, designs, plan, *, intake_s, check_level, k
         if schedule is not None:
             record["outlined_dispatches"] = True
             record["program_schedule"] = {"ir": program_schedule.FILENAME, "sha256": schedule.sha256}
+        reread = None
         if check_level != "none":
-            report = check(bundle.path, prepared, normalized, text, before=reference, evaluate_bound=evaluate_bound)
+            reread = ir.parse(text, dialects=prepared.dialects)
+            report = check(bundle.path, prepared, normalized, reread, before=reference, evaluate_bound=evaluate_bound)
             record["check"] = {"transforms": checks, "final": report}
             if not report["ok"]:
                 raise ValueError(f"{prepared.name}: the interface program differs from the prepared one: {report}")
         lap("check")
         record["timing"] = timing
-        results.append(Lowered(prepared.name, text, placed, record, stages, placement.search, schedule))
+        results.append(Lowered(prepared.name, text, placed, record, stages, placement.search, schedule, reread))
     if reuse_selection:
         raise PlacementError("tile reuse replay requires matching pinned programs with bound tiles")
     return results

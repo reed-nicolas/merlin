@@ -560,18 +560,24 @@ def test_capture_policy_numeric_overflow_is_refused(tmp_path):
 # ---- lowering a model for a repository --------------------------------------------------------------
 
 
-def test_lower_uses_the_repository_plan_and_admits_its_forms(tmp_path):
+def test_lower_uses_the_repository_plan_and_admits_its_forms(tmp_path, monkeypatch):
+    from merlin.compiler.frontend import ir
     from merlin.contracts import load_design
 
     gemmini = load_design(DESIGNS / "gemmini" / "spec")
     repo = _iface_compiler(tmp_path / "r", accepts=("dispatch",))
-    record = hooks.lower(repo, FIXTURES / "int8", [gemmini], tmp_path / "out")
+    modules, texts, parse = {}, [], ir.parse
+    monkeypatch.setattr(ir, "parse", lambda text, **options: texts.append(text) or parse(text, **options))
+    record = hooks.lower(repo, FIXTURES / "int8", [gemmini], tmp_path / "out", modules=modules)
+    monkeypatch.undo()
     assert record["schema"] == hooks.LOWERING_SCHEMA and record["quantization"]["admitted"]
     programs = record["programs"]
     assert all(row["check"] for row in programs.values())
     for name, row in programs.items():
         text = (tmp_path / "out" / name / "interface.mlir").read_text()
         assert row["refused"] == hooks.admit_forms(("dispatch",), text)
+        assert texts.count(text) == 1  # The final check, the contexts, and the caller share this read.
+        assert ir.print_generic(modules[name]) == ir.print_generic(ir.parse(text)) == text
         assert json.loads((tmp_path / "out" / name / "context.json").read_text())["input"] == IFACE
     assert record["ok"] == (not any(row["refused"] for row in programs.values()))
     assert json.loads((tmp_path / "out" / "hooks.json").read_text()) == record
