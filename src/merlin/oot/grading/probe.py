@@ -192,6 +192,9 @@ def draw(count: int, seed: int, *, kinds: tuple[str, ...] = ("matmul",), max_dim
     unknown = [k for k in kinds if k not in PROGRAMS and not forms.is_form(k)]
     if unknown or not kinds:
         raise ValueError(f"unknown program classes {unknown}; known: {', '.join(PROGRAMS)} and dispatch forms")
+    kinds = tuple(k for k in kinds if k != "dispatch_move")
+    if not kinds:
+        raise ValueError("no program can be drawn for dispatch_move alone, since only a backend's own capture marks moves")
     for kind in kinds:
         if forms.is_form(kind):
             forms.parse_form(kind)
