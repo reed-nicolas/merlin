@@ -32,11 +32,10 @@ def _pointwise(result, source, op, prov, *, out="%e", in_map=ID, attrs=""):
 
 def _program(body: str, args: str, results: str, kinds: list[str]):
     text = f"func.func @main({args}) -> ({results}) {{{body}\n}}\n"
-    module = ir.parse(text)
-    prepared_text = ir.print_generic(module)
+    prepared_text = ir.print_generic(ir.parse(text))
     arguments = [SimpleNamespace(index=i, name=f"a{i}", kind=k) for i, k in enumerate(kinds)]
     return SimpleNamespace(name="main", prepared_text=prepared_text, prepared_sha256="",
-                           program=SimpleNamespace(arguments=arguments))
+                           module=ir.parse(prepared_text), program=SimpleNamespace(arguments=arguments))
 
 
 def _same_values(prepared, normalized, arguments):
@@ -57,6 +56,7 @@ def test_identity_reshapes_and_whole_slices_fold():
     prepared = _program(body + "\n  return %c : tensor<4x4xf32>", "%x: tensor<4x4xf32>", "tensor<4x4xf32>", ["input"])
     normalized = normalize(prepared)
     assert normalized.rewrites["canonicalize"] == 5  # two folds and three unread reshapes/slices
+    assert ir.print_generic(prepared.module) == prepared.prepared_text
     assert not list(ir.entry_function(normalized.module).body.block.ops)[:-1]
 
 
