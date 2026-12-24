@@ -38,7 +38,7 @@ def test_static_driver_compiles_native_prototypes_and_empty_slots(tmp_path, size
     graph = link_regions([dict(target="host", inputs=["x"], outputs=["y"])], ["y"], lambda _: None, inputs=["x"])
     types = dict(zip(("x", "y"), native, strict=True))
     driver = static_driver(graph, inputs=["x"], returns=["y"], types=types, entries=[("phase", native)])
-    assert driver.workspace_bytes == (0 if size else 16)  # the result is written in place, and all empty slots share a block
+    assert driver.workspace_bytes == (0 if size else 64)  # the result is written in place, and all empty slots share a block
     source = tmp_path / "driver.c"
     source.write_text(driver.source)
     subprocess.run([cc, "-std=c11", "-pedantic-errors", "-fsyntax-only", source], check=True)
@@ -67,7 +67,7 @@ def test_pointer_lists_stay_out_of_the_host_stack(tmp_path, target):
     # A deploy measures its own compiler's frames against the platform's stack. This holds the form of the driver.
     assert sum(int(size) for _, size in rows) < 512
     placed = target == "host"  # a host region after the last callback writes the returned slot in place
-    assert driver.workspace_bytes == (16 + 8) * (768 + 1536) - 16 * placed
+    assert driver.workspace_bytes == (64 + 8) * (768 + 1536) - 64 * placed
 
 
 def test_a_workspace_beyond_the_offsets_of_a_pointer_list_is_refused():
@@ -93,7 +93,7 @@ int call(void *context, const void *const *inputs, void *const *outputs) {{
     return ++calls < 0;
 }}
 int main(void) {{
-    static _Alignas(16) unsigned char workspace[{driver.workspace_bytes}];
+    static _Alignas(64) unsigned char workspace[{driver.workspace_bytes}];
     static const void *inputs[5000];
     int8_t byte = 0;
     void *outputs[] = {{&byte}};
@@ -115,6 +115,31 @@ int main(void) {{
     subprocess.run([binary], check=True)
 
 
+def test_a_slot_that_a_device_reads_in_place_is_not_given_away_before():
+    """The device has the address of "a" in its program. Two host steps write other slots before it runs."""
+    def driver(reads):
+        graph = link_regions([
+            dict(target="host", inputs=["input"], outputs=["a"]),
+            dict(target="host", inputs=["input"], outputs=["b"]),
+            dict(target="host", inputs=["b"], outputs=["c"]),
+            dict(target="device", inputs=[*reads, "c"], outputs=["d"]),
+            dict(target="host", inputs=["d"], outputs=["e"]),
+            dict(target="host", inputs=["e"], outputs=["result"]),
+        ], ["result"], lambda _: None, inputs=["input"])
+        types = {slot: Param(slot, "i32", (16,)) for slot in ("input", *"abcde", "result")}
+        native = [Param("source", "i32", (16,)), Param("out", "i32", (16,), output=True)]
+        return static_driver(graph, inputs=["input"], returns=["result"], types=types,
+                             entries=[("device" if step.target == "device" else "host", None if step.target == "device" else native)
+                                      for step in graph.steps])
+
+    offsets = driver(["a"]).offsets
+    assert len({offsets[slot] for slot in "abc"}) == 3 and offsets["d"] not in (offsets["a"], offsets["c"])
+    # Behind the device another slot can have the place. A step that does not name what it reads would lose it too early.
+    assert offsets["e"] in (offsets["a"], offsets["b"], offsets["c"])
+    early = driver([]).offsets
+    assert early["a"] in (early["b"], early["c"])
+
+
 def test_static_driver_executes_native_and_callback_regions(tmp_path):
     cc = shutil.which("cc")
     if cc is None:
@@ -129,9 +154,10 @@ def test_static_driver_executes_native_and_callback_regions(tmp_path):
     native = [Param("source", "i32", (4,)), Param("out", "i32", (4,), output=True)]
     driver = static_driver(graph, inputs=["input"], returns=["result"], types=types,
                            entries=[("add_two", native), ("device_call", None), ("add_two", native)])
-    # Only two 16-byte values are live at once. The last host result can reuse the first one's storage.
-    # The two pointers of the callback follow them.
-    assert driver.workspace_bytes == 32 + 2 * 8
+    # Two values of 16 bytes are live at once, and each starts at a multiple of 64. The last result is written in place. The two
+    # pointers of the callback follow, and its table names the places that the driver returns.
+    assert driver.workspace_bytes == 128 + 2 * 8 and driver.offsets == {"a": 0, "b": 64}
+    assert "table[] = {0u, 64u}" in driver.source
     source = tmp_path / "mixed.c"
     source.write_text(driver.source + """
 void add_two(const int32_t *input, int32_t *out) {
@@ -151,14 +177,14 @@ int main(void) {
     int32_t input[] = {-5, 0, 2, 11}, out[4] = {0};
     const void *inputs[] = {input};
     void *outputs[] = {out};
-    _Alignas(16) unsigned char workspace[48];
+    _Alignas(64) unsigned char workspace[144];
     int factor = 3;
-    if (merlin_forward(&factor, inputs, outputs, workspace, 47) != -1) return 1;
+    if (merlin_forward(&factor, inputs, outputs, workspace, 143) != -1) return 1;
     factor = -1;
-    if (merlin_forward(&factor, inputs, outputs, workspace, 48) != 7) return 2;
+    if (merlin_forward(&factor, inputs, outputs, workspace, 144) != 7) return 2;
     for (int i = 0; i < 4; ++i) if (out[i] != 0) return 3;
     factor = 3;
-    if (merlin_forward(&factor, inputs, outputs, workspace, 48) != 0) return 4;
+    if (merlin_forward(&factor, inputs, outputs, workspace, 144) != 0) return 4;
     for (int i = 0; i < 4; ++i) if (out[i] != (input[i] + 2) * factor + 2) return 5;
     return 0;
 }
@@ -206,7 +232,7 @@ int main(void) {{
                                                 {{-9, -18, -27, -36}}, {{-9, -18, -27, -36}}}};
     const void *inputs[] = {{early, late}};
     void *outputs[] = {{out[0], out[1], out[2], out[3], out[4]}};
-    _Alignas(16) unsigned char workspace[{driver.workspace_bytes}];
+    _Alignas(64) unsigned char workspace[{driver.workspace_bytes}];
     int status = 7;
     // A refused run changes no output.
     if (merlin_forward(&status, inputs, outputs, workspace, sizeof workspace) != 7 || memcmp(out, zero, sizeof out)) return 1;
@@ -248,7 +274,7 @@ int main(void) {{
     static const int32_t want[2][4] = {{{{1, 2, 3, 4}}, {{3, 4, 5, 6}}}};
     const void *inputs[] = {{x}};
     void *outputs[] = {{out[0], x}};
-    _Alignas(16) unsigned char workspace[{driver.workspace_bytes}];
+    _Alignas(64) unsigned char workspace[{driver.workspace_bytes}];
     // No call reads x after the first one, but the copy into the first output does.
     if (merlin_forward(NULL, inputs, outputs, workspace, sizeof workspace) != -1 || memcmp(x, want[0], 16)) return 1;
     outputs[1] = out[1];
