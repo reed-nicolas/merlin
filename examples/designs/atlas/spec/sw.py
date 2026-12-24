@@ -58,6 +58,14 @@ class AtlasTarget:
                        "sin": "VSIN", "cos": "VCOS", "transpose": "VTRPOSE_XLU"}
         self.wait_instructions = ("DELAY", "DMA_WAIT_ANY")  # DMA_WAIT_ANY waits only for the selected channel
 
+    def image_capacity(self):
+        cfg = self.cfg
+        # Even FP8 arguments reserve a full BF16 tile. The compiler checks its own VMEM layout.
+        return {
+            "slot_bytes": cfg.tile * cfg.tile * (RESULT["readout"]["bits"] // 8), "imem_bytes": cfg.imem_bytes,
+            "frame_bytes": cfg.frame_bytes, "frame_guard_bytes": cfg.frame_guard_bytes,
+        }
+
     def software(self, parameters):
         cfg = self.cfg
         return {
@@ -77,6 +85,7 @@ class AtlasTarget:
             },
             "mappings": {f"{dot.unit.lower()}_matmul": dot.mapping(self.tile, cfg.weight_slots) for dot in self.dot},
             "programming": {
+                "image_capacity": self.image_capacity(),
                 # A lane with a port of one of these types runs as one generated program, so its runs share no image.
                 "separate_port_types": ["i32"],
                 # The peak exponent of a tile has the exponent of the largest E4M3 binade already subtracted.
