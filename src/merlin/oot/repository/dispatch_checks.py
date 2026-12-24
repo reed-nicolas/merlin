@@ -290,8 +290,11 @@ def verify_grouped_program(source: str, host_graph: str, groups: Mapping[tuple[i
             "bindings": [{"index": index, "symbol": symbols[index]} for index in sorted(symbols)]}
 
 
-def verify_image_graph(source: str, selection: Mapping[tuple[int, ...], str], linked, *, design, dialects=()):
+def verify_image_graph(source: str, selection: Mapping[tuple[int, ...], str], linked, *, design, dialects=(),
+                       program=None):
     """Check that each linked call runs its canonical slice or host region with the source ports.
+
+    With ``program``, the one whose slices and host regions were compiled, the source has to be that whole module.
 
     Image and receipt integrity at execution remain with ``link_image_calls``.
     """
@@ -299,6 +302,8 @@ def verify_image_graph(source: str, selection: Mapping[tuple[int, ...], str], li
     from merlin.runtime.device_image import IMAGE, RECEIPT, RECEIPT_DIGEST, load_image
 
     placed = PlacedProgram(source, design, dialects=dialects)
+    if program is not None and not ir.same_typed_graph(placed.module, program.module):
+        raise ValueError("the placed source does not read back as the program that was compiled")
     graph, slices, hosts = placed.image_graph(selection)
     linked = Path(linked).resolve()
     actual = ir.parse(linked.read_text())

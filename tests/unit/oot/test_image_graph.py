@@ -240,7 +240,14 @@ def test_independent_image_keeps_ssa_identity_and_return_order(program, shared, 
     images = {name: compile_slice(tmp_path, name, text, design, b"x") for name, text in slices.items()}
     path = tmp_path / "linked.mlir"
     link_runtime_calls(ir.parse(graph), images, path, design=design)
-    verify_image_graph(source, SELECTION, path, design=design)
+    verify_image_graph(source, SELECTION, path, design=design, program=placed)
+    # The calls and the ports of a changed host region are the same, so only the whole module tells them apart.
+    changed = source.replace("arith.addf", "arith.mulf")
+    graphs = [program.image_graph(SELECTION) for program in (placed, PlacedProgram(changed, design))]
+    assert graphs[0][:2] == graphs[1][:2] and graphs[0][2] != graphs[1][2]
+    verify_image_graph(changed, SELECTION, path, design=design)
+    with raises(ValueError, contains="does not read back"):
+        verify_image_graph(changed, SELECTION, path, design=design, program=placed)
     linked = ir.parse(path.read_text())
     pair, host, single, ret = ir.entry_function(linked).body.block.ops
     assert host.operands[0] is pair.results[1] and ret.operands[1] is pair.results[0]
