@@ -69,6 +69,23 @@ def mark(members, outputs, group, name):
             region | ({"outputs": DenseArrayBase.from_list(i64, made)} if made else {}))
 
 
+def restate(copies):
+    """Give the marks of a part of a program, whose arguments have an order of their own, the order of its sources.
+
+    COPIES maps the operations of the program to those of the part. A region whose sources traded places in the program
+    gets no order, so it stays refused.
+    """
+    groups = {}
+    for op, copy in copies.items():
+        if isinstance(row := op.attributes.get(REGION), DictionaryAttr):
+            groups.setdefault(row.data.get("group"), []).append((op, copy))
+    for rows in groups.values():
+        before, after = (_order(computation(members, ())[0], members[0].parent_block()) for members in zip(*rows))
+        for op, copy in rows:
+            row = op.attributes[REGION].data
+            copy.attributes[REGION] = DictionaryAttr(row | {"sources": after if row.get("sources") == before else _NONE})
+
+
 def marked_outputs(members):
     """The values that the marks number as the outputs of their region, in order."""
     made = [(k, op.results[0]) for op in members if (outputs := op.attributes[REGION].data.get("outputs")) is not None

@@ -186,19 +186,13 @@ def test_a_transpose_that_moves_into_a_stored_weight_leaves_its_region_on_the_ho
     assert same(module, ir.parse(lowered.text), [image, weight], [image, np.ascontiguousarray(weight.T)])
 
 
-@pytest.mark.parametrize("ports", ["%a: T32x32, %b: T32x32", "%b: T32x32, %a: T32x32"], ids=["turned", "kept"])
-def test_a_section_with_a_part_of_a_region_stays_on_the_host(design, ports):
-    """A section takes its inputs in the order of first use, so a region that reads them in another order stays too."""
-    module = capture(MOVES.replace("%a: T32x32, %b: T32x32", ports))
-    found = partition(None, "op", text=ir.print_generic(module), name="moves")
+def test_a_section_with_a_part_of_a_region_stays_on_the_host(design):
+    found = partition(None, "op", text=ir.print_generic(capture()), name="moves")
     ops = sorted(index for section in found.sections for index in section.ops)
     for members in (ops, ops[:-1], ops[1:]):
         module, inputs, _, _ = found._extract(members)
         lowered = lower(module, design)
-        if members is ops:
-            assert moved(lowered) if ports.startswith("%b") else on_host(lowered, "another order")
-        else:
-            assert on_host(lowered, "")
+        assert moved(lowered) if members is ops else on_host(lowered, "")
         assert same(module, ir.parse(lowered.text), draws([found.value_type(ref).get_shape() for ref in inputs]))
 
 
@@ -255,17 +249,48 @@ MADE = MOVES.replace("%order =", "%room = tensor.empty() : T32x32\n" + "\n".join
           "dim(0) %a,", "dim(0) %first,")
 
 
+def trade_sources(module):
+    """Let the two marked operations that read the tiles read each other's tile."""
+    turned, both = (next(op for op in module.walk() if op.name == name)
+                    for name in ("linalg.transpose", "tensor.concat"))
+    both.operands[0], turned.operands[0] = turned.operands[0], both.operands[0]
+
+
 @pytest.mark.parametrize("text", [MOVES, MADE], ids=["arguments", "results"])
 def test_two_sources_that_trade_places_leave_their_region_on_the_host(design, text):
     """The digest numbers the elements by first use, so it stays the same."""
     module = capture(text)
     assert moved(lower(module, design))
-    turned, both = (next(op for op in module.walk() if op.name == name)
-                    for name in ("linalg.transpose", "tensor.concat"))
-    first, second = both.operands[0], turned.operands[0]
-    both.operands[0], turned.operands[0] = second, first
+    trade_sources(module)
     lowered = lower(module, design)
     assert on_host(lowered, "another order") and same(module, ir.parse(lowered.text), draws())
+
+
+@pytest.mark.parametrize("order", [("first", "second"), ("second", "first")], ids="-".join)
+@pytest.mark.parametrize("outside", [0, 1, 2])
+@pytest.mark.parametrize("trade", [False, True], ids=["kept", "traded"])
+def test_a_section_keeps_the_order_of_the_sources_of_its_program(design, order, outside, trade):
+    """A section numbers its arguments by first use. So the order is compared with the operations that make the sources.
+
+    The program makes the sources in ORDER, and the first ones OUTSIDE the section of the moves.
+    """
+    module = parsed(MADE)
+    block = module.body.block.first_op.body.block
+    early, late = (next(op for op in block.ops if op.results and op.results[0].name_hint == name) for name in order)
+    early.detach()
+    block.insert_op_before(early, late)
+    mark([op for op in block.ops if is_move(op)], block.last_op.operands, 0, "gather")
+    for op in block.ops:
+        op.attributes["prov.fqn"] = StringAttr(
+            "blocks.0.tiles" if op in (early, late)[:outside] else "blocks.1.moves")
+    if trade:
+        trade_sources(module)
+    found = partition(None, "block", text=ir.print_generic(module), name="moves")
+    assert len(found.sections) == (2 if outside else 1)
+    section = ir.parse(found.section_program(found.sections[-1])[0])
+    lowered = lower(section, design)
+    assert on_host(lowered, "another order") if trade else moved(lowered)
+    assert same(section, ir.parse(lowered.text), draws())
 
 
 def test_a_source_that_is_made_after_the_moves_is_refused(design):
