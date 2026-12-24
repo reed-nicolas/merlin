@@ -272,13 +272,18 @@ def mapping(design, name, result):
     declared = design.software.get("elementwise_mappings", {}).get(name)
     _require(declared is not None, "elementwise dispatch requires a declared elementwise mapping")
     arithmetic = design.numerics["elementwise"][declared["semantics"]]
+    digest = arithmetic.get("sha256")
+    if arithmetic["rounding"] == "function":
+        from merlin.compiler.interface.functions import function_sha256
+
+        digest = function_sha256(design, arithmetic)
     rows, columns = result.shape
     _require(columns == declared["columns"] and rows <= declared["max_rows"]
              and result.operation in arithmetic["operations"]
              and result.rounding == arithmetic["rounding"]
-             and getattr(result, "sha256", None) == arithmetic.get("sha256")
+             and getattr(result, "sha256", None) == digest
              and getattr(result, "nan", None) == arithmetic.get("nan")
-             and list(getattr(result, "exponent", None) or ()) == arithmetic.get("exponent", []),
+             and getattr(result, "reduction", None) == arithmetic.get("reduction"),
              "elementwise body exceeds the mapping's shape or numerical limits")
     if isinstance(result, Binary):
         _require(set(declared["instruction"]) == {"id"}, "binary lanes require a direct mapping")
@@ -335,25 +340,28 @@ def witness(design, name, operation, rows):
     if operation not in PREDICATES or "nan" in arithmetic:
         from xdsl.dialects import builtin
 
+        from merlin.compiler.interface.functions import emit_function
         from merlin.compiler.interface.unary import SOURCES, emit
 
-        typ = TensorType(SOURCES.get(operation, bf16), (rows, declared["columns"]))
+        columns, function = declared["columns"], arithmetic["rounding"] == "function"
+        # The width of the parameter of a lane function, if it has one.
+        cell = [bits for _, bits, _ in design.numerics["functions"][arithmetic["function"]]["arguments"][1:]] if function else []
+        typ = TensorType(SOURCES.get(operation, bf16), (rows, columns))
         inputs = [typ]
         if operation in BINARY and operation != "multiply":
-            inputs.append(TensorType(bf16, (declared["columns"],)) if operation == "add" else typ)
-        elif operation == "exponent_scaled_e4m3_rne":
+            inputs.append(TensorType(bf16, (columns,)) if operation == "add" else typ)
+        elif cell == [32]:
             inputs.append(TensorType(builtin.i32, (1, 1)))
         block = Block(arg_types=inputs)
         if operation in BINARY:
-            empty, compute = emit_binary(arithmetic, block.args[0], *(block.args[1:] or [0x3f90]))
+            ops = emit_binary(arithmetic, block.args[0], *(block.args[1:] or [0x3f90]))
+        elif function:
+            ops = emit_function(design, declared["semantics"], *block.args, *[127] * (cell == [8]))
         else:
             table = reference_table(arithmetic) if arithmetic["rounding"] == "table" else None
-            exponent = block.args[1] if len(block.args) > 1 else None
-            empty, compute = emit(block.args[0], operation, table=table, exponent=exponent, nan=arithmetic.get("nan"),
-                                  limits=arithmetic.get("exponent"),
-                                  scale_code=127 if operation == "scaled_e4m3_rne" else None)
-        result = compute.results[0]
-        block.add_ops([empty, compute, func.ReturnOp(result)])
+            ops = emit(block.args[0], operation, table=table, nan=arithmetic.get("nan"))
+        result = ops[-1].results[0]
+        block.add_ops([*ops, func.ReturnOp(result)])
         module = builtin.ModuleOp([], {outlined.UNITS: builtin.DictionaryAttr({
             design.name: builtin.StringAttr(design.sha256),
         })})

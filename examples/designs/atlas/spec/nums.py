@@ -4,9 +4,10 @@ from base64 import b64encode
 from dataclasses import dataclass
 from pathlib import Path
 
-from merlin.contracts import floating
+from merlin.contracts import floating, scalar, signed
 
 OPERAND, ACCUMULATOR = floating("fp8.e4m3.raw", 8), floating("bf16.raw", 16)
+EXPONENT = signed(32)
 
 # MXU0 admits normal operand exponents 1–15 and signed zeros, flushing subnormals. Field 15 reaches
 # ±448, and the E4M3FN NaN codes 0x7F and 0xFF stay outside. The multiplier decodes every nonzero
@@ -125,7 +126,45 @@ def _reference(name):
 # every NaN result, including negative NaNs, and preserve signed zeros.
 NAN = 0x7fc0
 
-# Portable names for the lane equations of relu_bf16 and VFP8PACK.
+def _pack(name, parameter, scale, **constants):
+    """VFP8PACK rounds a BF16 fraction to three bits, ties to even, and subtracts the biased scale.
+
+    A subnormal, NaN, or underflowing lane packs to zero, and any other excess to the largest finite code.
+    """
+    exponent, fraction = "(x >> 7 & 255)", "(x & 127)"
+    kept = f"(({fraction} | 128) >> 4)"
+    rounded = f"({kept} + ({fraction} >> 3 & (({fraction} & 7 | {kept} & 1) != 0)))"
+    packed = f"({exponent} - {scale} + ({rounded} == 16) + 7)"
+    zero = f"({exponent} == 0) | ({exponent} == 255) & ({fraction} != 0) | ({exponent} != 255) & ({packed} < 1)"
+    code = f"126 if {exponent} == 255 else min({packed} * 8 | {rounded} & 7, 126)"
+    return scalar(name, [("x", 16, False), parameter], [8, False], f"0 if {zero} else x >> 8 & 128 | ({code})", constants)
+
+
+def _exponent():
+    """floor(log2(|x|)), or the least i32 for a zero, infinite, or NaN lane, which no maximum takes."""
+    magnitude, field = "(x & 32767)", "(x >> 7 & 255)"
+    leading = f"{field} + 7"
+    for bit in range(7, 0, -1):  # a subnormal has its leading one below bit 7
+        leading = f"({bit} if {magnitude} < {1 << bit} else {leading})"
+    return scalar("exponent", [("x", 16, False)], [32, True],
+                  f"absent if ({field} == 255) | ({magnitude} == 0) else {leading} - 134", {"absent": -1 << 31})
+
+
+FUNCTIONS = {row["name"]: row for row in (
+    scalar("relu", [("x", 16, False)], [16, False], "0 if x >= 32768 else x"),
+    _pack("pack", ("code", 8, False), f"min(code, {E8M0_MAX_FINITE})"),
+    _pack("pack_scaled", ("exponent", 32, True), "(min(max(exponent, low), high) + 127)",
+          low=SCALE_EXPONENT_RANGE[0], high=SCALE_EXPONENT_RANGE[1]),
+    _exponent(),
+)}
+
+
+def _function(operation, function, output, **extra):
+    return {"format": "result", "rounding": "function", "operations": [operation], "function": function,
+            "output": output, **extra}
+
+
+# Portable names for the lane equations of the vector unit.
 ELEMENTWISE = {
     **{name: _reference(name) for name in TABLES},
     "peak": {"format": "result", "rounding": "exact", "operations": ["row_max_total_broadcast"]},
@@ -134,11 +173,10 @@ ELEMENTWISE = {
     "subtract": {"format": "result", "rounding": "truncate", "nan": NAN, "operations": ["subtract"]},
     "scale": {"format": "result", "rounding": "nearest_even", "nan": NAN, "operations": ["multiply"]},
     "bias": {"format": "result", "rounding": "truncate", "nan": NAN, "operations": ["add"]},
-    "relu": {"format": "result", "rounding": "nearest_even", "operations": ["clear_negative_bf16"]},
-    "pack_fp8": {"format": "result", "rounding": "nearest_even", "operations": ["scaled_e4m3_rne"]},
-    "peak_exponent": {"format": "result", "rounding": "exact", "operations": ["finite_peak_exponent"]},
-    "pack_scaled": {"format": "result", "rounding": "nearest_even", "exponent": list(SCALE_EXPONENT_RANGE),
-                    "operations": ["exponent_scaled_e4m3_rne"]},
+    "relu": _function("clear_negative_bf16", "relu", "result"),
+    "pack_fp8": _function("scaled_e4m3_rne", "pack", "operand"),
+    "peak_exponent": _function("finite_peak_exponent", "exponent", "exponent", reduction="maximum"),
+    "pack_scaled": _function("exponent_scaled_e4m3_rne", "pack_scaled", "operand"),
     "transpose": {"format": "operand", "rounding": "exact", "operations": ["transpose_e4m3"]},
 }
 
@@ -152,8 +190,9 @@ def numerics(tile):
     math = AtlasMath(tile)
     return {
         "schema": "merlin.design.nums", "target": "atlas",
-        "formats": {"operand": OPERAND, "partial_sum": ACCUMULATOR, "accumulator": ACCUMULATOR, "result": ACCUMULATOR},
-        "functions": {},
+        "formats": {"operand": OPERAND, "partial_sum": ACCUMULATOR, "accumulator": ACCUMULATOR, "result": ACCUMULATOR,
+                    "exponent": EXPONENT},
+        "functions": FUNCTIONS,
         "reductions": {
             "fp8_bf16_systolic": _reduction(
                 unsupported="FP8/BF16 matrix arithmetic is not implemented by the public integer reference."),
