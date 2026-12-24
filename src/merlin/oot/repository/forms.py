@@ -3,8 +3,8 @@
 A repository whose input is ``merlin_iface`` lists its forms under ``accepts`` in
 ``merlin-oot.json``. Merlin refuses to hand it a dispatch of any other form
 (:func:`merlin.oot.repository.hooks.admit_forms`), and the probe and ``merlin oot run`` draw
-programs of every listed form. A form is ``dispatch`` followed by the features it
-uses, in this order:
+programs of every listed form but ``dispatch_move``, which only a backend's own capture
+marks. A form is ``dispatch`` followed by the features it uses, in this order:
 
 =========  ===================================================================
 batched    the products are rank 3, with equal batch dimensions

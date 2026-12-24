@@ -230,7 +230,7 @@ def check_repository(repo: Path, design: Path | None = None, *, timeout_s: float
     ``design`` is a design directory or its ``spec/``, else ``$MERLIN_OOT_DESIGN``; without one, or
     when it forbids nothing, nothing is checked."""
     from merlin.oot.grading.input import compile_case
-    from merlin.oot.grading.probe import PROGRAMS, _jail, _run, draw, eval_seed
+    from merlin.oot.grading.probe import PROGRAMS, _jail, _run, draw, eval_seed, kinds_for
     from merlin.oot.repository import forms
     from merlin.oot.repository.composition import resolve
     from merlin.oot.repository.manifest import ManifestError
@@ -246,7 +246,7 @@ def check_repository(repo: Path, design: Path | None = None, *, timeout_s: float
     rules = f"the {len(policy.rules)} instruction(s) the {policy.target} ISA forbids (compiler_use)"
     if manifest.build:
         return [("warning", CODE, f"not checked against {rules}: the compiler has a build step; the probe builds it")]
-    kinds = tuple(k for k in manifest.accepts if k in PROGRAMS or forms.is_form(k))
+    kinds = tuple(k for k in kinds_for(None, manifest) if k in PROGRAMS or forms.is_form(k))
     if not kinds:
         return []
     programs = draw(len(kinds), eval_seed(None), kinds=kinds, max_dim=max_dim, unit=manifest.target,
