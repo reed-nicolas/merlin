@@ -46,6 +46,45 @@ def test_every_contraction_a_unit_admits_is_dispatched_and_the_program_is_bit_ex
         assert result.record["phases"][0] == "intake" and result.record["phases"][-1] == "check"
 
 
+@pytest.mark.parametrize("change", ["none", "attribute", "operands", "order"])
+def test_the_final_check_runs_the_prepared_module_only_while_it_prints_as_its_text(monkeypatch, change):
+    """Without the comparison each of the three changes reaches the check.
+
+    A text that spells a name in another way, as ``"prov\\2Eint8_conversion"`` in test_normalize.py, is read again too.
+    """
+    from xdsl.dialects.builtin import UnitAttr
+
+    from merlin.compiler import normalize, pipeline
+
+    kept, original = [], normalize.normalize
+
+    def changed(prepared, **options):
+        result = original(prepared, **options)
+        kept.append(prepared)
+        ops = list(ir.entry_function(prepared.module).body.block.ops)
+        if change == "attribute":
+            ops[0].attributes["planted"] = UnitAttr()
+        elif change == "operands":
+            op = next(op for op in ops if len(set(op.operands)) > 1)
+            op.operands = list(reversed(op.operands))
+        elif change == "order":
+            first = next(op for op in ops[:-2] if op.results[0] not in op.next_op.operands)
+            second = first.next_op
+            first.detach()
+            second.parent.insert_op_after(first, second)
+        return result
+
+    monkeypatch.setattr(normalize, "normalize", changed)
+    ran, run = [], pipeline._run
+    monkeypatch.setattr(pipeline, "_run", lambda program, *rest, **more: ran.append(program) or run(program, *rest, **more))
+    assert lower(FIXTURES / "int8", [GEMMINI])[0].record["check"]["final"]["ok"]
+    prepared, = kept
+    if change == "none":  # The run of the check does not write to the module.
+        assert ran[0] is prepared.module and ir.print_generic(prepared.module) == prepared.prepared_text
+    else:
+        assert ran[0] is not prepared.module and ir.print_generic(ran[0]) == prepared.prepared_text
+
+
 def test_stored_operands_are_resident_and_activation_products_are_not():
     (result,) = lower(FIXTURES / "attention-int8", [GEMMINI], check_level="none")
     resident = [list(op.attributes["resident"].get_values()) for op in _dispatches(result.text)]
