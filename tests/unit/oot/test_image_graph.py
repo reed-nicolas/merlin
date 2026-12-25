@@ -99,6 +99,7 @@ def test_equal_tiles_of_another_design_share_a_definition_and_an_image_slice(tar
                           tile_recipe=reference_recipe(design, mapping)).text
     placed = PlacedProgram(text, design)
     assert len(placed.dispatches) == 2 and len({row.function for row in placed.dispatches}) == 1
+    assert placed.connected_groups(lambda rows: True) == []  # No value connects the two products.
 
     graph, slices, hosts = placed.image_graph({(0,): "first", (1,): "second"})
     calls = [op for op in ir.entry_function(ir.parse(graph)).body.block.ops if isinstance(op, func.CallOp)]
@@ -198,6 +199,66 @@ def test_image_graph_slices_groups_and_singletons_and_outlines_host_spans(progra
     ):
         with raises(ValueError, contains=message):
             placed.image_graph(selection)
+
+
+def test_connected_groups_are_the_whole_runs_that_the_backend_admits(program):
+    design, source = program
+    placed = PlacedProgram(source, design)
+    assert placed.connected_groups(lambda rows: True) == list(SELECTION)
+    assert placed.connected_groups(lambda rows: len(rows) == 1) == [(2,)]
+
+    module = ir.parse(source)
+    block = ir.entry_function(module).body.block
+    first, second, *_ = block.ops
+    second.operands = [block.args[0]]
+    block.last_op.operands = [*block.last_op.operands, first.results[0]]
+    ir.entry_function(module).update_function_type()
+    apart = PlacedProgram(ir.print_generic(module), design)
+    assert apart.connected_groups(lambda rows: True) == [(2,)]
+
+
+def test_connected_groups_take_two_products_of_another_design_that_a_scaled_result_connects():
+    codes, sums = "tensor<16x16xi8>", "tensor<16x16xi32>"
+    product = """
+      %{0} = linalg.generic {{indexing_maps = [affine_map<(m,n,k) -> (m,k)>, affine_map<(m,n,k) -> (k,n)>,
+          affine_map<(m,n,k) -> (m,n)>], iterator_types = ["parallel", "parallel", "reduction"]}}
+          ins(%{1}, %{2} : {3}, {3}) outs(%zeros : {4}) {{
+      ^bb0(%l: i8, %r: i8, %sum: i32):
+        %ll = arith.extsi %l : i8 to i32
+        %rr = arith.extsi %r : i8 to i32
+        %p = arith.muli %ll, %rr : i32
+        %s = arith.addi %sum, %p : i32
+        linalg.yield %s : i32
+      }} -> {4}
+      %{0}_empty = tensor.empty() : {3}
+      %{0}_codes = linalg.generic {{indexing_maps = [affine_map<(m,n) -> (m,n)>, affine_map<(m,n) -> (m,n)>],
+          iterator_types = ["parallel", "parallel"]}} ins(%{0} : {4}) outs(%{0}_empty : {3}) {{
+      ^bb0(%x: i32, %old: i8):
+        %half = arith.constant 0.5 : f32
+        %low = arith.constant -128.0 : f32
+        %high = arith.constant 127.0 : f32
+        %f = arith.sitofp %x : i32 to f32
+        %scaled = arith.mulf %f, %half : f32
+        %even = math.roundeven %scaled : f32
+        %above = arith.maximumf %even, %low : f32
+        %within = arith.minimumf %above, %high : f32
+        %code = arith.fptosi %within : f32 to i8
+        linalg.yield %code : i8
+      }} -> {3}"""
+    source = f"""func.func @forward(%a: {codes}, %b: {codes}, %c: {codes}) -> {codes} {{
+      %zero = arith.constant 0 : i32
+      %empty = tensor.empty() : {sums}
+      %zeros = linalg.fill ins(%zero : i32) outs(%empty : {sums}) -> {sums}
+      {product.format("first", "a", "b", codes, sums)}
+      {product.format("second", "first_codes", "c", codes, sums)}
+      return %second_codes : {codes}
+    }}"""
+    design = load_design(ATLAS.parents[1] / "gemmini/spec")
+    placed = PlacedProgram(lower_prepared(FrontendProgram.from_prepared_ir("forward", source), [design]).text, design)
+    selection = placed.connected_groups(lambda rows: True)
+    assert selection == [(0, 1)] and placed.connected_groups(lambda rows: len(rows) == 1) == []
+    graph, slices, hosts = placed.image_graph(dict.fromkeys(selection, "pair"))
+    assert outlined.verify(ir.parse(slices["pair"]), [design])["dispatches"] == {"gemmini": 2} and not hosts
 
 
 @pytest.mark.parametrize("reads", [True, False])

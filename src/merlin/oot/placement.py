@@ -80,6 +80,31 @@ class PlacedProgram:
         self._bound.update(checked.indices)
         return checked
 
+    def connected_groups(self, admits) -> list[tuple[int, ...]]:
+        """Return the groups that ``placement.connected_groups`` asks for, as a selection for ``image_graph``.
+
+        A group is a whole run of adjacent calls of one unit whose values connect them, or a call that stands alone.
+        ADMITS tells whether the backend can hold such calls in one image. A run that it refuses is left out, and the
+        backend cuts it.
+        """
+        runs = []
+        for index, row in enumerate(self.dispatches):
+            before = self.dispatches[index - 1]
+            if runs and row.call.prev_op is before.call and row.unit == before.unit:
+                runs[-1].append(index)
+            else:
+                runs.append([index])
+        groups = []
+        for run in runs:
+            try:
+                if len(run) > 1:
+                    program.group(self.schedule, run)
+            except ValueError:
+                continue
+            if admits([self.dispatches[index] for index in run]):
+                groups.append(tuple(run))
+        return groups
+
     @staticmethod
     def image_ports(rows):
         """Return external operands, each once, and escaping results in the unit's image ABI order."""
