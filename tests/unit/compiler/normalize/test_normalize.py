@@ -32,11 +32,10 @@ def _pointwise(result, source, op, prov, *, out="%e", in_map=ID, attrs=""):
 
 def _program(body: str, args: str, results: str, kinds: list[str]):
     text = f"func.func @main({args}) -> ({results}) {{{body}\n}}\n"
-    module = ir.parse(text)
-    prepared_text = ir.print_generic(module)
+    prepared_text = ir.print_generic(ir.parse(text))
     arguments = [SimpleNamespace(index=i, name=f"a{i}", kind=k) for i, k in enumerate(kinds)]
     return SimpleNamespace(name="main", prepared_text=prepared_text, prepared_sha256="",
-                           program=SimpleNamespace(arguments=arguments))
+                           module=ir.parse(prepared_text), program=SimpleNamespace(arguments=arguments))
 
 
 def _same_values(prepared, normalized, arguments):
@@ -49,6 +48,15 @@ def _ops(normalized, name):
     return [op for op in ir.entry_function(normalized.module).body.block.ops if op.name == name]
 
 
+def test_a_module_that_changed_after_prepare_does_not_reach_normalize():
+    body = "\n  %c = arith.subf %x, %y : tensor<4xf32>\n  return %c : tensor<4xf32>"
+    prepared = _program(body, "%x: tensor<4xf32>, %y: tensor<4xf32>", "tensor<4xf32>", ["input", "input"])
+    text = normalize(prepared).text
+    op = ir.entry_function(prepared.module).body.block.first_op
+    op.operands = list(reversed(op.operands))
+    assert normalize(prepared).text == text
+
+
 def test_identity_reshapes_and_whole_slices_fold():
     body = """
   %a = tensor.expand_shape %x [[0, 1], [2]] output_shape [2, 2, 4] : tensor<4x4xf32> into tensor<2x2x4xf32>
@@ -57,6 +65,7 @@ def test_identity_reshapes_and_whole_slices_fold():
     prepared = _program(body + "\n  return %c : tensor<4x4xf32>", "%x: tensor<4x4xf32>", "tensor<4x4xf32>", ["input"])
     normalized = normalize(prepared)
     assert normalized.rewrites["canonicalize"] == 5  # two folds and three unread reshapes/slices
+    assert ir.print_generic(prepared.module) == prepared.prepared_text
     assert not list(ir.entry_function(normalized.module).body.block.ops)[:-1]
 
 

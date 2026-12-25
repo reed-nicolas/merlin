@@ -33,6 +33,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from merlin.compiler.frontend import ir
+from merlin.compiler.frontend.prepare import prepared_module
 from merlin.compiler.normalize.canonical import canonicalize, eliminate_dead
 from merlin.compiler.normalize.cse import eliminate_common
 from merlin.compiler.normalize.fusion import fuse_pointwise
@@ -66,7 +67,7 @@ class Normalized:
 
 def normalize(prepared: Any, *, trace_origins=False, elementwise_designs=(), supports_region=None) -> Normalized:
     """Normalize a prepared program; ``prepared`` and its module are not modified."""
-    module = ir.parse(prepared.prepared_text, dialects=getattr(prepared, "dialects", ()))
+    module = prepared_module(prepared).clone()
     function = ir.entry_function(module)
     arguments = prepared.program.arguments if prepared.program is not None else ()
     kinds = {a.index: a.kind for a in arguments}
