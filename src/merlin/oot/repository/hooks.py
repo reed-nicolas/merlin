@@ -804,7 +804,7 @@ def lower(repo: Path, bundle: Path, designs: list[Any], out: Path, *, check_leve
         from merlin.compiler.frontend import ir
         from merlin.oot.repository.forms import forms_of
 
-        module = ir.parse(result.text, dialects=dialects)
+        module = ir.parse(result.text, dialects=dialects) if result.module is None else result.module
         rows = forms_of(module)
         census: dict[str, int] = {}
         for row in rows:
