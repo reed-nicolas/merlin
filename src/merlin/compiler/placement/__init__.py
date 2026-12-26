@@ -16,7 +16,9 @@ The choice among legal alternatives is the plan's (``merlin.plan``, ``placement`
      "prefer": "largest",             # or "smallest": how many operations a dispatch absorbs
      "shared_operands": false,        # merge two bare products that retain one operand
      "bound_tiles": "device",        # select "host" to use verified host bodies by default
-     "connected_groups": false,       # one device call for each connected run between host operations
+     "images": {"members": "adjacent",  # or "connected": which calls between two host operations share one device call
+                "own_image": ["separate_port_types", "moves"],  # calls that share it only with their own kind
+                "capacity": "image_capacity"},                  # the frame that its ports fit, as the design declares it
      "sites": {"matmul_7": "host", "matmul_9": {"unit": "unit_a", "variant": 0}}}
 
 A plan can only choose from the menu; any other choice is refused. Float contractions are
@@ -34,7 +36,9 @@ HOST = "host"
 PREFERENCES = ("largest", "smallest")
 TRIAL_PRIORITIES = ("round_robin", "device_first")
 PLACEMENT_KEYS = {"units", "prefer", "shared_operands", "sites", "automatic", "bound_tiles", "conditional", "loops", "tensor_loops",
-                  "connected_groups"}
+                  "images"}
+IMAGE_MEMBERS = ("connected", "adjacent")
+OWN_IMAGES = ("separate_port_types", "moves")
 
 
 class PlacementError(ValueError):
@@ -112,8 +116,16 @@ def _validate(plan: dict[str, Any], units: list[str]) -> dict[str, Any]:
         raise PlacementError(f"prefer must be one of {PREFERENCES}")
     if type(plan.get("shared_operands", False)) is not bool:
         raise PlacementError("shared_operands is true or false")
-    if any(type(plan.get(key, False)) is not bool for key in ("conditional", "loops", "tensor_loops", "connected_groups")):
-        raise PlacementError("conditional, loops, tensor_loops and connected_groups are true or false")
+    if any(type(plan.get(key, False)) is not bool for key in ("conditional", "loops", "tensor_loops")):
+        raise PlacementError("conditional, loops and tensor_loops are true or false")
+    images = plan.get("images")
+    if images is not None and (not isinstance(images, dict) or set(images) - {"members", "own_image", "capacity"}
+                               or images.get("members") not in IMAGE_MEMBERS
+                               or not isinstance(images.get("own_image", []), list)
+                               or any(kind not in OWN_IMAGES for kind in images.get("own_image", []))
+                               or images.get("capacity", "image_capacity") != "image_capacity"):
+        raise PlacementError(f"images takes members, one of {IMAGE_MEMBERS}, own_image, a list from {OWN_IMAGES}, and "
+                             "capacity, which is image_capacity")
     if not isinstance(plan.get("sites", {}), dict):
         raise PlacementError("sites maps a site name to 'host' or {unit, variant}")
     bound_tiles = plan.get("bound_tiles", "device")

@@ -4,6 +4,7 @@ from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict
 from itertools import pairwise
+from math import prod
 
 from xdsl.dialects import builtin, func
 from xdsl.ir import Block, Region
@@ -30,6 +31,7 @@ class PlacedProgram:
         self.module = source.clone() if isinstance(source, builtin.ModuleOp) else ir.parse(source, dialects=dialects)
         designs = [design] if isinstance(design, Design) else design
         outlined.verify(self.module, designs)
+        self._programming = {design.name: design.software.get("programming", {}) for design in designs}
         self.schedule = (program.build(self.module, verified=True) if schedule is None
                          else program.read(schedule, self.module, verified=True))
         self.dispatches = tuple(outlined.dispatches(self.module))
@@ -80,30 +82,56 @@ class PlacedProgram:
         self._bound.update(checked.indices)
         return checked
 
-    def connected_groups(self, admits) -> list[tuple[int, ...]]:
-        """Return the groups that ``placement.connected_groups`` asks for, as a selection for ``image_graph``.
+    def image_groups(self, images, admits) -> list[tuple[int, ...]]:
+        """Return the groups that the policy's ``placement.images`` asks for, as a selection for ``image_graph``.
 
-        A group is a whole run of adjacent calls of one unit whose values connect them, or a call that stands alone.
-        ADMITS tells whether the backend can hold such calls in one image. A run that it refuses is left out, and the
-        backend cuts it.
+        A group is a whole run of adjacent calls of one unit, which ends where a call has an image of its own kind. A run
+        that the policy wants connected and is not, whose ports exceed the declared frame, or that ADMITS refuses for the
+        backend is left out, and the backend cuts it.
         """
-        runs = []
+        own = images.get("own_image", ())
+        moves = {row.call for row in self.dispatches if row.is_move}
+
+        def kind(row):
+            readers = {row.call} if row.is_move else {use.operation for value in row.call.results for use in value.uses}
+            if "moves" in own and len(readers) == 1 and readers <= moves:
+                return row.unit, *readers  # A move shares its image with the calls that only it reads.
+            if "separate_port_types" in own and any(str(value.type.element_type) in self._declared(row, "separate_port_types")
+                                                    for value in (*row.call.operands, *row.call.results)):
+                return row.unit, row.mapping
+            return row.unit, None
+
+        runs, last = [], None
         for index, row in enumerate(self.dispatches):
-            before = self.dispatches[index - 1]
-            if runs and row.call.prev_op is before.call and row.unit == before.unit:
+            before, last = last, kind(row)
+            if runs and row.call.prev_op is self.dispatches[index - 1].call and last == before:
                 runs[-1].append(index)
             else:
                 runs.append([index])
         groups = []
         for run in runs:
+            rows = [self.dispatches[index] for index in run]
             try:
-                if len(run) > 1:
+                if images["members"] == "connected" and len(run) > 1:
                     program.group(self.schedule, run)
             except ValueError:
                 continue
-            if admits([self.dispatches[index] for index in run]):
+            if ("capacity" not in images or self._fits(rows, self._declared(rows[0], images["capacity"]))) and admits(rows):
                 groups.append(tuple(run))
         return groups
+
+    def _declared(self, row, name):
+        """What the design of ROW's unit declares under ``programming``."""
+        if name not in (declared := self._programming[row.unit]):
+            raise ValueError(f"the placement policy needs {name} from the design of {row.unit}")
+        return declared[name]
+
+    def _fits(self, rows, capacity):
+        """Whether the ports of an image fit the declared frame beside its guard. Each port takes whole slots."""
+        inputs, outputs = self.image_ports(rows)
+        sizes = (prod(value.type.get_shape()) * value.type.element_type.bitwidth // 8 for value in (*inputs, *outputs))
+        slots = sum(-(-size // capacity["slot_bytes"]) for size in sizes)
+        return slots * capacity["slot_bytes"] + capacity["frame_guard_bytes"] <= capacity["frame_bytes"]
 
     @staticmethod
     def image_ports(rows):

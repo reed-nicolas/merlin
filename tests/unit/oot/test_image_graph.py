@@ -1,22 +1,27 @@
 from dataclasses import replace
+from itertools import chain
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
-from xdsl.dialects import arith, builtin, func, scf
+from xdsl.dialects import arith, builtin, func, scf, tensor
 from xdsl.ir import Block
 
 from tests.assertions import raises
 
 from merlin.common.digest import sha256_bytes
+from merlin.compiler.discovery.moves import mark
 from merlin.compiler.frontend import FrontendProgram, ir
 from merlin.compiler.interface.elementwise import witness
+from merlin.compiler.interface.functions import emit_function
 from merlin.compiler.interface.tiles import PINS, SOURCE, TILE, reference_recipe, tile_op, tile_program
 from merlin.compiler.pipeline import lower_prepared
-from merlin.compiler.placement import outlined
+from merlin.compiler.placement import PlacementError, outlined, place
 from merlin.contracts import load_design
 from merlin.contracts.machine import isa_digest
 from merlin.oot.placement import PlacedProgram
+from merlin.oot.repository import forms
 from merlin.oot.repository.dispatch_checks import verify_image_graph
 from merlin.runtime.device_image import link_image_calls, link_runtime_calls
 
@@ -99,7 +104,11 @@ def test_equal_tiles_of_another_design_share_a_definition_and_an_image_slice(tar
                           tile_recipe=reference_recipe(design, mapping)).text
     placed = PlacedProgram(text, design)
     assert len(placed.dispatches) == 2 and len({row.function for row in placed.dispatches}) == 1
-    assert placed.connected_groups(lambda rows: True) == []  # No value connects the two products.
+    # No value connects the two products.
+    assert placed.image_groups({"members": "connected"}, lambda rows: True) == []
+    assert placed.image_groups({"members": "adjacent"}, lambda rows: True) == [(0, 1)]
+    with raises(ValueError, contains=f"needs image_capacity from the design of {design.name}"):
+        placed.image_groups({"members": "adjacent", "capacity": "image_capacity"}, lambda rows: True)
 
     graph, slices, hosts = placed.image_graph({(0,): "first", (1,): "second"})
     calls = [op for op in ir.entry_function(ir.parse(graph)).body.block.ops if isinstance(op, func.CallOp)]
@@ -201,11 +210,12 @@ def test_image_graph_slices_groups_and_singletons_and_outlines_host_spans(progra
             placed.image_graph(selection)
 
 
-def test_connected_groups_are_the_whole_runs_that_the_backend_admits(program):
+def test_image_groups_are_the_whole_runs_that_the_policy_and_the_backend_admit(program):
     design, source = program
-    placed = PlacedProgram(source, design)
-    assert placed.connected_groups(lambda rows: True) == list(SELECTION)
-    assert placed.connected_groups(lambda rows: len(rows) == 1) == [(2,)]
+    placed, connected, adjacent = PlacedProgram(source, design), {"members": "connected"}, {"members": "adjacent"}
+    for images in connected, adjacent:
+        assert placed.image_groups(images, lambda rows: True) == list(SELECTION)
+        assert placed.image_groups(images, lambda rows: len(rows) == 1) == [(2,)]
 
     module = ir.parse(source)
     block = ir.entry_function(module).body.block
@@ -214,10 +224,54 @@ def test_connected_groups_are_the_whole_runs_that_the_backend_admits(program):
     block.last_op.operands = [*block.last_op.operands, first.results[0]]
     ir.entry_function(module).update_function_type()
     apart = PlacedProgram(ir.print_generic(module), design)
-    assert apart.connected_groups(lambda rows: True) == [(2,)]
+    assert apart.image_groups(connected, lambda rows: True) == [(2,)]
+    assert apart.image_groups(adjacent, lambda rows: True) == list(SELECTION)
+
+    # The pair has three ports, one input that both calls read and two results.
+    for slots, groups in (3, list(SELECTION)), (2, [(2,)]):
+        small = load_design(ATLAS)
+        capacity = small.software["programming"]["image_capacity"]
+        capacity["frame_bytes"] = slots * capacity["slot_bytes"] + capacity["frame_guard_bytes"]
+        outlined.stamp(module, {small.name: small.sha256})
+        framed = PlacedProgram(ir.print_generic(module), small)
+        assert framed.image_groups({**adjacent, "capacity": "image_capacity"}, lambda rows: True) == groups
 
 
-def test_connected_groups_take_two_products_of_another_design_that_a_scaled_result_connects():
+@pytest.mark.parametrize("images", [{}, {"members": "any"}, {"members": "adjacent", "own_image": ["rows"]},
+                                    {"members": "adjacent", "capacity": "bytes"}, {"members": "adjacent", "loops": True}])
+def test_a_policy_with_unknown_image_rules_is_refused(images):
+    with raises(PlacementError, contains="images takes members"):
+        place("", [load_design(ATLAS)], {"images": images})
+
+
+def test_image_groups_part_the_calls_that_the_policy_gives_images_of_their_own():
+    """Two exponents run as one kind, and a move takes the packs that only it reads."""
+    design = load_design(ATLAS)
+    tile = builtin.TensorType(builtin.bf16, (32, 32))
+    body = func.FuncOp("forward", ([tile] * 2, []))
+    x, y = body.args
+    lanes = [emit_function(design, name, value, *parameter) for name, value, *parameter in
+             [("relu", x), ("peak_exponent", x), ("peak_exponent", y), ("pack_fp8", x, 127), ("pack_fp8", y, 127)]]
+    relu, *peaks, first, second = (lane[-1].results[0] for lane in lanes)
+    joined = tensor.ConcatOp([first, second], builtin.IntegerAttr(0, 64), builtin.TensorType(first.type.element_type, (64, 32)))
+    turned = tensor.ExtractSliceOp(joined, [16, 0], [32, 32], [1, 1], first.type)
+    body.body.block.add_ops([*chain.from_iterable(lanes), joined, turned, func.ReturnOp(relu, *peaks, turned.results[0])])
+    mark([joined, turned], turned.results, 0, "gather")
+    body.update_function_type()
+    capability = SimpleNamespace(accepts=("dispatch_move", "dispatch_elementwise"), dispatch_schedules=())
+    lowered = lower_prepared(FrontendProgram.from_prepared_ir("forward", ir.print_generic(builtin.ModuleOp([body]))), [design],
+                             {"schema": "merlin.plan", "placement": {"automatic": {}}}, outlined=True,
+                             supports_region=lambda region: forms.supports_region(capability, region))
+    placed = PlacedProgram(lowered.text, design)
+    assert [row.mapping for row in placed.dispatches] == ["relu", *["peak_exponent"] * 2, *["pack_fp8"] * 2, "gather"]
+    for own, groups in {(): [range(6)], ("moves",): [range(3), range(3, 6)],
+                        ("separate_port_types",): [range(1), range(1, 3), range(3, 6)],
+                        ("separate_port_types", "moves"): [range(1), range(1, 3), range(3, 6)]}.items():
+        images = {"members": "adjacent", "own_image": list(own)}
+        assert placed.image_groups(images, lambda rows: True) == [*map(tuple, groups)]
+
+
+def test_image_groups_take_two_products_of_another_design_that_a_scaled_result_connects():
     codes, sums = "tensor<16x16xi8>", "tensor<16x16xi32>"
     product = """
       %{0} = linalg.generic {{indexing_maps = [affine_map<(m,n,k) -> (m,k)>, affine_map<(m,n,k) -> (k,n)>,
@@ -255,8 +309,9 @@ def test_connected_groups_take_two_products_of_another_design_that_a_scaled_resu
     }}"""
     design = load_design(ATLAS.parents[1] / "gemmini/spec")
     placed = PlacedProgram(lower_prepared(FrontendProgram.from_prepared_ir("forward", source), [design]).text, design)
-    selection = placed.connected_groups(lambda rows: True)
-    assert selection == [(0, 1)] and placed.connected_groups(lambda rows: len(rows) == 1) == []
+    connected = {"members": "connected"}
+    selection = placed.image_groups(connected, lambda rows: True)
+    assert selection == [(0, 1)] and placed.image_groups(connected, lambda rows: len(rows) == 1) == []
     graph, slices, hosts = placed.image_graph(dict.fromkeys(selection, "pair"))
     assert outlined.verify(ir.parse(slices["pair"]), [design])["dispatches"] == {"gemmini": 2} and not hosts
 
