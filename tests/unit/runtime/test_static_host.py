@@ -114,6 +114,31 @@ int main(void) {{
     subprocess.run([binary], check=True)
 
 
+def test_a_slot_that_a_device_reads_in_place_is_not_given_away_before():
+    """The device has the address of "a" in its program. Two host steps write other slots before it runs."""
+    def driver(reads):
+        graph = link_regions([
+            dict(target="host", inputs=["input"], outputs=["a"]),
+            dict(target="host", inputs=["input"], outputs=["b"]),
+            dict(target="host", inputs=["b"], outputs=["c"]),
+            dict(target="device", inputs=[*reads, "c"], outputs=["d"]),
+            dict(target="host", inputs=["d"], outputs=["e"]),
+            dict(target="host", inputs=["e"], outputs=["result"]),
+        ], ["result"], lambda _: None, inputs=["input"])
+        types = {slot: Param(slot, "i32", (16,)) for slot in ("input", *"abcde", "result")}
+        native = [Param("source", "i32", (16,)), Param("out", "i32", (16,), output=True)]
+        return static_driver(graph, inputs=["input"], returns=["result"], types=types,
+                             entries=[("device" if step.target == "device" else "host", None if step.target == "device" else native)
+                                      for step in graph.steps])
+
+    offsets = driver(["a"]).offsets
+    assert len({offsets[slot] for slot in "abc"}) == 3 and offsets["d"] not in (offsets["a"], offsets["c"])
+    # Behind the device another slot can have the place. A step that does not name what it reads would lose it too early.
+    assert offsets["e"] in (offsets["a"], offsets["b"], offsets["c"])
+    early = driver([]).offsets
+    assert early["a"] in (early["b"], early["c"])
+
+
 def test_static_driver_executes_native_and_callback_regions(tmp_path):
     cc = shutil.which("cc")
     if cc is None:
@@ -130,7 +155,7 @@ def test_static_driver_executes_native_and_callback_regions(tmp_path):
                            entries=[("add_two", native), ("device_call", None), ("add_two", native)])
     # Only two 16-byte values are live at once. The last host result can reuse the first one's storage.
     # The two pointers of the callback follow them.
-    assert driver.workspace_bytes == 32 + 2 * 8
+    assert driver.workspace_bytes == 32 + 2 * 8 and driver.offsets == {"a": 0, "b": 16, "result": 0}
     source = tmp_path / "mixed.c"
     source.write_text(driver.source + """
 void add_two(const int32_t *input, int32_t *out) {

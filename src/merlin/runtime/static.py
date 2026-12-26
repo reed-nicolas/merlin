@@ -16,6 +16,7 @@ _FILL_LIST = """static void merlin_list(void **list, const uint32_t *table, size
 class StaticDriver:
     source: str
     workspace_bytes: int
+    offsets: dict  # The first byte in the workspace of each slot there. Slots whose lives do not overlap can share it.
 
 
 def static_driver(graph, *, inputs, returns, types, entries, host_temporaries=None, pointer_lists=False,
@@ -45,7 +46,7 @@ def static_driver(graph, *, inputs, returns, types, entries, host_temporaries=No
     declarations, calls = [], []
     empty, list_length, has_callbacks = None, 0, False
     first = max((i for i, (_, native) in enumerate(entries) if native is None), default=-1) + 1
-    placed, overlaps = {}, []
+    placed, overlaps, offsets = {}, [], {}
     for i, step in enumerate(graph.steps[first:] if results_in_place else (), first):
         for slot in step.outputs:
             if returns.count(slot) == 1 and types[slot].nbytes:
@@ -79,7 +80,7 @@ def static_driver(graph, *, inputs, returns, types, entries, host_temporaries=No
             else:
                 free.remove(block)
             frames[slot] = block
-            slots[slot] = block[0]
+            slots[slot] = offsets[slot] = block[0]
         table = [slots[slot] for slot in (*step.inputs, *step.outputs)]
         if table and (native is None or pointer_lists):
             list_length = max(list_length, len(table))
@@ -154,4 +155,4 @@ def static_driver(graph, *, inputs, returns, types, entries, host_temporaries=No
     lines.extend(f"  memmove(outputs[{i}], {pointer(slot)}, {types[slot].nbytes}u);"
                  for i, slot in enumerate(returns) if slot not in placed)
     lines.extend(["  return 0;", "}", ""])
-    return StaticDriver("\n".join(lines), workspace_bytes)
+    return StaticDriver("\n".join(lines), workspace_bytes, offsets)
