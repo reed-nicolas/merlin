@@ -801,9 +801,11 @@ def lower(repo: Path, bundle: Path, designs: list[Any], out: Path, *, check_leve
         paths[design.name] = str(directory.resolve())
     programs = {}
     for result in lowered:
+        from merlin.compiler.frontend import ir
         from merlin.oot.repository.forms import forms_of
 
-        rows = forms_of(result.text, dialects=dialects)
+        module = ir.parse(result.text, dialects=dialects) if result.module is None else result.module
+        rows = forms_of(module)
         census: dict[str, int] = {}
         for row in rows:
             census[row["form"]] = census.get(row["form"], 0) + 1
@@ -814,8 +816,7 @@ def lower(repo: Path, bundle: Path, designs: list[Any], out: Path, *, check_leve
         if manifest.outlined_dispatches:
             from merlin.oot.placement import PlacedProgram
 
-            placed = PlacedProgram(result.text, designs, dialects=dialects,
-                                   schedule=result.program_schedule.text)
+            placed = PlacedProgram(module, designs, schedule=result.program_schedule.text)
             driver_context["dispatches"] = placed.contracts()
             driver_context["program_schedule"] = placed.schedule.record()
         (directory / "context.json").write_text(json.dumps(driver_context, indent=1) + "\n")
