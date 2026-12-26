@@ -46,6 +46,29 @@ def test_every_contraction_a_unit_admits_is_dispatched_and_the_program_is_bit_ex
         assert result.record["phases"][0] == "intake" and result.record["phases"][-1] == "check"
 
 
+@pytest.mark.parametrize("changed", [False, True])
+def test_the_final_check_runs_the_prepared_module_only_while_it_prints_as_its_text(monkeypatch, changed):
+    from merlin.compiler import normalize, pipeline
+
+    kept, original = [], normalize.normalize
+
+    def edited(prepared, **options):
+        result = original(prepared, **options)
+        kept.append(prepared)
+        if changed:
+            op = next(op for op in ir.entry_function(prepared.module).body.block.ops if len(set(op.operands)) > 1)
+            op.operands = list(reversed(op.operands))
+        return result
+
+    monkeypatch.setattr(normalize, "normalize", edited)
+    ran, run = [], pipeline._run
+    monkeypatch.setattr(pipeline, "_run", lambda program, *rest, **more: ran.append(program) or run(program, *rest, **more))
+    assert lower(FIXTURES / "int8", [GEMMINI])[0].record["check"]["final"]["ok"]
+    prepared, = kept
+    assert (ran[0] is prepared.module) != changed
+    assert ir.print_generic(ran[0]) == prepared.prepared_text  # also after the run, which does not write to it
+
+
 def test_stored_operands_are_resident_and_activation_products_are_not():
     (result,) = lower(FIXTURES / "attention-int8", [GEMMINI], check_level="none")
     resident = [list(op.attributes["resident"].get_values()) for op in _dispatches(result.text)]
