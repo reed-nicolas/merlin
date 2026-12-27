@@ -483,7 +483,7 @@ def test_host_phase_repeats_no_effect_beside_an_operation_that_it_computes_in_pa
 def test_host_phase_keeps_buffer_operations_and_several_results(tmp_path):
     _tools("mlir-opt")
     source = tmp_path / "source.mlir"
-    text = """
+    source.write_text("""
 #id = affine_map<(d0) -> (d0)>
 func.func @forward(%a: tensor<8xi32>, %m: memref<8xi32>) -> tensor<2xi32> {
   linalg.generic {indexing_maps = [#id], iterator_types = ["parallel"]} outs(%m : memref<8xi32>) {
@@ -499,8 +499,7 @@ func.func @forward(%a: tensor<8xi32>, %m: memref<8xi32>) -> tensor<2xi32> {
   %t = tensor.extract_slice %r#0[1] [2] [1] : tensor<8xi32> to tensor<2xi32>
   return %t : tensor<2xi32>
 }
-"""
-    source.write_text(subprocess.check_output([llvm_tool("mlir-opt"), "--mlir-print-op-generic"], input=text, text=True))
+""")
     assert compute_read_parts(source, tmp_path) == source
 
 

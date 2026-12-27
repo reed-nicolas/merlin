@@ -192,7 +192,7 @@ def compute_read_parts(source: Path, directory: Path, *, timeout: float = 120) -
     """
     text, sequence, result, best = source.read_text(), directory / "read_parts.mlir", source, None
     handle, mark = "!transform.any_op", "read_in_parts"
-    functions = [op for op in ir.parse(text).ops if isinstance(op, FuncOp) and op.body.blocks]
+    functions = [op for op in ir.parse_stage(text, timeout=timeout).ops if isinstance(op, FuncOp) and op.body.blocks]
     if len(functions) != 1 or len(functions[0].body.blocks) != 1:
         return source
     clean = ["    transform.apply_patterns to %function {", *(f"      transform.apply_patterns.{name}" for name in (
