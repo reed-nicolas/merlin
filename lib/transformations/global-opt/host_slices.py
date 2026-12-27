@@ -4,12 +4,21 @@ It then need not write a whole tensor to read or return parts of it.
 """
 
 from functools import reduce
+from math import prod
+from pathlib import Path
 
 from xdsl.dialects.bufferization import MaterializeInDestinationOp
-from xdsl.dialects.builtin import ArrayAttr, TensorType
+from xdsl.dialects.builtin import ArrayAttr, TensorType, UnitAttr
+from xdsl.dialects.func import FuncOp
+from xdsl.dialects.linalg.ops import GenericOp
 from xdsl.dialects.tensor import CollapseShapeOp, ConcatOp, EmptyOp, ExpandShapeOp, ExtractSliceOp, InsertSliceOp
 from xdsl.ir import Block, SSAValue
 from xdsl.rewriter import InsertPoint, Rewriter
+from xdsl.traits import is_side_effect_free
+
+from merlin.compiler.frontend import ir
+from merlin.compiler.ir.certificates import ir_text
+from merlin.compiler.schedule.transform import apply_sequence
 
 
 def _split_join(join: ConcatOp) -> None:
@@ -119,3 +128,111 @@ def simplify_host_slices(block: Block) -> None:
     while inserts:
         inserts += _slice_insert(inserts.pop())
     block.last_op.operands = [_place_reshaped(result) for result in block.last_op.operands]
+
+
+def _split_slice(cut: ExtractSliceOp) -> None:
+    """Split a slice of a collapsed tensor where it crosses from one index of an outer dimension into the next.
+
+    Upstream's bubble_up_extract_slice moves a slice in front of the reshape only if one box of the source holds it.
+    """
+    view, start, sizes = cut.source.owner, cut.static_offsets.get_values(), cut.static_sizes.get_values()
+    if cut.result.type.get_shape() != sizes:
+        return
+    shape = view.src.type.get_shape()
+    for axis, group in enumerate(view.reassociation):
+        first, end, extents = start[axis], start[axis] + sizes[axis], [shape[index.value.data] for index in group]
+        for block in (prod(extents[i:]) for i in range(1, len(extents))):
+            if first // block == (end - 1) // block or not (first % block or end % block):
+                continue
+            at = (first // block + 1) * block if first % block else end // block * block
+            steps = [EmptyOp((), cut.result.type)]
+            for low, high in (first, at), (at, end):
+                offsets, extent, place = list(start), list(sizes), [0] * len(start)
+                offsets[axis], extent[axis], place[axis] = low, high - low, low - first
+                part = ExtractSliceOp.from_static_parameters(cut.source, offsets, extent)
+                steps += [part, InsertSliceOp.from_static_parameters(part, steps[-1].results[0], place, extent)]
+            for op in steps:
+                op.attributes.update(cut.attributes)
+            Rewriter.replace_op(cut, steps)
+            _split_slice(steps[1])
+            _split_slice(steps[3])
+            return
+
+
+def _slices(value: SSAValue) -> list[ExtractSliceOp] | None:
+    """Return the static slices with stride 1 that read VALUE or a collapse of it, or None if anything else does."""
+    found = []
+    for use in value.uses:
+        op = use.operation
+        if isinstance(op, CollapseShapeOp):
+            if (more := _slices(op.result)) is None:
+                return None
+            found += more
+        elif (isinstance(op, ExtractSliceOp) and op.parent is value.owner.parent and not (op.offsets or op.sizes or op.strides)
+              and set(op.static_strides.get_values()) == {1}):
+            found.append(op)
+        else:
+            return None
+    return found
+
+
+def _elements(op: GenericOp) -> int:
+    """Return how many elements OP computes, or 0 if it may not be computed in parts or more than once."""
+    kinds = [value.type for value in op.results]
+    pure = all(is_side_effect_free(step) for step in list(op.body.block.ops)[:-1])
+    return prod(kinds[0].get_shape()) if len(kinds) == 1 and kinds[0].has_static_shape() and pure else 0
+
+
+def compute_read_parts(source: Path, directory: Path, *, timeout: float = 120) -> Path:
+    """Compute a host operation only where slices read it, and return the new source, or SOURCE if that saves nothing.
+
+    A broadcast that is reshaped and read in tiles is then never written whole. Upstream moves the slices, and its
+    tile-and-fuse computes the operation once for each of them. The sizes of the slices are added, so what two slices
+    share counts twice. Another round follows the slices of the operands, and a round that computes no less is dropped.
+    """
+    text, sequence, result, best = source.read_text(), directory / "read_parts.mlir", source, None
+    handle, mark = "!transform.any_op", "read_in_parts"
+    functions = [op for op in ir.parse_stage(text, timeout=timeout).ops if isinstance(op, FuncOp) and op.body.blocks]
+    if mark in text or len(functions) != 1 or len(functions[0].body.blocks) != 1:
+        return source
+    clean = ["    transform.apply_patterns to %function {", *(f"      transform.apply_patterns.{name}" for name in (
+        "canonicalization", "tensor.fold_tensor_empty", "tensor.reassociative_reshape_folding",
+        "tensor.bubble_up_extract_slice", "tensor.merge_consecutive_insert_extract_slice")), f"    }} : {handle}"]
+    sequence.write_text("\n".join([
+        "module attributes {transform.with_named_sequence} {",
+        f"  transform.named_sequence @__transform_main(%root: {handle} {{transform.readonly}}) {{",
+        f'    %function = transform.structured.match ops{{["func.func"]}} attributes {{sym_name = {functions[0].sym_name}}} in %root'
+        f" : ({handle}) -> {handle}", *clean,
+        f'    %read = transform.structured.match ops{{["linalg.generic"]}} attributes {{{mark}}} in %function'
+        f" : ({handle}) -> {handle}",
+        f"    transform.foreach %read : {handle} {{", f"    ^bb0(%op: {handle}):",
+        f"      transform.structured.fuse_into_containing_op %op into %function : ({handle}, {handle}) -> ({handle}, {handle})",
+        "    }", *clean, "    transform.yield", "  }", "}", ""]))
+    while True:
+        try:
+            module = ir.parse(apply_sequence(text, sequence, timeout=timeout))
+        except ValueError:
+            return result
+        block = ir.entry_function(module).body.block
+        generics = {op: _elements(op) for op in block.ops if isinstance(op, GenericOp)}
+        for op in generics:
+            op.attributes.pop(mark, None)
+        score = sum(generics.values())
+        if best is not None:
+            if score >= best:
+                return result
+            result = directory / "host-parts.mlir"
+            result.write_text(ir_text(module))
+        best = score
+        simplify_host_slices(block)
+        chosen = {op: cuts for op, size in generics.items() if size and (cuts := _slices(op.results[0]))
+                  and sum(prod(cut.static_sizes.get_values()) for cut in cuts) < size}
+        if not chosen:
+            return result
+        for op, cuts in chosen.items():
+            op.attributes[mark] = UnitAttr()
+            for cut in cuts:
+                if isinstance(cut.source.owner, CollapseShapeOp):
+                    _split_slice(cut)
+        module.verify()
+        text = ir_text(module)

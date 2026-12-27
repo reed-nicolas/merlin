@@ -125,6 +125,17 @@ then tiled with upstream `transform.structured.tile_using_for`. One block covers
 whole cache lines of both operands. The default leaves every loop as it is.
 [Block sizes](../lib/transformations/global-opt/host_permute.py)
 
+A compiler can call `compute_read_parts` on the source of a host phase before `compile_host`. An operation without
+effects whose only readers are static slices with stride 1 is then computed once for each slice with upstream
+`transform.structured.fuse_into_containing_op`, if the sizes of the slices add up to less than its result. Elements that
+two slices share count twice. A broadcast that is reshaped and read in tiles is then never written whole. The source
+stays as it is if no operation qualifies, if a transform fails, or if the result computes no fewer elements. A transform
+that runs out of time raises `TimeoutExpired`, so that the result does not depend on the load of the machine. The rule
+canonicalizes, as `compile_host` does. That folds a signed or unsigned integer that goes to `f32` or `f64` and then to a
+narrower float into one conversion, which rounds once in place of twice. A compiler that needs both roundings protects
+them before it calls the rule.
+[Read parts](../lib/transformations/global-opt/host_slices.py)
+
 Set `reuse_host_temporaries` to `true` to reuse aligned space in the bufferized host graph's scratch arena. Merlin follows the aliases of each static allocation through casts, subviews and reshapes. Two buffers can share bytes when their entire chains have disjoint lifetimes. Buffers passed to external calls or used through nested or opaque operations keep separate storage. The compile receipt records the selected scratch size. The default preserves the original allocation policy.
 
 The optional `toolchain` selects the assembler and
