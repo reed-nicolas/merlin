@@ -67,8 +67,11 @@ def _bf16_word(units):
     return ((units < 0) << 15) | ((top - 133 + 127) << 7) | (((magnitude << 7) >> top) & 127)
 
 
-def tile_product(activation, weight, m, n, k, transposed, high, *seeds):
-    """Accumulate raw FP8 products from an optional little-endian BF16 tile."""
+def tile_product(activation, weight, m, n, k, transposed, high, zero_passes, *seeds):
+    """Accumulate raw FP8 products from an optional little-endian BF16 tile.
+
+    ``zero_passes`` keeps a negative zero partial across a positive zero product, where the IEEE sum is positive.
+    """
     if not isinstance(activation, bytes) or not isinstance(weight, bytes):
         raise ValueError("expected raw FP8 bytes for both operands")
     if len(activation) != m * k or len(weight) != k * n:
@@ -87,10 +90,13 @@ def tile_product(activation, weight, m, n, k, transposed, high, *seeds):
             negative_zero = word == 0x8000
             for i in range(k):
                 w = rhs[col * k + i if transposed else i * n + col]
-                product = lhs[row * k + i] * w
+                x = lhs[row * k + i]
+                product = x * w
                 if product:
                     # Align 2^-18 products to the seed's 2^-133 units.
                     acc = _round_acc(acc + (product << 115))
+                    negative_zero = False
+                elif not zero_passes and x + w >= 0:
                     negative_zero = False
             result.extend((0x8000 if negative_zero else _bf16_word(acc)).to_bytes(2, "little"))
     return bytes(result)
@@ -108,6 +114,7 @@ class VirtualTileSignature:
     packed_format: str = ""
     seeded: bool = False
     max_exponent: int = 0
+    zero_product_passes_addend: bool = False
 
     @property
     def shapes(self):
@@ -303,7 +310,8 @@ def _dense_tile_signature(design, name, mapping):
         return None
     high = 0 if integer else policy["internal_arithmetic"]["operand_domain"]["exponent_range"][1]
     return VirtualTileSignature(tuple(mapping["tile"]), mapping["transpose_weights"], element, result,
-                                seeded=seeded, max_exponent=high)
+                                seeded=seeded, max_exponent=high,
+                                zero_product_passes_addend=policy.get("zero_product_passes_addend") is True)
 
 
 def _implementation(signature):
@@ -314,7 +322,8 @@ def _implementation(signature):
         return mx_block.mx_fp8_block_product, (m, n, signature.lane_precision)
     if signature.element == "i8":
         return integer_tile_product, (m, n, k, signature.transposed)
-    return tile_product, (m, n, k, signature.transposed, signature.max_exponent)
+    return tile_product, (m, n, k, signature.transposed, signature.max_exponent,
+                          signature.zero_product_passes_addend)
 
 
 def evaluate_virtual_tile(design, mapping, left: bytes, right: bytes, *seed: bytes) -> bytes:
