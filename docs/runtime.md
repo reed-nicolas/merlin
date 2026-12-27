@@ -125,6 +125,11 @@ then tiled with upstream `transform.structured.tile_using_for`. One block covers
 whole cache lines of both operands. The default leaves every loop as it is.
 [Block sizes](../lib/transformations/global-opt/host_permute.py)
 
+`compute_read_parts` rewrites the source of a host phase before `compile_host`. An operation whose result is
+read only by static slices, which together read less than all of it, is computed once for each slice with upstream
+`transform.structured.fuse_into_containing_op`. A broadcast that is reshaped and read in tiles is then never written
+whole. A phase without such an operation keeps its source. [Read parts](../lib/transformations/global-opt/host_slices.py)
+
 Set `reuse_host_temporaries` to `true` to reuse aligned space in the bufferized host graph's scratch arena. Merlin follows the aliases of each static allocation through casts, subviews and reshapes. Two buffers can share bytes when their entire chains have disjoint lifetimes. Buffers passed to external calls or used through nested or opaque operations keep separate storage. The compile receipt records the selected scratch size. The default preserves the original allocation policy.
 
 The optional `toolchain` selects the assembler and

@@ -16,6 +16,7 @@ from xdsl.dialects.tensor import (
 )
 from xdsl.ir import Block
 
+from merlin.compiler.global_opt.host_slices import compute_read_parts
 from merlin.infra.mlir import tensor_to_llvm
 from merlin.infra.toolchains import ToolNotFound
 from merlin.runtime.artifact import llvm_tool
@@ -396,6 +397,64 @@ def test_outlined_host_phase_shares_the_slices_of_a_tensor_that_is_inserted_twic
     ops.append(ExtractSliceOp.from_static_parameters(value, (0,), (12,)))
     block.add_ops(ops)
     assert outline_host(block.args, [ops[-1].result], ops).count("tensor.extract_slice") == 2
+
+
+def _repeated(tmp_path, rows, more=""):
+    """Three copies of a 5x4 tensor plus one, joined to 15 rows and read in tiles of 4x4 from ROWS."""
+    tiles = [f"%tile{i} = tensor.extract_slice %flat[{row}, 0] [4, 4] [1, 1] : tensor<15x4xi32> to tensor<4x4xi32>"
+             for i, row in enumerate(rows)]
+    kinds = ", ".join(["tensor<4x4xi32>"] * len(rows) + ["tensor<15x4xi32>"] * bool(more))
+    source = tmp_path / "source.mlir"
+    source.write_text(f"""
+func.func @forward(%part: tensor<1x5x4xi32>) -> ({kinds}) {{
+  %one = arith.constant 1 : i32
+  %empty = tensor.empty() : tensor<3x5x4xi32>
+  %copies = linalg.generic {{indexing_maps = [affine_map<(d0, d1, d2) -> (0, d1, d2)>, affine_map<(d0, d1, d2) -> (d0, d1, d2)>],
+      iterator_types = ["parallel", "parallel", "parallel"]}} ins(%part : tensor<1x5x4xi32>) outs(%empty : tensor<3x5x4xi32>) {{
+  ^bb0(%in: i32, %out: i32):
+    %sum = arith.addi %in, %one : i32
+    linalg.yield %sum : i32
+  }} -> tensor<3x5x4xi32>
+  %flat = tensor.collapse_shape %copies [[0, 1], [2]] : tensor<3x5x4xi32> into tensor<15x4xi32>
+  {"""
+  """.join(tiles)}
+  return {", ".join([f"%tile{i}" for i in range(len(rows))] + [more] * bool(more))} : {kinds}
+}}
+""")
+    return source
+
+
+def test_host_phase_computes_a_repeated_tensor_only_where_its_tiles_read_it(tmp_path, cc):
+    _tools("mlir-opt", "mlir-translate", "llc")
+    # The second tile lies across two copies.
+    source = compute_read_parts(_repeated(tmp_path, (0, 3, 10)), tmp_path)
+    assert "3x5x4x" not in _buffers(source.read_text())
+
+    triple = subprocess.check_output([cc, "-dumpmachine"], text=True).strip()
+    artifact = compile_host(source, tmp_path, 4, 30, profile=HostProfile(target_triple=triple))
+    runner = tmp_path / "runner.c"
+    runner.write_text("""
+#include <stdint.h>
+extern void forward(const int32_t *, int32_t *, int32_t *, int32_t *);
+int main(void) {
+  const int rows[3] = {0, 3, 10};
+  int32_t part[5][4], tiles[3][4][4];
+  for (int i = 0; i < 20; ++i) part[i / 4][i % 4] = i;
+  forward(&part[0][0], &tiles[0][0][0], &tiles[1][0][0], &tiles[2][0][0]);
+  for (int i = 0; i < 48; ++i)
+    if (tiles[i / 16][i / 4 % 4][i % 4] != part[(rows[i / 16] + i / 4 % 4) % 5][i % 4] + 1) return 1;
+  return 0;
+}
+""")
+    _run([cc, runner, artifact], tmp_path / "run")
+
+
+@pytest.mark.parametrize(("rows", "more"), [
+    pytest.param((0, 4, 8, 11), "", id="read-whole"), pytest.param((0,), "%flat", id="returned-too")])
+def test_host_phase_keeps_a_repeated_tensor_that_is_read_whole(tmp_path, rows, more):
+    _tools("mlir-opt")
+    source = _repeated(tmp_path, rows, more)
+    assert compute_read_parts(source, tmp_path) == source
 
 
 def test_bf16_values_between_blocks_need_no_conversion_helper(tmp_path):

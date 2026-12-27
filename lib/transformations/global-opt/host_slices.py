@@ -4,12 +4,19 @@ It then need not write a whole tensor to read or return parts of it.
 """
 
 from functools import reduce
+from math import inf, prod
+from pathlib import Path
 
 from xdsl.dialects.bufferization import MaterializeInDestinationOp
 from xdsl.dialects.builtin import ArrayAttr, TensorType
+from xdsl.dialects.linalg.ops import GenericOp
 from xdsl.dialects.tensor import CollapseShapeOp, ConcatOp, EmptyOp, ExpandShapeOp, ExtractSliceOp, InsertSliceOp
 from xdsl.ir import Block, SSAValue
 from xdsl.rewriter import InsertPoint, Rewriter
+
+from merlin.compiler.frontend import ir
+from merlin.compiler.ir.certificates import ir_text
+from merlin.compiler.schedule.transform import apply_sequence
 
 
 def _split_join(join: ConcatOp) -> None:
@@ -119,3 +126,94 @@ def simplify_host_slices(block: Block) -> None:
     while inserts:
         inserts += _slice_insert(inserts.pop())
     block.last_op.operands = [_place_reshaped(result) for result in block.last_op.operands]
+
+
+def _split_slice(cut: ExtractSliceOp) -> None:
+    """Split a slice of a collapsed tensor where it crosses from one index of an outer dimension into the next.
+
+    Upstream's bubble_up_extract_slice moves a slice in front of the reshape only if one box of the source holds it.
+    """
+    view, start, sizes = cut.source.owner, cut.static_offsets.get_values(), cut.static_sizes.get_values()
+    if cut.result.type.get_shape() != sizes or set(cut.static_strides.get_values()) != {1}:
+        return
+    shape = view.src.type.get_shape()
+    for axis, group in enumerate(view.reassociation):
+        first, end, extents = start[axis], start[axis] + sizes[axis], [shape[index.value.data] for index in group]
+        for block in (prod(extents[i:]) for i in range(1, len(extents))):
+            if first // block == (end - 1) // block or not (first % block or end % block):
+                continue
+            at = (first // block + 1) * block if first % block else end // block * block
+            steps = [EmptyOp((), cut.result.type)]
+            for low, high in (first, at), (at, end):
+                offsets, extent, place = list(start), list(sizes), [0] * len(start)
+                offsets[axis], extent[axis], place[axis] = low, high - low, low - first
+                part = ExtractSliceOp.from_static_parameters(cut.source, offsets, extent)
+                steps += [part, InsertSliceOp.from_static_parameters(part, steps[-1].results[0], place, extent)]
+            for op in steps:
+                op.attributes.update(cut.attributes)
+            Rewriter.replace_op(cut, steps)
+            _split_slice(steps[1])
+            _split_slice(steps[3])
+            return
+
+
+def _slices(value: SSAValue) -> list[ExtractSliceOp] | None:
+    """Return the static slices that read VALUE or a collapse of it, or None if anything else does."""
+    found = []
+    for use in value.uses:
+        op = use.operation
+        more = _slices(op.result) if isinstance(op, CollapseShapeOp) else [op]
+        if more is None or any(not isinstance(cut, ExtractSliceOp) or cut.offsets or cut.sizes or cut.strides for cut in more):
+            return None
+        found += more
+    return found
+
+
+def compute_read_parts(source: Path, directory: Path, *, timeout: float = 120) -> Path:
+    """Compute a host operation only where slices read it, if they read less than all of it, and return the new source.
+
+    A broadcast that is reshaped and read in tiles is then never written whole. Upstream moves the slices, and its
+    tile-and-fuse computes the operation once for each of them. Another round follows the slices of its operands.
+    """
+    handle, computed, result = "!transform.any_op", inf, source
+
+    def match(name, within):
+        return f'transform.structured.match ops{{["{name}"]}} in {within} : ({handle}) -> {handle}'
+
+    clean = ["    transform.apply_patterns to %function {", *(f"      transform.apply_patterns.{name}" for name in (
+        "canonicalization", "tensor.fold_tensor_empty", "tensor.reassociative_reshape_folding",
+        "tensor.bubble_up_extract_slice", "tensor.merge_consecutive_insert_extract_slice")), f"    }} : {handle}"]
+
+    def rewrite(text, before=(), after=()):
+        sequence = directory / "read_parts.mlir"
+        sequence.write_text("\n".join([
+            "module attributes {transform.with_named_sequence} {",
+            f"  transform.named_sequence @__transform_main(%root: {handle} {{transform.readonly}}) {{",
+            f"    %function = {match('func.func', '%root')}", *before, *clean, *after,
+            "    transform.yield", "  }", "}", ""]))
+        return ir.parse(apply_sequence(text, sequence, timeout=timeout))
+
+    module = rewrite(source.read_text())
+    while True:
+        block = ir.entry_function(module).body.block
+        simplify_host_slices(block)
+        generics = [op for op in block.walk() if isinstance(op, GenericOp)]
+        sizes = [prod(op.results[0].type.get_shape()) for op in generics]
+        chosen = {index: cuts for index, (op, size) in enumerate(zip(generics, sizes, strict=True))
+                  if len(op.results) == 1 and (cuts := _slices(op.results[0]))
+                  and sum(prod(cut.static_sizes.get_values()) for cut in cuts) < size}
+        # Each round computes less than the one before it, or a slice that upstream cannot move would come back forever.
+        if not chosen or sum(sizes) >= computed:
+            return result
+        computed = sum(sizes)
+        for cut in (cut for cuts in chosen.values() for cut in cuts):
+            if isinstance(cut.source.owner, CollapseShapeOp):
+                _split_slice(cut)
+        module.verify()
+        module = rewrite(ir_text(module), [
+            f"    %all = {match('linalg.generic', '%function')}",
+            f"    %op:{len(generics)} = transform.split_handle %all : ({handle}) -> ({', '.join([handle] * len(generics))})"],
+            [*(f"    transform.structured.fuse_into_containing_op %op#{index} into %function"
+              f" : ({handle}, {handle}) -> ({handle}, {handle})" for index in chosen), *clean])
+        result = directory / "host-parts.mlir"
+        result.write_text(ir_text(module))
