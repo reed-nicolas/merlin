@@ -16,6 +16,8 @@ from xdsl.dialects.tensor import (
 )
 from xdsl.ir import Block
 
+from merlin.compiler.global_opt.host_slices import compute_read_parts
+from merlin.compiler.schedule.transform import apply_sequence
 from merlin.infra.mlir import tensor_to_llvm
 from merlin.infra.toolchains import ToolNotFound
 from merlin.runtime.artifact import llvm_tool
@@ -396,6 +398,125 @@ def test_outlined_host_phase_shares_the_slices_of_a_tensor_that_is_inserted_twic
     ops.append(ExtractSliceOp.from_static_parameters(value, (0,), (12,)))
     block.add_ops(ops)
     assert outline_host(block.args, [ops[-1].result], ops).count("tensor.extract_slice") == 2
+
+
+def _repeated(tmp_path, *tiles, more="", types=()):
+    """Three copies of a 5x4 tensor plus one, joined to 15 rows and read in TILES."""
+    kinds = ", ".join([*(tile.split(" to ")[1] for tile in tiles), *types])
+    lines = "\n  ".join(f"%tile{i} = tensor.extract_slice {tile}" for i, tile in enumerate(tiles))
+    source = tmp_path / "source.mlir"
+    source.write_text(f"""
+func.func private @touch(i32)
+func.func @forward(%part: tensor<1x5x4xi32>) -> ({kinds}) {{
+  %one = arith.constant 1 : i32
+  %empty = tensor.empty() : tensor<3x5x4xi32>
+  %copies = linalg.generic {{indexing_maps = [affine_map<(d0, d1, d2) -> (0, d1, d2)>, affine_map<(d0, d1, d2) -> (d0, d1, d2)>],
+      iterator_types = ["parallel", "parallel", "parallel"]}} ins(%part : tensor<1x5x4xi32>) outs(%empty : tensor<3x5x4xi32>) {{
+  ^bb0(%in: i32, %out: i32):
+    %sum = arith.addi %in, %one : i32
+    linalg.yield %sum : i32
+  }} -> tensor<3x5x4xi32>
+  %flat = tensor.collapse_shape %copies [[0, 1], [2]] : tensor<3x5x4xi32> into tensor<15x4xi32>
+  {lines}
+  return {", ".join([f"%tile{i}" for i in range(len(tiles))] + [more] * bool(more))} : {kinds}
+}}
+""")
+    return source
+
+
+def _rows(row):
+    return f"%flat[{row}, 0] [4, 4] [1, 1] : tensor<15x4xi32> to tensor<4x4xi32>"
+
+
+def test_host_phase_computes_a_repeated_tensor_only_where_its_tiles_read_it(tmp_path, cc):
+    _tools("mlir-opt", "mlir-translate", "llc")
+    # The second tile lies across two copies. The declaration of another function stays.
+    source = compute_read_parts(_repeated(tmp_path, *map(_rows, (0, 3, 10))), tmp_path)
+    assert "3x5x4x" not in _buffers(source.read_text()) and "touch" in source.read_text()
+
+    triple = subprocess.check_output([cc, "-dumpmachine"], text=True).strip()
+    artifact = compile_host(source, tmp_path, 4, 30, profile=HostProfile(target_triple=triple))
+    runner = tmp_path / "runner.c"
+    runner.write_text("""
+#include <stdint.h>
+extern void forward(const int32_t *, int32_t *, int32_t *, int32_t *);
+int main(void) {
+  const int rows[3] = {0, 3, 10};
+  int32_t part[5][4], tiles[3][4][4];
+  for (int i = 0; i < 20; ++i) part[i / 4][i % 4] = i;
+  forward(&part[0][0], &tiles[0][0][0], &tiles[1][0][0], &tiles[2][0][0]);
+  for (int i = 0; i < 48; ++i)
+    if (tiles[i / 16][i / 4 % 4][i % 4] != part[(rows[i / 16] + i / 4 % 4) % 5][i % 4] + 1) return 1;
+  return 0;
+}
+""")
+    _run([cc, runner, artifact], tmp_path / "run")
+
+
+_COLUMN = "%flat[{}, 0] [4, 1] [1, 1] : tensor<15x4xi32> to tensor<4xi32>"  # upstream does not move it out of two copies
+
+
+@pytest.mark.parametrize("case", [
+    pytest.param(dict(tiles=map(_rows, (0, 4, 8, 11))), id="as-much-as-the-whole"),
+    pytest.param(dict(tiles=[_rows(0)], more="%flat", types=["tensor<15x4xi32>"]), id="returned-too"),
+    pytest.param(dict(tiles=["%copies[0, 0, 0] [1, 3, 4] [1, 2, 1] : tensor<3x5x4xi32> to tensor<1x3x4xi32>"]), id="stride"),
+    pytest.param(dict(tiles=map(_COLUMN.format, (3, 8))), id="no-less-work"),
+])
+def test_host_phase_keeps_an_operation_that_is_not_safely_computed_in_parts(tmp_path, case):
+    _tools("mlir-opt")
+    source = _repeated(tmp_path, *case.pop("tiles"), **case)
+    assert compute_read_parts(source, tmp_path) == source
+
+
+def test_host_phase_repeats_no_effect_beside_an_operation_that_it_computes_in_parts(tmp_path):
+    _tools("mlir-opt")
+    part = "%noted[0, {}, 0] [1, 3, 4] [1, 1, 1] : tensor<3x5x4xi32> to tensor<1x3x4xi32>"
+    source = _repeated(tmp_path, _rows(0), part.format(0), part.format(2))
+    text = source.read_text()
+    copies = text[text.index("  %copies ="):text.index("  %flat =")]
+    noted = copies.replace("%copies", "%noted").replace("    %sum", "    func.call @touch(%in) : (i32) -> ()\n    %sum")
+    source.write_text(text.replace("  %flat =", noted + "  %flat ="))
+    result = compute_read_parts(source, tmp_path)
+    assert result != source and result.read_text().count("callee = @touch") == 1
+
+
+def test_host_phase_keeps_buffer_operations_and_several_results(tmp_path):
+    _tools("mlir-opt")
+    source = tmp_path / "source.mlir"
+    text = """
+#id = affine_map<(d0) -> (d0)>
+func.func @forward(%a: tensor<8xi32>, %m: memref<8xi32>) -> tensor<2xi32> {
+  linalg.generic {indexing_maps = [#id], iterator_types = ["parallel"]} outs(%m : memref<8xi32>) {
+  ^bb0(%o: i32):
+    linalg.yield %o : i32
+  }
+  %e = tensor.empty() : tensor<8xi32>
+  %r:2 = linalg.generic {indexing_maps = [#id, #id, #id], iterator_types = ["parallel"]}
+      ins(%a : tensor<8xi32>) outs(%e, %e : tensor<8xi32>, tensor<8xi32>) {
+  ^bb0(%x: i32, %o: i32, %p: i32):
+    linalg.yield %x, %x : i32, i32
+  } -> (tensor<8xi32>, tensor<8xi32>)
+  %t = tensor.extract_slice %r#0[1] [2] [1] : tensor<8xi32> to tensor<2xi32>
+  return %t : tensor<2xi32>
+}
+"""
+    source.write_text(subprocess.check_output([llvm_tool("mlir-opt"), "--mlir-print-op-generic"], input=text, text=True))
+    assert compute_read_parts(source, tmp_path) == source
+
+
+def test_host_phase_keeps_the_last_source_when_a_transform_fails(tmp_path, monkeypatch):
+    _tools("mlir-opt")
+    calls = []
+
+    def fails_later(text, *args, **options):
+        calls.append(text)
+        if len(calls) == 2:
+            raise ValueError("no transform")
+        return apply_sequence(text, *args, **options)
+
+    monkeypatch.setattr("merlin.compiler.global_opt.host_slices.apply_sequence", fails_later)
+    source = _repeated(tmp_path, _rows(0))
+    assert compute_read_parts(source, tmp_path) == source and len(calls) == 2
 
 
 def test_bf16_values_between_blocks_need_no_conversion_helper(tmp_path):
