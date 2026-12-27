@@ -196,3 +196,27 @@ def test_typed_seed_preserves_signed_zero_until_a_nonzero_product(generated):
     for word in (1, 0x8001, 0x7f80, 0xff80, 0x7fc0, 0xffc0):
         with raises(ValueError, contains="BF16 seed"):
             evaluate(word)
+
+
+@pytest.mark.parametrize("passes", [True, False])
+def test_the_design_says_whether_a_zero_product_passes_the_partial(passes):
+    import numpy as np
+
+    from merlin.compiler.frontend import ir
+    from merlin.compiler.interface.tiles import tile_program
+    from merlin.contracts.dialects.virtual import evaluate_virtual_tile, tile_product
+    from merlin.verification.reference import evaluate, storage_dtype
+
+    design = deepcopy(load_design(SPEC))
+    if not passes:
+        del design.numerics["policy"]["zero_product_passes_addend"]
+    # Every product is 0 * -1 = -0, but for one 0 * 1 = +0 in column 0. The IEEE sum -0 + +0 is +0.
+    a, w, seed = bytes(1024), bytes([0x38]) + bytes([0xb8]) * 1023, bytes.fromhex("0080") * 1024
+    expected = (bytes.fromhex("0080" if passes else "0000") + bytes.fromhex("0080") * 31) * 32
+    assert evaluate_virtual_tile(design, "mxu0_matmul", a, w, seed) == expected
+    module = ir.parse(tile_program(design, "mxu0_matmul", seeded=True, outlined=True))
+    result, = evaluate(module, [np.frombuffer(value, storage_dtype(dtype)).reshape(32, 32)
+                                for value, dtype in ((a, "f8E4M3FN"), (w, "f8E4M3FN"), (seed, "bf16"))])
+    assert result.tobytes() == expected
+    with raises(TypeError, contains="zero_passes"):  # the call from before the setting, whose seed is last
+        tile_product(a, w, 32, 32, 32, True, 15, seed)

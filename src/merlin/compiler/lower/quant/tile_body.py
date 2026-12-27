@@ -70,8 +70,7 @@ def _finite_binary(block, signature, *, host=False):
         w = b.emit(tensor.ExtractOp, rhs, indices, rhs.type.element_type)
         product = narrow(b, b.emit(arith.MulfOp, native(b, a), native(b, w)))
         rounded = narrow(b, b.emit(arith.AddfOp, acc, product))
-        if seed:
-            # A zero product passes the addend through, including negative zero.
+        if seed and signature.zero_product_passes_addend:
             return b.emit(arith.SelectOp, b.emit(arith.CmpfOp, product, zero, "oeq"), acc, rounded)
         return rounded
 

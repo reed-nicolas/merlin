@@ -15,6 +15,8 @@ EXPONENT = signed(32)
 MXU0_RAW_OPERAND_EXPONENT_RANGE = (1, 15)
 MXU0_FLUSH_SUBNORMAL_OPERANDS = True
 MXU0_PRESERVE_SIGNED_ZERO = True
+# A zero product passes the partial sum through, including negative zero.
+MXU0_ZERO_PRODUCT_PASSES_ADDEND = True
 
 # VFP8PACK packs a BF16 value exactly when its exponent minus the scale lies in [-6, 7]
 # and the four fraction bits E4M3 cannot hold are zero.
@@ -85,6 +87,7 @@ class AtlasMath:
             "model": {"engine": "finite_binary_reference"},
             "operand_dtype": "fp8_e4m3", "accumulator_dtype": "bf16", "readout_dtype": "bf16",
             "subnormal_operand_flush": MXU0_FLUSH_SUBNORMAL_OPERANDS,
+            "zero_product_passes_addend": MXU0_ZERO_PRODUCT_PASSES_ADDEND,
             "internal_arithmetic": {
                 "operand_domain": {"exponent_range": list(MXU0_RAW_OPERAND_EXPONENT_RANGE),
                                    "signed_zero": MXU0_PRESERVE_SIGNED_ZERO},
