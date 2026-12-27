@@ -186,11 +186,12 @@ def _elements(op: GenericOp) -> int:
 def compute_read_parts(source: Path, directory: Path, *, timeout: float = 120) -> Path:
     """Compute a host operation only where slices read it, and return the new source, or SOURCE if that saves nothing.
 
-    A broadcast that is reshaped and read in tiles is then never written whole. Upstream moves the slices, and its
-    tile-and-fuse computes the operation once for each of them. The sizes of the slices are added, so what two slices
-    share counts twice. Another round follows the slices of the operands, and a round that computes no less is dropped.
+    Upstream moves the slices, and its tile-and-fuse computes the operation once for each of them. The sizes of the slices
+    are added, so what two slices share counts twice. Another round follows the slices of the operands, and a round that
+    fails or computes no less is dropped.
     """
-    text, sequence, result, best = source.read_text(), directory / "read_parts.mlir", source, None
+    text = ir.generic_form(source.read_text(), timeout=timeout)  # MLIR prints each name as it reads it, also an escaped one.
+    sequence, result, best = directory / "read_parts.mlir", source, None
     handle, mark = "!transform.any_op", "read_in_parts"
     functions = [op for op in ir.parse_stage(text, timeout=timeout).ops if isinstance(op, FuncOp) and op.body.blocks]
     if mark in text or len(functions) != 1 or len(functions[0].body.blocks) != 1:

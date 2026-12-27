@@ -468,7 +468,7 @@ def test_host_phase_keeps_an_operation_that_is_not_safely_computed_in_parts(tmp_
     assert compute_read_parts(source, tmp_path) == source
 
 
-@pytest.mark.parametrize("mark", ["", "read_in_parts, "])
+@pytest.mark.parametrize("mark", ["", r'"\72ead_in_parts", '])
 def test_host_phase_repeats_no_effect_beside_an_operation_that_it_computes_in_parts(tmp_path, mark):
     _tools("mlir-opt")
     part = "%noted[0, {}, 0] [1, 3, 4] [1, 1, 1] : tensor<3x5x4xi32> to tensor<1x3x4xi32>"
@@ -504,6 +504,15 @@ func.func @forward(%a: tensor<8xi32>, %m: memref<8xi32>) -> tensor<2xi32> {
 }
 """)
     assert compute_read_parts(source, tmp_path) == source
+
+
+def test_a_transform_that_is_killed_is_no_refusal_of_the_source(tmp_path):
+    sequence, tool = tmp_path / "read_parts.mlir", tmp_path / "killed"
+    sequence.touch()
+    tool.write_text("#!/bin/sh\nkill -9 $$\n")
+    tool.chmod(0o755)
+    with pytest.raises(RuntimeError, match="read_parts.mlir"):
+        apply_sequence("", sequence, tool=tool)
 
 
 def test_host_phase_keeps_the_last_source_when_a_transform_fails(tmp_path, monkeypatch):

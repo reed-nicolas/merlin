@@ -32,5 +32,6 @@ def apply_sequence(payload: str, sequence: Path, *, timeout: float = 120, tool: 
                  cwd=sequence.parent, input=payload, text=True, capture_output=True,
                  timeout=timeout)
     if result.returncode:
-        raise ValueError(f"Transform sequence {sequence.name}: {result.stderr.strip()[-2000:]}")
+        failure = ValueError if result.returncode > 0 else RuntimeError  # A signal ended it, which says nothing about the payload.
+        raise failure(f"Transform sequence {sequence.name}: {result.stderr.strip()[-2000:]}")
     return result.stdout
