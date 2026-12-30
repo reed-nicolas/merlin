@@ -1,11 +1,14 @@
 """One vector instruction stream can use several lengths, widths, aliases and policies."""
 
+import json
 from dataclasses import replace
 from fractions import Fraction
+from pathlib import Path
 
 import pytest
 
 from merlin.contracts import load_design
+from merlin.contracts.authored import load_for_generation
 from merlin.contracts.isa.encoding import encode
 from merlin.verification.vector_registers import VectorRegisters
 
@@ -268,3 +271,75 @@ def test_floating_exceptions_only_accrue_on_retired_active_lanes(cpu):
     assert cpu.exceptions == 0
     assert cpu.step(word).exceptions == 16
     assert issue(cpu, "VFADD_VV", vm=0, **args).exceptions == 0 and cpu.exceptions == 16
+
+
+RVV_SPEC = "examples/designs/rvv/spec"
+BF16_PROFILE = Path("examples/designs/saturn/provenance/zvfbfmin.json")
+
+
+def test_bfloat_profile_is_opt_in(cpu, tmp_path):
+    from merlin.testgen.qualification.vectors import qualify_vectors
+
+    widen, narrow = "VFWCVTBF16_F_F_V", "VFNCVTBF16_F_F_W"
+    assert {widen, narrow}.isdisjoint(cpu.bindings)
+    design = load_for_generation(RVV_SPEC, profile=BF16_PROFILE)
+    results = qualify_vectors(design, register_bits=256)
+    for key in (widen, narrow):
+        assert results[key]["status"] == "checked_cpu"
+        assert results[key]["scalar_cases"] == results[key]["cases"] == 10
+
+    data = json.loads(BF16_PROFILE.read_bytes())
+    data["resources"]["zvfbfmin"] = False
+    variant = tmp_path / "profile.json"
+    variant.write_text(json.dumps(data))
+    with pytest.raises(ValueError, match="Zvfbfmin"):
+        load_for_generation(RVV_SPEC, profile=variant)
+
+
+def test_bfloat_rounding_and_groups():
+    cpu = VectorRegisters(load_for_generation(RVV_SPEC, profile=BF16_PROFILE), register_bits=256)
+    widen, narrow = "VFWCVTBF16_F_F_V", "VFNCVTBF16_F_F_W"
+    fields = dict(vd=8, vs2=4, vm=1)
+    assert encode(cpu.modes, widen, fields) == 0x4A469457
+    assert encode(cpu.modes, narrow, fields) == 0x4A4E9457
+    configure(cpu, 16, 16)
+    cpu.vectors.write(4, cpu.mode(32, 2), [0x3F808000, 0x3F818000, 0xBF808000, 0x7F800001,
+                                          0x007F8000, 0x00010000, 0xFF800000, 0x7F7FFFFF] * 2)
+    with pytest.raises(ValueError, match="rounding"):
+        issue(cpu, narrow, **fields)
+    cpu.rounding = 0
+    expected = [0x3F80, 0x3F82, 0xBF80, 0x7FC0, 0x0080, 1, 0xFF80, 0x7F80] * 2
+    word = encode(cpu.modes, narrow, fields)
+    with pytest.raises(ValueError, match="observed"):
+        cpu.step(word, observed=[0x3F81, *expected[1:]])
+    assert cpu.step(word, observed=expected).exceptions == 0x17
+    for rounding, positive, negative in [(1, 0, 0), (2, 0, 1), (3, 1, 0), (4, 1, 1)]:
+        cpu.rounding = rounding
+        row = cpu.step(word)
+        assert (row.values[0], row.values[2]) == (0x3F80 + positive, 0xBF80 + negative)
+    with pytest.raises(ValueError, match="low end"):
+        issue(cpu, narrow, vd=5, vs2=4, vm=1)
+    with pytest.raises(ValueError, match="high end"):
+        issue(cpu, widen, vd=4, vs2=4, vm=1)
+    configure(cpu, 1, 8)
+    with pytest.raises(ValueError, match="SEW 16"):
+        issue(cpu, widen, **fields)
+
+    configure(cpu, 1, 16, 8)
+    with pytest.raises(ValueError, match="register group"):
+        issue(cpu, narrow, **fields)
+
+
+def test_widening_nan_policy_and_mask(tmp_path):
+    data = json.loads(BF16_PROFILE.read_bytes())
+    variant = tmp_path / "profile.json"
+    data["resources"]["preserve_widening_nan"] = False
+    variant.write_text(json.dumps(data))
+    for path, nan in [(BF16_PROFILE, 0xFF810000), (variant, 0x7FC00000)]:
+        cpu = VectorRegisters(load_for_generation(RVV_SPEC, profile=path), register_bits=256)
+        cpu.rounding = 0
+        cpu.vectors.write(4, configure(cpu, 2, 16).mode, [1, 0xFF81] * 8)
+        cpu.vectors.write(0, cpu.mode(8), [1] * 32)
+        assert issue(cpu, "VFWCVTBF16_F_F_V", vd=8, vs2=4, vm=0).exceptions == 0
+        row = issue(cpu, "VFWCVTBF16_F_F_V", vd=8, vs2=4, vm=1)
+        assert row.values[:2] == (0x10000, nan) and row.exceptions == 16

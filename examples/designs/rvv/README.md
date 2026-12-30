@@ -28,3 +28,13 @@ $ echo 'vadd.vv v3, v1, v2' | llvm-mc -triple=riscv64 -mattr=+v -show-encoding
 ```
 
 The simulator sources the equations were read from are pinned in [`provenance/sources.json`](provenance/sources.json).
+
+## Optional BF16 conversions
+
+Export the [Saturn EE290 profile](../saturn/provenance/zvfbfmin.json) to add `vfwcvtbf16.f.f.v` and `vfncvtbf16.f.f.w` at SEW 16. The shared catalog and inherited systems keep their existing commands.
+
+```sh
+merlin design export examples/designs/rvv/spec --profile examples/designs/saturn/provenance/zvfbfmin.json --out out/rvv-bf16
+```
+
+The wider register group uses twice the live LMUL. Narrowing follows `frm` and canonicalizes NaNs. Saturn's equal-exponent widening path preserves NaN bits. A profile that follows [Zvfbfmin](https://docs.riscv.org/reference/isa/v20250508/unpriv/bfloat16.html) sets `preserve_widening_nan` to false for canonical NaNs. Both policies raise invalid on active signaling NaNs. Alternate formats and FP8 remain outside this profile.

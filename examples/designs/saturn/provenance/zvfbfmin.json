@@ -1,0 +1,16 @@
+{
+  "schema": "rvv.target_profile.v1",
+  "name": "saturn_ee290",
+  "transport": "vector",
+  "qualification": "structural_unqualified",
+  "source": {
+    "vector_revision": "de04946ac1ce878c79a4d6e74e493c5f440908e2",
+    "float_revision": "4225367ed282aadd70f4cbd131f6959f4d00c502",
+    "sha256": {
+      "FPConv.scala": "c3bdfda029c4b66dd33aaf9fe4c52c2bb94e2a1d66c73ea8fcae81a239286e2c",
+      "RecFNToRecFN.scala": "97042141693cd2e8aaa90f88ee39d2c3c4177fc76c48f9ad46aaea71fee34f09"
+    }
+  },
+  "geometry": {"vlen": 256, "dlen": 128},
+  "resources": {"zvfbfmin": true, "preserve_widening_nan": true}
+}

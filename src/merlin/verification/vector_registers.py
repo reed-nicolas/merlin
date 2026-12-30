@@ -12,6 +12,7 @@ from merlin.contracts.isa.encoding import decode, encode
 from merlin.contracts.isa.policy import form_restrictions, require_form
 from merlin.contracts.isa.vector_memory import TransferBinding
 from merlin.contracts.isa.vector_ops import (
+    FloatConvert,
     FloatOp,
     Fold,
     MapLanes,
@@ -324,11 +325,19 @@ class VectorRegisters:
                                        or type(self.rounding) is not int or self.rounding not in range(5)):
             raise ValueError(f"{name}: expected binary32/64 and a live rounding mode")
         source = mode
+        if isinstance(op, FloatConvert):
+            if type(self.rounding) is not int or self.rounding not in range(5):
+                raise ValueError(f"{name}: expected a live rounding mode")
+            mode, source = op.modes(mode)
         if isinstance(op, Extend):
             source = self.mode(mode.element_bits // op.factor, mode.group / op.factor)
         destination = mode.registers(fields[ports.destination])
         groups = tuple(source.registers(fields[k]) for k in ports.sources)
-        if isinstance(op, Extend):
+        if source.element_bits > mode.element_bits:
+            group, = groups
+            if set(group).intersection(destination) and group.start != destination.start:
+                raise ValueError(f"{name}: narrowing requires the low end of the source")
+        if source.element_bits < mode.element_bits:
             group, = groups
             if (set(group).intersection(destination)
                     and (source.group < 1 or group.stop != destination.stop)):
@@ -358,6 +367,13 @@ class VectorRegisters:
 
                 assert self.rounding is not None
                 values[i], raised = binary_status(op.value, int(mode.element_bits == 64), data[0], data[1], self.rounding)
+                exceptions |= raised
+            elif isinstance(op, FloatConvert):
+                from merlin.tools.cca.fp import bf16_status
+
+                assert self.rounding is not None
+                values[i], raised = bf16_status(data[0], self.rounding, narrow=op is FloatConvert.F32_TO_BF16,
+                                               preserve_nan=op is FloatConvert.BF16_TO_F32_RAW)
                 exceptions |= raised
             elif isinstance(op, Extend):
                 values[i] = op.evaluate(data[0], mode.element_bits)

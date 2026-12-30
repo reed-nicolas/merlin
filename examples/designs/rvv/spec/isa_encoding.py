@@ -83,8 +83,9 @@ class RvvEncoding:
 
     multiply = VV.select(funct3=0b010, VMUL_VV=0x25)
 
-    # Extension uses the vs1 position to select width and signedness.
+    # Unary operations use the vs1 position as a selector.
     EXT = InstructionForm(OP_V, (vd, vs2, vm), (f3, f6, bits("source", 19, 15)))
+    zvfbfmin = EXT.select(funct3=0b001, funct6=0x12, VFWCVTBF16_F_F_V=13, VFNCVTBF16_F_F_W=29)
     extend = EXT.select(
         funct3=0b010, funct6=0x12,
         VZEXT_VF8 = 2,

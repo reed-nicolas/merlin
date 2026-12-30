@@ -1,23 +1,34 @@
 """RVV operations in decode order. Arithmetic reads vs2 first, then vs1."""
 
-from dataclasses import replace
+from dataclasses import dataclass, replace
 
 from merlin.contracts.isa.lane_ops import PortEffect
 from merlin.contracts.isa.rv32 import InstructionCatalog
 from merlin.contracts.isa.vector_memory import StripTransfer
-from merlin.contracts.isa.vector_ops import FloatOp, Lane, set_length
+from merlin.contracts.isa.vector_ops import FloatConvert, FloatOp, Lane, set_length
 from merlin.contracts.numerics.words import WordOp
+from merlin.contracts.views import Record
 
 from . import isa_encoding as fields
 from .isa_encoding import RvvEncoding, avl, nf, rd, rs1, rs2, vm, vtype10, vtype11
+from .nums import BF16, FP32
 
 vd, vs2, vs1 = Lane(fields.vd), Lane(fields.vs2), Lane(fields.vs1)
+
+
+@dataclass(frozen=True)
+class BfloatConversions:
+    preserve_nan: bool
+
+    def bind(self, record: Record) -> None:
+        record["isa"]["instructions"] = RvvISA(zvfbfmin=self).build()
+        record["nums"]["formats"].update(bf16=BF16.record(), fp32=FP32.record())
 
 
 class RvvISA(InstructionCatalog):
     encoding = RvvEncoding
 
-    def __init__(self) -> None:
+    def __init__(self, *, zvfbfmin: BfloatConversions | None = None) -> None:
         super().__init__()
         enc = self.encoding
 
@@ -77,6 +88,15 @@ class RvvISA(InstructionCatalog):
         self.equations(
             Arithmetic, enc.arithmetic, enc.reductions, enc.floating, enc.multiply, enc.extend, bypass=vm,
         )
+
+        if zvfbfmin is not None:
+            widen = FloatConvert.BF16_TO_F32_RAW if zvfbfmin.preserve_nan else FloatConvert.BF16_TO_F32
+
+            class Conversions:
+                VFWCVTBF16_F_F_V = vd.write(vs2.convert(widen))
+                VFNCVTBF16_F_F_W = vd.write(vs2.convert(FloatConvert.F32_TO_BF16))
+
+            self.equations(Conversions, enc.zvfbfmin, bypass=vm)
 
         class Memory:
             # Load, store, ordered gather and ordered scatter.

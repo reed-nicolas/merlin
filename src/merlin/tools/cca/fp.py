@@ -133,6 +133,37 @@ def arith(op: str, fmt: int, a: int, b: int, rm: int, c: int | None = None) -> i
     return round_fraction(fmt, value, rm)
 
 
+def bf16_status(bits: int, rm: int, *, narrow: bool, preserve_nan: bool) -> tuple[int, int]:
+    """Convert between BF16 and binary32, returning the bits and IEEE exception flags."""
+    word = bits if narrow else bits << 16
+    magnitude = word & 0x7FFFFFFF
+    if magnitude > 0x7F800000:
+        invalid = 0 if word & 0x400000 else 16
+        if narrow:
+            return 0x7FC0, invalid
+        return (word if preserve_nan else CANONICAL_NAN[0]), invalid
+    if not narrow:
+        return word, 0
+    high, low = divmod(word, 1 << 16)
+    if not low:
+        return high, 0
+
+    def increment(half: int) -> bool:
+        if rm == RNE:
+            return low > half or (low == half and bool(high & 1))
+        if rm == RMM:
+            return low >= half
+        return rm == (RDN if word >> 31 else RUP)
+
+    result = high + increment(0x8000)
+    if result & 0x7FFF == 0x7F80:
+        return result, 5  # overflow and inexact
+    # Just below the normal boundary an unbounded exponent halves the rounding step.
+    if magnitude < 0x00800000 and (magnitude <= 0x007F8000 or not increment(0xC000)):
+        return result, 3  # underflow and inexact
+    return result, 1
+
+
 def binary_status(op: str, fmt: int, a: int, b: int, rm: int) -> tuple[int, int]:
     """Return the raw result and accrued exception bits for add, subtract or multiply.
 

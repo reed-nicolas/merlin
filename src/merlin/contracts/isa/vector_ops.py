@@ -7,7 +7,8 @@ from enum import StrEnum
 from typing import TYPE_CHECKING, TypeAlias
 
 from ..hardware.families import read_family
-from ..hardware.lanes import ScalableVector
+from ..hardware.lanes import ScalableVector, VectorMode
+from ..hardware.strips import IllegalMode
 from ..numerics.words import Extend, Saturating, WordOp
 from ..views import Record
 from .fields import OperandField
@@ -16,6 +17,21 @@ from .vector_memory import TransferBinding
 
 if TYPE_CHECKING:
     from .rv32 import RegisterOperand
+
+
+class FloatConvert(StrEnum):
+    """The narrower format selects the live element width in either direction."""
+
+    BF16_TO_F32 = "bf16_to_f32"
+    BF16_TO_F32_RAW = "bf16_to_f32_preserve_nan"
+    F32_TO_BF16 = "f32_to_bf16"
+
+    def modes(self, live: VectorMode) -> tuple[VectorMode, VectorMode]:
+        """Destination and source cover the same lanes at different register group sizes."""
+        if live.element_bits != 16:
+            raise IllegalMode("BF16 conversion requires SEW 16")
+        wide = live.engine.mode(register_bits=live.register_bits, element_bits=32, group=live.group * 2)
+        return (live, wide) if self is FloatConvert.F32_TO_BF16 else (wide, live)
 
 
 class FloatOp(StrEnum):
@@ -37,7 +53,7 @@ class Fold:
             raise TypeError("expected an integer reduction operator")
 
 
-Operation: TypeAlias = WordOp | Saturating | Extend | Fold | FloatOp
+Operation: TypeAlias = WordOp | Saturating | Extend | Fold | FloatOp | FloatConvert
 
 
 @dataclass(frozen=True)
@@ -88,6 +104,9 @@ class Lane:
 
     def fold(self, op: WordOp, *, seed: Lane) -> LaneExpression:
         return LaneExpression(Fold(op), (self.port, seed.port))
+
+    def convert(self, op: FloatConvert) -> LaneExpression:
+        return LaneExpression(op, (self.port,))
 
     def extend(self, factor: int, *, signed: bool) -> LaneExpression:
         return LaneExpression(Extend(factor, signed), (self.port,))
@@ -173,6 +192,9 @@ class MapLanes:
             function = {"clamp": op.operation.value, "signed": op.signed}
         elif isinstance(op, Fold):
             function = {"fold": op.operation.value}
+        elif isinstance(op, FloatConvert):
+            function = {"convert": op.value, "widths": [16], "rounding": "dynamic",
+                        "tininess": "after_rounding", "exceptions": "accrue_active_lanes"}
         elif isinstance(op, FloatOp):
             function = {"float": op.value, "widths": [32, 64], "rounding": "dynamic",
                         "tininess": "after_rounding", "exceptions": "accrue_active_lanes"}
@@ -187,6 +209,8 @@ class MapLanes:
         op = self.operation
         if isinstance(op, Fold):
             return f"Reduce active lanes by {op.operation.value} into element zero of one register."
+        if isinstance(op, FloatConvert):
+            return f"Convert each active lane ({op.value}) with live rounding."
         if isinstance(op, FloatOp):
             return f"Apply floating {op.value} in binary32 or binary64 with live rounding."
         if isinstance(op, Extend):
@@ -235,6 +259,8 @@ class VectorBinding:
             op: Operation
             if "fold" in function:
                 op = Fold(WordOp(function["fold"]))
+            elif "convert" in function:
+                op = FloatConvert(function["convert"])
             elif "float" in function:
                 op = FloatOp(function["float"])
             elif "extend" in function:
@@ -244,7 +270,7 @@ class VectorBinding:
             else:
                 op = WordOp(function["word"])
             rule = MapLanes(op, row["bypass"])
-            if (zero or len(inputs) != (1 if isinstance(op, Extend) else 2)
+            if (zero or len(inputs) != (1 if isinstance(op, (Extend, FloatConvert)) else 2)
                     or len(fields) != len(registers) + 1 or fields[rule.bypass].bit_width != 1
                     or {*inputs, destination, rule.bypass} != fields.keys()):
                 raise ValueError("expected vector register ports and a predicate bypass bit")

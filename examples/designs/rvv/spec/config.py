@@ -4,6 +4,7 @@ from dataclasses import dataclass
 
 from merlin.contracts.hardware.configuration import Dimensions
 from merlin.contracts.hardware.lanes import ScalableVector
+from merlin.contracts.hardware.profile import Profile
 from merlin.contracts.views import Configuration
 
 from .isa_encoding import VECTOR_REGISTERS, RvvEncoding
@@ -24,6 +25,11 @@ class RvvConfig(Dimensions):
 
 RVV = ScalableVector(registers=VECTOR_REGISTERS, control=RvvEncoding.vtype)
 CONFIG = RvvConfig()
+BF16_PROFILE = Profile(
+    schema="rvv.target_profile.v1", transport="vector", qualification="structural_unqualified",
+    revisions={"vector_revision": "vector unit", "float_revision": "floating-point unit"},
+    sources=("FPConv.scala", "RecFNToRecFN.scala"),
+)
 
 
 def configuration(cfg: RvvConfig) -> Configuration:

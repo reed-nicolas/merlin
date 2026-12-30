@@ -12,6 +12,7 @@ from merlin.contracts.hardware.strips import IllegalMode
 from merlin.contracts.isa.encoding import encode
 from merlin.contracts.isa.policy import require_form
 from merlin.contracts.isa.vector_ops import (
+    FloatConvert,
     FloatOp,
     Fold,
     MapLanes,
@@ -122,7 +123,8 @@ def _apply(cpu: VectorRegisters, config: str, name: str, mode: VectorMode, sourc
     op, bits = rule.operation, mode.element_bits
     if length is None:
         length = max(1, mode.capacity - int(masked))
-    raw = cpu.control.encode(bits, mode.group, tails=masked, masked=masked)
+    live = source if isinstance(op, FloatConvert) and source.element_bits == 16 else mode
+    raw = cpu.control.encode(live.element_bits, live.group, tails=masked, masked=masked)
     setup = _set(cpu, _setter(cpu, config, raw, length), raw, length)
     if setup["illegal"] or setup["length"] != length:
         raise ValueError("cannot establish vector mode for probe")
@@ -138,6 +140,11 @@ def _apply(cpu: VectorRegisters, config: str, name: str, mode: VectorMode, sourc
     for i, key in enumerate(binding.ports.sources):
         sign = 1 << (source.element_bits - 1)
         boundary = [sign - 1, 0, sign, 2 * sign - 1, 1, source.element_bits, sign + 1]
+        if isinstance(op, FloatConvert):
+            boundary = [0x3F80, 0x8000, 0x0001, 0x7F80, 0xC020, 0x7F7F]
+            if source.element_bits == 32:
+                boundary = [x << 16 for x in boundary]
+            cpu.rounding = 0
         if isinstance(op, FloatOp):
             import struct
 
@@ -161,7 +168,14 @@ def _apply(cpu: VectorRegisters, config: str, name: str, mode: VectorMode, sourc
             raise ValueError("reduction must write exactly one element")
     elif active != result.activity.active or (masked and result.activity.preserved):
         raise ValueError("mask or tail policy disagrees with the lane partition")
-    if isinstance(op, FloatOp):
+    if isinstance(op, FloatConvert):
+        for i in range(length):
+            expected = inputs[0][i] << 16 if bits == 32 else inputs[0][i] >> 16
+            if active >> i & 1 and result.values[i] != expected:
+                raise ValueError("conversion differs from the exact widening pair")
+        if result.exceptions:
+            raise ValueError("exact conversion raised an exception")
+    elif isinstance(op, FloatOp):
         import struct
 
         if result.exceptions:
@@ -187,12 +201,12 @@ def _apply(cpu: VectorRegisters, config: str, name: str, mode: VectorMode, sourc
         for i in range(length):
             if active >> i & 1 and result.values[i] != reference(*(x[i] for x in inputs)):
                 raise ValueError(f"lane {i} differs from traced scalar arithmetic")
-    return {"word": hex(word), "setup": setup, "element_bits": bits, "group": str(mode.group),
+    return {"word": hex(word), "setup": setup, "element_bits": live.element_bits, "group": str(live.group),
             "predicate_byte": 0x95 if masked else None, "inputs": inputs, "before": list(result.before),
             "values": list(result.values), "active": hex(active), "agnostic": hex(result.activity.agnostic),
             "written": hex(result.activity.active), "clipped": hex(result.clipped),
             "scalar_checked": bits <= 32 or isinstance(op, FloatOp), "exceptions": result.exceptions,
-            "rounding": cpu.rounding if isinstance(op, FloatOp) else None}
+            "rounding": cpu.rounding if isinstance(op, (FloatOp, FloatConvert)) else None}
 
 
 def _arithmetic(cpu: VectorRegisters, config: str, name: str, omitted: list[Record]) -> list[Record]:
@@ -204,6 +218,11 @@ def _arithmetic(cpu: VectorRegisters, config: str, name: str, omitted: list[Reco
         source = mode
         if isinstance(op, FloatOp) and mode.element_bits not in (32, 64):
             continue
+        if isinstance(op, FloatConvert):
+            try:
+                mode, source = op.modes(mode)
+            except IllegalMode:
+                continue
         if isinstance(op, Extend):
             try:
                 source = cpu.mode(mode.element_bits // op.factor, mode.group / op.factor)
