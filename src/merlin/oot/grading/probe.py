@@ -37,7 +37,7 @@ Programs are drawn from ``families`` (default: the manifest's ``accepts``) with
 a fresh one). The report lists each program's family, shape and sha256, so a
 draw can be repeated and compared across runs.
 
-With ``sandbox=True`` the repository's commands run under ``codex sandbox``: they
+With ``sandbox=True`` the repository's commands run under bubblewrap: they
 may write only the repository and temporary files, cannot reach the network, and
 cannot read the paths in ``deny`` or ``$MERLIN_LOOP_DENY`` (the grader, Merlin's
 source, other runs), so the code under test cannot read the answers or tamper with
@@ -58,6 +58,8 @@ import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING
+
+import numpy as np
 
 from merlin.common import cpu_pool
 from merlin.common.digest import sha256_file
@@ -190,15 +192,46 @@ PROGRAMS = {"matmul": matmul_program, "matmul_bias": matmul_bias_program, "matmu
             **{name: family.program for name, family in families.FAMILIES.items()}}  # fmt: skip
 
 
+#: Outputs start as this in every byte, so a result of a narrower type than the program returns is never right.
+UNWRITTEN = 0x5A5A5A5A5A5A5A5A
+
+
+def _region(design, name: str, exit: str, rng: random.Random, max_dim: int, step: int) -> tuple[str, dict]:
+    from merlin.compiler.interface import regions
+
+    tile = max(extent for row in design.software["mappings"].values() for extent in row["tile"])
+    extent = min((tile, tile - 1, 2 * tile + 1)[step % 3], max_dim)
+    for _ in range(100):
+        body, shape = regions.draw(design, name, exit, rng, extent)
+        text = forms.region_program(design, name, body)
+        if not _matches_unwritten(text):
+            return text, shape
+    raise ValueError(f"every {name} region drawn with a {exit} exit matches unwritten memory")
+
+
+def _matches_unwritten(text: str) -> bool:
+    from merlin.runtime.abi import signature
+    from merlin.verification import reference
+
+    zeros = [np.zeros(p.shape, reference.storage_dtype(p.element)) for p in signature(text) if not p.output]
+    outputs = (value.view(f"<u{value.itemsize}") if value.dtype.kind == "V" else value
+               for value in reference.evaluate(reference.parse(text), zeros))
+    return any((value == np.array(UNWRITTEN).astype(value.dtype)).any() for value in outputs)
+
+
 def kinds_for(families, manifest) -> tuple[str, ...]:
     """The requested program classes, or every accepted form but the moves, for which :func:`draw` has no program."""
     return tuple(families or (form for form in manifest.accepts if form != "dispatch_move"))
 
 
 def draw(count: int, seed: int, *, kinds: tuple[str, ...] = ("matmul",), max_dim: int = 96,
-         unit: str = "unit", manifest=None, design=None, profile=None) -> list[Program]:
+         unit: str = "unit", manifest=None, design=None, profile=None, plain=False) -> list[Program]:
     """``count`` programs, cycling through ``kinds``: prepared program classes (:data:`PROGRAMS`) or
-    ``merlin_iface`` dispatch forms (:mod:`merlin.oot.repository.forms`, with ``unit`` as the dispatch's unit)."""
+    ``merlin_iface`` dispatch forms (:mod:`merlin.oot.repository.forms`, with ``unit`` as the dispatch's unit).
+
+    With ``plain``, an operation on each element is drawn as a model has it, at any rank and size. Otherwise its body spells out
+    the arithmetic of the device on one tile.
+    """
     tile_mappings = getattr(manifest, "tile_mappings", ())
     unknown = [k for k in kinds if k not in PROGRAMS and not forms.is_form(k)]
     if not kinds:
@@ -236,6 +269,15 @@ def draw(count: int, seed: int, *, kinds: tuple[str, ...] = ("matmul",), max_dim
             elementwise.extend((name, row, operation) for operation in semantics["operations"])
         if not elementwise:
             raise ValueError("elementwise probes require a declared target mapping")
+        random.Random(seed).shuffle(elementwise)
+    regions = []
+    if "dispatch_region" in kinds:
+        if selected is None:
+            raise ValueError("region probes require an outlined target design")
+        readouts = selected.software.get("readout_bindings", {})
+        regions = [(name, exit) for name in forms.legal_regions(selected) for exit in readouts.get(name, ("copy",))]
+        if not regions:
+            raise ValueError("region probes require a declared region mapping")
     if set(kinds) & families.FAMILIES.keys():
         from merlin.common.digest import canonical_sha256
         from merlin.testgen.workload.families import grading_profile
@@ -254,9 +296,9 @@ def draw(count: int, seed: int, *, kinds: tuple[str, ...] = ("matmul",), max_dim
         kind = kinds[i % len(kinds)]
         if kind == "dispatch_elementwise":
             from merlin.compiler.interface import InterfaceError
-            from merlin.compiler.interface.elementwise import pool_witness, sum_witness, witness
+            from merlin.compiler.interface.elementwise import WRITTEN, pointwise_witness, pool_witness, sum_witness, witness
             from merlin.compiler.semantic.convolution import Window2D
-            from merlin.contracts.numerics.elementwise import MAX_POOL, SUM
+            from merlin.contracts.numerics.elementwise import MAX_POOL, SUM, direct
 
             name, row, operation = elementwise[(i // len(kinds)) % len(elementwise)]
             if operation == SUM:
@@ -287,7 +329,20 @@ def draw(count: int, seed: int, *, kinds: tuple[str, ...] = ("matmul",), max_dim
                     raise InterfaceError(f"{name}: no sampled pool window passed the store checks") from last_error
                 programs.append(Program(f"{kind}_{name}_{operation}_{i}", text, shape, kind, design=design, interface=True))
                 continue
-            rows = row["max_rows"] if set(row["instruction"]) == {"id"} else rng.randint(1, min(max_dim, row["max_rows"]))
+            if plain and operation in WRITTEN:
+                sizes = tuple(rng.randint(1, max_dim) for _ in range(rng.randint(1, 3)))
+                reads = [sizes]
+                if "y" in WRITTEN[operation]:
+                    number = rng.choice((-1, 1)) * rng.randint(128, 255) * 2.0 ** rng.randint(-12, -4)
+                    whole = direct(row["instruction"])
+                    reads.append(rng.choice((sizes, sizes[-1:], (*sizes[:-1], 1), number)) if whole else number)
+                    if whole and rng.random() < 0.25:
+                        reads.reverse()
+                text = pointwise_witness(selected, name, operation, sizes, reads)
+                programs.append(Program(f"{kind}_{name}_{operation}_{i}", text,
+                                        {f"d{axis}": size for axis, size in enumerate(sizes)}, kind, design=design, interface=True))
+                continue
+            rows = row["max_rows"] if "rows" not in row["instruction"] else rng.randint(1, min(max_dim, row["max_rows"]))
             shape = {"rows": rows, "columns": row["columns"]}
             programs.append(Program(f"{kind}_{name}_{operation}_{i}", witness(selected, name, operation, rows),
                                     shape, kind, design=design, interface=True))
@@ -304,6 +359,13 @@ def draw(count: int, seed: int, *, kinds: tuple[str, ...] = ("matmul",), max_dim
                                     tile_program(selected, mapping, seeded=seeded, outlined=outlined),
                                     shape, kind, design=design, interface=outlined, mapping=mapping))
             continue
+        if kind == "dispatch_region":
+            cycle, case = divmod(i // len(kinds), len(regions))
+            name, exit = regions[case]
+            text, shape = _region(selected, name, exit, rng, max_dim, cycle + case)
+            programs.append(Program(f"{kind}_{name}_{exit}_{i}", text, shape, kind, design=design, interface=True,
+                                    exact_float=True))
+            continue
         if kind in families.FAMILIES:
             variants = profile["patterns"].get(kind, ()) if profile else ()
             if kind == "layer":  # every form in turn: count draws cover them all
@@ -314,7 +376,7 @@ def draw(count: int, seed: int, *, kinds: tuple[str, ...] = ("matmul",), max_dim
             programs.append(Program(f"{kind}_{i}_{families.tag(shape)}", text, shape, kind, sampling, design=design))
             continue
         if forms.is_form(kind):
-            shape, extra = forms.draw_shape(rng, kind, max_dim)
+            shape, extra = forms.draw_shape(rng, kind, max_dim, selected if outlined else None)
             dims = shape["m"], shape["k"], shape["n"]
             text = (forms.placed_program(kind, *dims, design=selected, **extra) if outlined
                     else forms.program(kind, *dims, unit=unit, **extra))
@@ -384,7 +446,7 @@ def probe(
     seed = eval_seed(seed)
     kinds = kinds_for(families, manifest)
     programs = draw(count, seed, kinds=kinds, unit=manifest.target,
-                    manifest=manifest, design=design)
+                    manifest=manifest, design=design, plain=True)
     report = ProbeReport(seed, programs=[p.describe() for p in programs],
                          not_drawn=[form for form in manifest.accepts if form not in {p.family for p in programs}])
     jail = _jail(deny) if sandbox else None
@@ -494,10 +556,11 @@ def left_out(out: Path) -> dict:
 
 def _jail(deny: tuple[Path, ...], *, write: tuple[Path, ...] = ()) -> CompileSandbox:
     """Confine candidate code and allow writes to the specified compile output directories."""
-    if shutil.which("codex") is None:
-        raise RuntimeError("sandboxed grading needs the codex CLI on PATH")
+    if shutil.which("bwrap") is None:
+        raise RuntimeError("sandboxed grading needs bwrap (bubblewrap) on PATH")
     paths = [*deny, *(Path(p) for p in os.environ.get("MERLIN_LOOP_DENY", "").split(os.pathsep) if p)]
     home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
+    paths.append(Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude"))
     paths += sorted(home.glob("auth.json*")) + [home / n for n in ("sessions", "archived_sessions", "history.jsonl")]
     denied = {p.resolve() for p in paths}
     return CompileSandbox(tuple(sorted(path for path in denied if not denied.intersection(path.parents))), write)

@@ -36,12 +36,12 @@ from merlin.compiler.frontend import ir
 from merlin.compiler.normalize.canonical import canonicalize, eliminate_dead
 from merlin.compiler.normalize.cse import eliminate_common
 from merlin.compiler.normalize.fusion import fuse_pointwise
-from merlin.compiler.normalize.narrowing import narrow_max_pools
+from merlin.compiler.normalize.narrowing import narrow_float_products, narrow_max_pools
 from merlin.compiler.normalize.weights import WeightLayout, bind_layouts, bind_weight_layouts
 
 #: Applied in this order; each entry reports how many rewrites it made.
-PASSES = ("canonicalize", "eliminate-common", "bind-weight-layouts", "narrow-max-pools", "fuse-pointwise",
-          "eliminate-common", "eliminate-dead")
+PASSES = ("canonicalize", "eliminate-common", "narrow-float-products", "bind-weight-layouts", "narrow-max-pools",
+          "fuse-pointwise", "eliminate-common", "eliminate-dead")
 
 
 @dataclass
@@ -70,8 +70,11 @@ def _labels(function: Any, key: str) -> dict[int, str]:
     return {index: row.data[key].data for index, row in enumerate(function.arg_attrs or ()) if key in row.data}
 
 
-def normalize(prepared: Any, *, trace_origins=False, elementwise_designs=()) -> Normalized:
-    """Normalize a prepared program; ``prepared`` and its module are not modified."""
+def normalize(prepared: Any, *, trace_origins=False, elementwise_designs=(), supports_region=None) -> Normalized:
+    """Normalize a prepared program; ``prepared`` and its module are not modified.
+
+    ``elementwise_designs`` are the designs that placement chooses from, and ``supports_region`` says what their backend takes.
+    """
     module = ir.parse(prepared.prepared_text, dialects=getattr(prepared, "dialects", ()))
     function = ir.entry_function(module)
     arguments = prepared.program.arguments if prepared.program is not None else ()
@@ -86,16 +89,19 @@ def normalize(prepared: Any, *, trace_origins=False, elementwise_designs=()) -> 
             count = canonicalize(function)
         elif name == "eliminate-common":
             count = eliminate_common(function, trace_origins=trace_origins)
+        elif name == "narrow-float-products":
+            count = narrow_float_products(function, elementwise_designs, supports_region)
         elif name == "bind-weight-layouts":
-            layouts = bind_weight_layouts(function, kinds, names)
+            layouts = bind_weight_layouts(function, kinds, names, elementwise_designs, supports_region)
             count = len(layouts)
         elif name == "narrow-max-pools":
             count = narrow_max_pools(function)
         elif name == "fuse-pointwise":
-            from merlin.compiler.discovery.elementwise import preserved
+            from merlin.compiler.discovery import elementwise, regions
 
-            count = fuse_pointwise(function, trace_origins=trace_origins,
-                                   preserve=preserved(function, elementwise_designs))
+            preserve = (elementwise.preserved(function, elementwise_designs)
+                        | regions.preserved(module, elementwise_designs, supports_region))
+            count = fuse_pointwise(function, trace_origins=trace_origins, preserve=preserve)
         else:
             count = eliminate_dead(function)
         rewrites[name] = rewrites.get(name, 0) + count

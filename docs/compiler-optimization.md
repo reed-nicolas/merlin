@@ -109,7 +109,7 @@ Independent projections sharing a weight need the first two strategies. A connec
 
 | Placement option | Checked scope |
 |---|---|
-| `conditional` | Keep the `scf.if` predicate, captures and ordered yields. Use separate static outputs in the owning branch. A yielded value remains exported even if a group member also reads it. |
+| `conditional` | Consider contraction, elementwise and declared region mappings inside `scf.if`. Keep the `scf.if` predicate, captures and ordered yields. Use separate static outputs in the owning branch. A yielded value remains exported even if a group member also reads it. |
 | `loops` | Bind original `scf.for` bounds, scalar carries and yields. A raw rank-two product may borrow invariant entry matrices and reuse a scratch output after all local scalar reads. The host owns conditional execution. |
 | `tensor_loops` | Copy one entry matrix into an owned carry. Stage a pure elementwise input. Write the product separately, then update the carry after synchronous completion. A conditional may also keep the old carry. |
 

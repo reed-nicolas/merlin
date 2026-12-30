@@ -62,15 +62,20 @@ class Dispatch:
         return self.attributes.get("kind") == builtin.StringAttr("move")
 
     @property
+    def is_region(self) -> bool:
+        return self.attributes.get("kind") == builtin.StringAttr("region")
+
+    @property
     def requires_command_proof(self) -> bool:
-        return self.is_elementwise or self.is_move or (not self.is_tile and bool(
+        return self.is_elementwise or self.is_move or self.is_region or (not self.is_tile and bool(
             isinstance(self.call.parent_op(), (scf.IfOp, scf.ForOp)) or self.schedule or self.retained_operand
             or any(product.scale is not None for product in self.projections())))
 
-    def elementwise(self):
-        from merlin.compiler.interface.elementwise import recognize
+    def elementwise(self, design=None):
+        """What the dispatch computes. The mapping of a ``design`` decides between two names of one computation."""
+        from merlin.compiler.interface.elementwise import declaration, recognize
 
-        return recognize(self.block)
+        return recognize(self.block, None if design is None else declaration(design, self.mapping)[1]["operations"])
 
     def moves(self):
         from merlin.compiler.interface.moves import recognize
@@ -306,7 +311,7 @@ def verify(module, designs=None, *, tiles=None):
                 or len(function.body.blocks) != 1 or not isinstance(dispatch.block.last_op, func.ReturnOp)):
             raise InterfaceError("placed calls require a private, single-block tensor function")
         attrs = dispatch.attributes
-        if "kind" in attrs and not (dispatch.is_tile or dispatch.is_elementwise or dispatch.is_move):
+        if "kind" in attrs and not (dispatch.is_tile or dispatch.is_elementwise or dispatch.is_move or dispatch.is_region):
             raise InterfaceError("unrecognized placed computation kind")
         unit, mapping = (attrs.get(key) for key in ("unit", "mapping"))
         if (not isinstance(unit, builtin.StringAttr) or unit.data not in units.data
@@ -339,7 +344,7 @@ def verify(module, designs=None, *, tiles=None):
                                      for use in result.uses):
                 raise InterfaceError("resident result must have only consumers on the same unit")
         if function not in checked:
-            _check_tensor_body(dispatch.block, allow_scalar_loops=dispatch.is_tile)
+            _check_tensor_body(dispatch.block, allow_scalar_loops=dispatch.is_tile or dispatch.is_region)
             try:
                 checked[function] = _verify_dispatch(dispatch, selected[unit] if designs is not None else None, pins)
             except ValueError as exc:
@@ -368,12 +373,18 @@ def _verify_dispatch(dispatch, design, pins):
 
     attrs = dispatch.attributes
     mapping = attrs["mapping"].data
-    if dispatch.is_elementwise or dispatch.is_move:
+    if dispatch.is_elementwise or dispatch.is_move or dispatch.is_region:
         known = {"unit", "mapping", "sites", "kind", "resident", "resident_results"}
         if (attrs.keys() - (known | {"sha256"} if dispatch.is_move else known)
                 or any(attrs[key].get_values() for key in ("resident", "resident_results"))):
             raise InterfaceError(f"{attrs['kind'].data} dispatch requires a materialized host boundary and no extra "
                                  "schedule metadata")
+    if dispatch.is_region:
+        if design is not None:
+            from merlin.compiler.interface import regions
+
+            regions.check(design, mapping, regions.decode(design, dispatch.block), dispatch.block.arg_types)
+        return 0
     if dispatch.is_move:
         from merlin.compiler.interface.moves import mapping as require_moves
 
@@ -384,16 +395,11 @@ def _verify_dispatch(dispatch, design, pins):
             require_moves(design, mapping, moves)
         return 0
     if dispatch.is_elementwise:
-        from merlin.compiler.interface.elementwise import mapping as require_mapping, recognize
+        from merlin.compiler.interface.elementwise import mapping as require_mapping
 
-        if design is None:
-            dispatch.elementwise()
-        else:
-            declared = design.software.get("elementwise_mappings", {}).get(mapping)
-            if declared is None:
-                raise InterfaceError("elementwise dispatch requires a declared elementwise mapping")
-            operations = design.numerics["elementwise"][declared["semantics"]]["operations"]
-            require_mapping(design, mapping, recognize(dispatch.block, operations))
+        computed = dispatch.elementwise(design)
+        if design is not None:
+            require_mapping(design, mapping, computed)
         return 0
     if attrs.get("kind") == builtin.StringAttr("tile"):
         from merlin.common.digest import is_sha256

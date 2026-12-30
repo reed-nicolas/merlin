@@ -11,6 +11,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import time
 from dataclasses import dataclass, replace
 from pathlib import Path
 
@@ -26,6 +27,8 @@ from merlin.oot.repository.manifest import DEVICE_IMAGE, PLACED_INPUTS, MANIFEST
 from merlin.runtime.artifact import check_artifact
 
 COMPILE_SCHEMA = "merlin.oot.compile"
+SANDBOX_TRIES = 5  # A hidden file of another process can vanish while bubblewrap covers it.
+SYSTEM = ("/bin", "/etc", "/lib", "/lib64", "/nix/store", "/sbin", "/usr")
 
 
 def _followed(path: Path):
@@ -66,14 +69,24 @@ class CompileSandbox:
         """Expose only this case's generated source and outputs inside a masked temp root."""
         return replace(self, writable=(*self.writable, scratch.resolve()))
 
-    def argv(self, read=(), environment=None) -> list[str]:
-        # A missing path has nothing to hide during one compile. Naming it would make each sandbox create and
-        # remove a placeholder there, and concurrent sandboxes then fail on each other's.
+    def argv(self, cwd: Path, read=(), environment=None) -> list[str]:
+        """A bubblewrap prefix with no network, in which only the paths that :func:`confined` grants exist."""
+        # A missing path has nothing to hide during one compile.
         access = confined(read, self.writable, (path for path in self.denied if path.exists()), environment)
-        entries = ", ".join(f'{json.dumps(path)}="{mode}"' for path, mode in access.items())
-        profile = f'{{filesystem={{{entries}}}, network={{enabled=false}}}}'
-        return ["codex", "sandbox", "-c", f"permissions.merlin-grade={profile}", "-c",
-                'default_permissions="merlin-grade"', "--"]
+        del access[":minimal"], access[":project_roots"]
+        granted = {path: "read" for path in SYSTEM if os.path.exists(path)} | access | {str(cwd.resolve()): "write"}
+        access = granted | {path: mode for path, mode in access.items() if mode == "deny"}
+        mounts = []
+        for path, mode in sorted(access.items(), key=lambda row: len(Path(row[0]).parts)):
+            if mode == "deny":
+                if os.path.realpath(path) == path:  # what a link names is denied under its own name
+                    mounts += ["--tmpfs", path] if os.path.isdir(path) else ["--ro-bind", "/dev/null", path]
+            elif mode == "write":
+                mounts += ["--bind", path, path]
+            elif not set(SYSTEM).intersection(map(str, Path(path).parents)):
+                mounts += ["--symlink", os.readlink(path), path] if os.path.islink(path) else ["--ro-bind", path, path]
+        return ["bwrap", "--die-with-parent", "--unshare-net", "--unshare-pid", "--unshare-ipc", "--dev", "/dev",
+                "--proc", "/proc", "--tmpfs", "/tmp", *mounts, "--remount-ro", "/", "--"]
 
 
 @contextlib.contextmanager
@@ -165,6 +178,7 @@ def run_command(
 ) -> str:
     """Run a manifest command (with ``env`` added to the environment); return "" on success, else why it failed."""
     values = {"python": sys.executable, "repo": str(repo), **values}
+    deadline = time.monotonic() + timeout_s
     try:
         with (_own_folders(jail, values) as jail,
               _compile_env(repo, values, env, temporary_parent=jail and jail.writable[-1]) as environment,
@@ -172,18 +186,17 @@ def run_command(
               _command_design_context(repo, supplied, environment, jail and jail.writable[-1]) as invocation):
             handed = {path if path.is_dir() else path.parent for path in map(Path, invocation.values()) if path.is_absolute()}
             command = [a.format(**invocation) if "{" in a else a for a in argv]
-            if jail is not None:
-                # Codex lists the placeholders it mounts over a folder's missing protected names in its temporary folder.
-                # Sandboxes that share a working folder must share that list, so only the command is told its own folder.
-                command = [*jail.argv(handed, environment), "env", f"TMPDIR={environment['TMPDIR']}", *command]
-                environment = {**environment, "TMPDIR": tempfile.gettempdir()}
-            with phase_usage.launch("compile", command, cwd=repo, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                  text=True, env=environment, start_new_session=True) as proc:
-                try:
-                    stdout, stderr = proc.communicate(timeout=timeout_s)
-                except BaseException:
-                    _stop_compile(proc)
-                    raise
+            for _ in range(SANDBOX_TRIES if jail is not None else 1):
+                jailed = [*(jail.argv(repo, handed, environment) if jail is not None else []), *command]
+                with phase_usage.launch("compile", jailed, cwd=repo, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                        text=True, env=environment, start_new_session=True) as proc:
+                    try:
+                        stdout, stderr = proc.communicate(timeout=max(0, deadline - time.monotonic()))
+                    except BaseException:
+                        _stop_compile(proc)
+                        raise
+                if not (proc.returncode and stderr.startswith("bwrap: ")):
+                    break
     except subprocess.TimeoutExpired:
         return f"timed out after {timeout_s:.0f}s"
     except (OSError, ValueError) as exc:

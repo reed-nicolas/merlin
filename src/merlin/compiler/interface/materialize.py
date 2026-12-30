@@ -17,7 +17,6 @@ from dataclasses import replace
 from math import prod
 from typing import Any
 
-from xdsl.dialects import func
 from xdsl.dialects.builtin import (
     ArrayAttr,
     DenseArrayBase,
@@ -32,6 +31,7 @@ from xdsl.dialects.builtin import (
 from xdsl.ir import Block, BlockArgument, Operation, Region
 from xdsl.rewriter import InsertPoint, Rewriter
 
+from merlin.compiler.discovery.contraction import float_factors
 from merlin.compiler.frontend import ir
 from merlin.compiler.interface import COMMIT, CONV2D, DISPATCH, MATMUL, YIELD, op_name
 from merlin.compiler.interface.window import attributes as window_attributes
@@ -67,6 +67,9 @@ def _computation(ops: list[Any], region: dict[str, Any]) -> tuple[list[list[Any]
     """Per product (lhs, rhs, bias or None, epilogue, scale, anchor), the region's outputs, and its operations."""
     members = [ops[i] for i in region["ops"]]
     parameters = region["parameters"]
+    if "transposed" in parameters:
+        factors = float_factors(members[0], transposed=parameters["transposed"])
+        return [[*factors, None, [], None, None]], [members[-1].results[0]], members
     if "products" in region:
         entries = [_computation(ops, product) for product in region["products"]]
         return [entry[0][0] for entry in entries], [entry[1][0] for entry in entries], members
@@ -181,6 +184,11 @@ def _structured_dispatch(unit, region, sites, products, outputs, result_types, m
     else:
         mapper = dict(zip(operands, block.args, strict=True))
         selected = set(members)
+        if "transposed" in region["parameters"]:
+            lhs, rhs = (value.owner for value in members[0].inputs)
+            selected |= {lhs, rhs}
+            if region["parameters"]["transposed"]:
+                selected.add(rhs.inputs[0].owner)
 
         def clone(op):
             for child in op.walk():
@@ -280,19 +288,11 @@ def _argument_index(value: Any) -> int | None:
 
 def _elementwise_dispatch(module, unit, region, sites, members, positions, names, trace_origins):
     from merlin.compiler.discovery.elementwise import computation
-    from merlin.compiler.interface.elementwise import emit_binary
     from merlin.compiler.placement.outlined import insert_boundary
 
     sources, recovered, body = computation(members[-1], positions, shared_setup=trace_origins)
     if recovered != tuple(members):
         raise OutlineError(f"{sites}: the selected elementwise region changed before outlining")
-    lane = region["parameters"]["elementwise"]
-    if members[-1].doc is None and lane.get("nan") is not None and lane.get("immediate_bits") is not None:
-        block = Block(arg_types=[source.type for source in sources])
-        empty, compute = emit_binary({"operations": [lane["operation"]], **lane}, block.args[0], lane["immediate_bits"])
-        compute.attributes.update(members[-1].attributes)
-        block.add_ops([empty, compute, func.ReturnOp(*compute.results)])
-        body = Region(block)
     return insert_boundary(module, sources, body, unit, region["mapping"], "elementwise", sites, names=names)
 
 
@@ -312,10 +312,10 @@ def outline(function: Any, placed: list[tuple[str, dict[str, Any], list[str]]], 
     position = {op: i for i, op in enumerate(ops)}
 
     def computation(region):
-        if not region["parameters"].keys() & {"elementwise", "moves"}:
+        if not region["parameters"].keys() & {"elementwise", "moves"} and region.get("kind") != "region":
             return _computation(ops, region)
         if module is None:
-            raise OutlineError("elementwise and move dispatches require the placed-function representation")
+            raise OutlineError("elementwise, move and region dispatches require the placed-function representation")
         members = [ops[index] for index in region["ops"]]
         if "moves" in region["parameters"]:
             from merlin.compiler.discovery.moves import marked_outputs
@@ -367,6 +367,14 @@ def outline(function: Any, placed: list[tuple[str, dict[str, Any], list[str]]], 
                                        sha256=region["parameters"]["moves"]["sha256"])
             Rewriter.insert_op(dispatch, point)
             results = dispatch.results
+        elif region.get("kind") == "region":
+            from merlin.compiler.discovery.regions import computation as clone
+            from merlin.compiler.placement.outlined import insert_boundary
+
+            sources, body, _ = clone(members)
+            dispatch = insert_boundary(module, sources, Region(body), unit, region["mapping"], "region", sites, names=names)
+            Rewriter.insert_op(dispatch, point)
+            results = dispatch.results
         elif region["parameters"].keys() & PACKING:
             dispatch, results = _group_products(unit, region, sites, products, outputs, kinds, point, module=module,
                                                   names=names)
@@ -414,7 +422,7 @@ def outline(function: Any, placed: list[tuple[str, dict[str, Any], list[str]]], 
     if block is entry:
         eliminate_dead(function)
     attrs = {dispatch: dispatch.attributes for dispatch in dispatches}
-    definitions, boundaries = {}, (StringAttr("elementwise"), StringAttr("move"))
+    definitions, boundaries = {}, tuple(map(StringAttr, ("elementwise", "move", "region")))
     if module is not None:
         from merlin.compiler.placement.outlined import PLACEMENT, dispatches as outlined_dispatches
 

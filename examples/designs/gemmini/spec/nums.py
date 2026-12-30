@@ -79,6 +79,8 @@ def numerics(target: str | None = None) -> Numerics:
             scaled=Readout.SCALED_F32,
             shift_rne=Readout.SHIFT_EVEN,
             requant_half_up=Readout.SHIFT_HALF_UP,
+            wrapped=Readout.WRAPPED,
+            rectified=Readout.RECTIFIED,
         ),
         elementwise=LANES,
         unresolved=("Integer-shift and half-up software requantization require separate path bindings.",),

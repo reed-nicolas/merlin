@@ -16,18 +16,22 @@ scales     as ``scale``, with one factor per group of output columns; a direct
            convolution has this form unless it narrows at a factor of one, without ReLU
 =========  ===================================================================
 
-``dispatch`` is a bare 2-D product committed in ``i32``; ``dispatch_bias_relu_scale``
+``dispatch`` is a bare 2-D product committed in ``i32``, or one of short floats whose sums are
+rounded to the format of the result (the mapping names both formats); ``dispatch_bias_relu_scale``
 absorbs a whole quantized epilogue. Which form a model's dispatches take is decided
 when Merlin lowers it: legality from the design description, the choice among legal
 alternatives from the repository's plan (``global-opt/plan.json``). A compiler that lists
 ``scales`` also receives the ``scale`` form, whose columns all share one factor. The semantics are
 ``merlin.compiler.interface`` and ``merlin.verification.interface``.
 
-``dispatch_elementwise`` identifies tensor work that is not a product on the outlined boundary: a
-strict BF16 lane body, a saturating sum of two byte tensors or a byte maximum pool. It must match
-a declared elementwise mapping.
+``dispatch_elementwise`` identifies tensor work that is not a product on the outlined boundary: an
+operation on each element of tensors of any size, a strict BF16 lane body, a saturating sum of two
+byte tensors or a byte maximum pool. It must match a declared elementwise mapping.
 ``dispatch_move`` identifies static moves of one element type into tiles of a declared
 move mapping.
+``dispatch_region`` identifies a body whose every output is a weighted sum of inputs plus
+a constant, optionally read out through a declared exit. The body must match a declared
+region mapping the manifest lists.
 """
 
 from __future__ import annotations
@@ -51,6 +55,8 @@ def parse_form(name: str) -> frozenset[str]:
         return frozenset({"tile"})
     if name == "dispatch_elementwise":
         return frozenset({"elementwise"})
+    if name == "dispatch_region":
+        return frozenset({"region"})
     if name == "dispatch_move":
         return frozenset({"move"})
     head, *features = name.split("_")
@@ -87,6 +93,8 @@ def _readout_feature(scale, *, window=False, relu=False):
 
 def region_form(region: dict[str, Any]) -> str:
     """The form that materializing a discovered region will produce."""
+    if region.get("kind") == "region":
+        return "dispatch_region"
     params = region["parameters"]
     if "elementwise" in params:
         return "dispatch_elementwise"
@@ -104,9 +112,20 @@ def region_form(region: dict[str, Any]) -> str:
     return form_name(features)
 
 
+def legal_regions(design) -> list[str]:
+    """Declared region mappings whose instructions a compiler may use."""
+    from merlin.contracts.isa.policy import forbidden, instruction_uses
+
+    prohibited = forbidden(design)
+    return [name for name in design.software.get("region_mappings", {})
+            if not prohibited.keys() & instruction_uses(design, name).keys()]
+
+
 def supports_region(manifest, region):
     if region.get("kind") == "bound_tile":
         return "dispatch_tile" in manifest.accepts and region["mapping"] in manifest.tile_mappings
+    if region.get("kind") == "region":
+        return region["mapping"] in manifest.region_mappings
     params = region["parameters"]
     return accepts_form(manifest.accepts, region_form(region)) and (
         DIRECT_CONVOLUTION not in params or DIRECT_CONVOLUTION in manifest.dispatch_schedules
@@ -167,7 +186,7 @@ def forms_of(text: str, *, dialects=()) -> list[dict[str, Any]]:
                 rows.append({"form": "dispatch_tile", "unit": attrs["unit"].data, "sites": [],
                              "mapping": attrs["mapping"].data, "body": "outlined"})
                 continue
-            if dispatch.is_elementwise or dispatch.is_move:
+            if dispatch.is_elementwise or dispatch.is_move or dispatch.is_region:
                 rows.append({"form": f"dispatch_{attrs['kind'].data}", "unit": dispatch.unit,
                              "sites": list(dispatch.sites), "mapping": dispatch.mapping, "body": "outlined"})
                 continue
@@ -222,7 +241,7 @@ def program(form: str, m: int, k: int, n: int, *, unit: str, batch: int = 1, sca
     Arguments are the left operand(s), the right operand and the bias, in that order;
     the results are the committed values. ``unit`` names the dispatch's unit.
     """
-    if form in {"dispatch_tile", "dispatch_elementwise", "dispatch_move"}:
+    if form in {"dispatch_tile", "dispatch_elementwise", "dispatch_move", "dispatch_region"}:
         raise FormError("this dispatch form requires an outlined program and an explicit design mapping")
     features = parse_form(form)
     if "scales" in features:
@@ -273,33 +292,55 @@ def program(form: str, m: int, k: int, n: int, *, unit: str, batch: int = 1, sca
 '''
 
 
-def placed_program(form, m, k, n, *, design, batch=1, scale=1.0):
-    """Draw a standard MLIR witness for an accepted signed INT8 form."""
-    from xdsl.dialects import builtin, func
-    from xdsl.ir import Block, Region
+def _float_product(design):
+    """The mapping and the formats of a drawn matmul if they are short floats, and None if it is signed INT8."""
+    from merlin.compiler.interface.tiles import product_formats
 
-    from merlin.compiler.frontend import ir
+    floats = product_formats(design)
+    if "matmul" in design.software["mappings"].keys() - floats.keys():
+        return None
+    if not floats:
+        raise FormError(f"{design.name} declares no matmul mapping that a program can be drawn for")
+    return next(iter(floats.items()))
+
+
+def placed_program(form, m, k, n, *, design, batch=1, scale=1.0, transposed=None, same=False):
+    """Draw a standard MLIR witness for an accepted form: signed INT8, or FP8 if that is what the design multiplies.
+
+    An FP8 product reads its second factor by its other axis if the mapping loads it so, or as ``transposed`` says. With
+    ``same`` it reads one tensor twice.
+    """
+    from xdsl.dialects import builtin, func
+    from xdsl.ir import Block
+
     from merlin.compiler.interface import structured
-    from merlin.compiler.placement import outlined
     from merlin.contracts.numerics.readout import column_scale
 
-    if form in {"dispatch_elementwise", "dispatch_move", "dispatch_tile"}:
+    if form in {"dispatch_elementwise", "dispatch_move", "dispatch_region", "dispatch_tile"}:
         raise FormError("generate this dispatch from its design mapping, not signed contraction geometry")
     features = parse_form(form)
     lead = (batch,) if "batched" in features else ()
-    lhs = builtin.TensorType(builtin.i8, (*lead, m, k))
-    rhs = builtin.TensorType(builtin.i8, (*lead, k, n))
+    mapping, (operand, rounded) = "matmul", (builtin.i8, None)
+    if found := _float_product(design):
+        mapping, (operand, rounded) = found
+        if features - {"batched"}:
+            raise FormError(f"placement sends no {form} for the matmul mapping {mapping!r} of {design.name}")
+    if transposed is None:
+        transposed = rounded is not None and design.software["mappings"][mapping]["transpose_weights"]
+    lhs = builtin.TensorType(operand, (*lead, m, k))
+    rhs = builtin.TensorType(operand, (*lead, n, k) if transposed else (*lead, k, n))
     bias_type = builtin.TensorType(builtin.i32, (n,))
-    inputs = [lhs] * (2 if "shared" in features else 1) + [rhs]
-    resident = [len(inputs) - 1]
+    inputs = [lhs] if same else [lhs] * (2 if "shared" in features else 1) + [rhs]
+    resident = [] if same else [len(inputs) - 1]
     if "bias" in features:
         resident.append(len(inputs))
         inputs.append(bias_type)
     inner = Block(arg_types=inputs)
-    weight = inner.args[resident[0]]
+    weight = inner.args[resident[0] if resident else 0]
     outputs = []
-    for activation in inner.args[:resident[0]]:
-        result = structured.signed_dot(inner, activation, weight)
+    for activation in inner.args[:resident[0] if resident else 1]:
+        result = (structured.signed_dot(inner, activation, weight) if rounded is None else
+                  structured.float_dot(inner, activation, weight, rounded, transposed=transposed))
         if "bias" in features:
             result = structured.bias_add(inner, result, inner.args[-1])
         if "relu" in features:
@@ -313,26 +354,43 @@ def placed_program(form, m, k, n, *, design, batch=1, scale=1.0):
                 scale * (1 + column // columns / 8) for column in range(n)))
         outputs.append(result)
     inner.add_op(func.ReturnOp(*outputs))
-    result_types = [value.type for value in outputs]
-    host = func.FuncOp("forward", (inputs, result_types))
+    retain = {"retain": builtin.StringAttr("rhs")} if "shared" in features else {}
+    return _placed(design, mapping, form, inner, resident, **retain)
+
+
+def region_program(design, mapping: str, body) -> str:
+    """The program whose only work is one ``dispatch_region`` holding ``body``."""
+    from xdsl.dialects import builtin
+
+    return _placed(design, mapping, "dispatch_region", body, [], kind=builtin.StringAttr("region"))
+
+
+def _placed(design, mapping, form, body, resident, **extra):
+    from xdsl.dialects import builtin, func
+    from xdsl.ir import Region
+
+    from merlin.compiler.frontend import ir
+    from merlin.compiler.placement import outlined
+
+    result_types = body.last_op.operand_types
+    host = func.FuncOp("forward", (body.arg_types, result_types))
     module = builtin.ModuleOp([host], {outlined.UNITS: builtin.DictionaryAttr({
         design.name: builtin.StringAttr(design.sha256),
     })})
-    attrs = {"unit": builtin.StringAttr(design.name), "mapping": builtin.StringAttr("matmul"),
+    attrs = {"unit": builtin.StringAttr(design.name), "mapping": builtin.StringAttr(mapping),
              "sites": builtin.ArrayAttr([builtin.StringAttr(form)]),
              "resident": builtin.DenseArrayBase.from_list(builtin.i64, resident),
-             "resident_results": builtin.DenseArrayBase.from_list(builtin.i64, [])}
-    if "shared" in features:
-        attrs["retain"] = builtin.StringAttr("rhs")
-    call = outlined.insert(module, host.args, result_types, Region(inner), attrs)
+             "resident_results": builtin.DenseArrayBase.from_list(builtin.i64, []), **extra}
+    call = outlined.insert(module, host.args, result_types, Region(body), attrs)
     host.body.block.add_ops([call, func.ReturnOp(*call.results)])
     module.verify()
     outlined.verify(module, [design])
     return ir.print_generic(module)
 
 
-def draw_shape(rng: random.Random, form: str, max_dim: int) -> tuple[dict[str, int], dict[str, Any]]:
-    """A random shape for ``form`` and the keyword arguments :func:`program` needs beyond it."""
+def draw_shape(rng: random.Random, form: str, max_dim: int, design=None) -> tuple[dict[str, int], dict[str, Any]]:
+    """A random shape for ``form`` and the keyword arguments :func:`program` needs beyond it, or with a ``design``
+    :func:`placed_program`."""
     features = parse_form(form)
     m, k, n = (rng.randint(1, max_dim) for _ in range(3))
     shape = {"m": m, "k": k, "n": n}
@@ -342,6 +400,12 @@ def draw_shape(rng: random.Random, form: str, max_dim: int) -> tuple[dict[str, i
     if features & {"scale", "scales"}:
         # A scale exactly representable in f32, small enough that results use the whole int8 range.
         extra["scale"] = (1 + rng.randint(0, 7) / 8) * 2.0 ** -rng.randint(8, 14)
+    if design is not None and (found := _float_product(design)):
+        extra["transposed"] = design.software["mappings"][found[0]]["transpose_weights"] and rng.random() < 0.75
+        if rng.random() < 0.125:
+            extra["same"], shape["n"] = True, m
+            if not extra["transposed"]:
+                shape["k"] = m
     return shape, extra
 
 
@@ -354,4 +418,4 @@ def evaluate(text: str, arguments: list[Any]) -> list[Any]:
 
 
 __all__ = ["FEATURES", "FormError", "accepts_form", "draw_shape", "evaluate", "form_name", "form_of", "forms_of", "is_form",
-           "parse_form", "program"]
+           "legal_regions", "parse_form", "program", "region_program"]

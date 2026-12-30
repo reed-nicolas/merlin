@@ -7,7 +7,7 @@ from tempfile import mkdtemp
 
 from merlin.oot.grading.archive import ARCHIVE
 from merlin.common.digest import is_sha256, sha256_file, write_pretty_json
-from merlin.oot.grading.measurement import INDEX, WARM_PROTOCOL, genuine_cycles
+from merlin.oot.grading.measurement import INDEX, WARM_PROTOCOL, genuine_cycles, status as timing_status
 from merlin.oot.grading.paper import CATALOG_SHA256
 from merlin.oot.grading.run import geomean
 
@@ -68,8 +68,7 @@ def _firesim_result(path, source):
             or profile.get("hw_config") != PAPER_HW_CONFIG):
         raise ValueError(f"{case}: FireSim replay did not identify the paper hardware")
     cycles = result.get("timed_cycles")
-    status = "failed" if not result["passed"] else "timed" if genuine_cycles(cycles) else "untimed"
-    return {"passed": result["passed"], "cycles": cycles, "status": status, "elf_sha256": digest,
+    return {"passed": result["passed"], "cycles": cycles, "status": timing_status(result["passed"], cycles), "elf_sha256": digest,
             "detail": result.get("detail")}
 
 
@@ -176,7 +175,7 @@ def compare(catalog, figure_data, out, *, coverage=None, firesim=None, libraries
             saved = results.get(case)
             if saved is None:
                 continue
-            status = ("failed" if not saved["passed"] else "timed" if genuine_cycles(saved["cycles"]) else "untimed")
+            status = timing_status(saved["passed"], saved["cycles"])
             detail = ", ".join(saved.get("timing_limitations", ())) or saved.get("detail")
             yield _candidate_point(case, macs, dict(saved, status=status, detail=detail), series=f"{system} (Spike)",
                                    source="pinned Annotated Spike")

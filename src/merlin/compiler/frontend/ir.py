@@ -13,7 +13,7 @@ from math import prod
 from typing import Any
 
 from xdsl.context import Context
-from xdsl.dialects.arith import Arith
+from xdsl.dialects.arith import Arith, FloatingPointLikeBinaryOperation
 from xdsl.dialects.builtin import Builtin, ModuleOp, SymbolRefAttr, TensorType
 from xdsl.dialects.cf import Cf
 from xdsl.dialects.func import CallOp, Func, FuncOp
@@ -22,17 +22,27 @@ from xdsl.dialects.math import Math
 from xdsl.dialects.scf import Scf
 from xdsl.dialects.tensor import Tensor
 from xdsl.ir import Dialect, ErasedSSAValue
+from xdsl.irdl import irdl_op_definition, traits_def
 from xdsl.printer import Printer
-from xdsl.traits import SymbolTable
+from xdsl.traits import Pure, SymbolTable
 from xdsl.utils.symbol_table import SymbolTableCollection
 
 from merlin.common.xdsl_parse import DenseFloatParser
+
+
+@irdl_op_definition
+class RemfOp(FloatingPointLikeBinaryOperation):
+    """MLIR's ``arith.remf``, which xDSL does not define. The result has the sign of the dividend, as C's ``fmod``."""
+
+    name = "arith.remf"
+    traits = traits_def(Pure())
 
 
 def context(*, dialects: tuple[Dialect, ...] = ()) -> Context:
     ctx = Context(allow_unregistered=True)
     for dialect in (Builtin, Func, Arith, Math, Linalg, Tensor, Scf, Cf, *dialects):
         ctx.load_dialect(dialect)
+    ctx.load_op(RemfOp)
     return ctx
 
 
@@ -170,20 +180,25 @@ def is_zero_splat(value: Any) -> bool:
 
 def fp32_matmul(op: Any) -> bool:
     """Recognize a zero-initialized, rank-two FP32 matrix product from maps, scalar body and SSA edges."""
-    return op.name == "linalg.matmul" and _fp32_product(op, rank=2)
+    return _canonical_product(op, rank=2)
 
 
 def fp32_batched_matmul(op: Any) -> bool:
     """Recognize independent FP32 products over a common batch axis."""
-    return (op.name == "linalg.generic"
-            and _iterators(op) == ["parallel", "parallel", "parallel", "reduction"]
-            and _fp32_product(op, rank=3))
+    return _canonical_product(op, rank=3)
 
 
-def _fp32_product(op, *, rank):
-    if (len(op.inputs) != 2 or len(op.outputs) != 1
+def float_product(op: Any) -> bool:
+    """Recognize a zero-initialized matrix product, or independent ones over a first axis, in BF16 or FP32."""
+    return any(_canonical_product(op, rank=rank, element=element) for rank in (2, 3) for element in ("bf16", "f32"))
+
+
+def _canonical_product(op, *, rank, element="f32"):
+    if (op.name != ("linalg.matmul" if rank == 2 else "linalg.generic")
+            or rank == 3 and _iterators(op) != ["parallel"] * 3 + ["reduction"]
+            or len(op.inputs) != 2 or len(op.outputs) != 1
             or len(op.results) != 1 or op.results[0].type != op.outputs[0].type
-            or any(element_type(v.type) != "f32" or len(v.type.get_shape()) != rank for v in op.operands)
+            or any(element_type(v.type) != element or len(v.type.get_shape()) != rank for v in op.operands)
             or not is_zero_splat(op.outputs[0])):
         return False
     maps = op.properties.get("indexing_maps")
@@ -197,6 +212,11 @@ def _fp32_product(op, *, rank):
     return (tuple(mul.operands) == tuple(block.args[:2])
             and (tuple(add.operands) == add_terms or rank == 3 and tuple(add.operands) == add_terms[::-1])
             and tuple(end.operands) == (add.result,))
+
+
+def has_matmul_maps(op: Any) -> bool:
+    return (op.name == "linalg.generic" and _maps(op) in _MATMUL_MAPS
+            and _iterators(op) == ["parallel"] * (len(_iterators(op)) - 1) + ["reduction"])
 
 
 def matrix_shape(op: Any) -> tuple[int, ...]:
@@ -220,13 +240,8 @@ def integer_contraction_derivation(op: Any) -> dict | None:
         return None
     if [element_type(v.type) for v in (*op.inputs, op.outputs[0])] != ["i8", "i8", "i32"]:
         return None
-    rank = len(_iterators(op))
-    window = _maps(op)[1:] == _WINDOW_MAPS
-    reductions = 3 if window else 1
-    if (not window and _maps(op) not in _MATMUL_MAPS
-            or _iterators(op) != ["parallel"] * (rank - reductions) + ["reduction"] * reductions):
-        return None
-    if not is_zero_splat(op.outputs[0]):
+    window = _maps(op)[1:] == _WINDOW_MAPS and _iterators(op) == ["parallel"] * 4 + ["reduction"] * 3
+    if not (window or has_matmul_maps(op)) or not is_zero_splat(op.outputs[0]):
         return None
     equation = _signed_dot_body(op.body.block)
     if equation is None:
@@ -284,10 +299,16 @@ def float_contraction(op: Any) -> bool:
 
 
 def integer_reduction(op: Any) -> bool:
-    """A reduction generic accumulating with integer multiplication (must be a contraction)."""
+    """A reduction generic accumulating with integer multiplication."""
     if op.name != "linalg.generic" or "reduction" not in _iterators(op):
         return False
     return "arith.muli" in {o.name for o in op.body.block.ops}
+
+
+def byte_product(op: Any) -> bool:
+    """An ``i8 x i8 -> i32`` multiply-accumulate of any sign, map or start: what a capture's census counts."""
+    return (integer_reduction(op) and "arith.addi" in {o.name for o in op.body.block.ops}
+            and {element_type(v.type) for v in op.inputs} == {"i8"} and element_type(op.outputs[0].type) == "i32")
 
 
 def census(module: ModuleOp) -> dict[str, Any]:

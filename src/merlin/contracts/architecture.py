@@ -24,6 +24,7 @@ from .programming import (
     AddressSpace,
     CatalogT,
     ConfigT,
+    LinearRegion,
     MatrixCapability,
     MatrixOperands,
     Memory,
@@ -183,6 +184,7 @@ class Compute:
     matrix: tuple[MatrixCapability, ...] = ()
     vector: VectorUnit = field(default_factory=lambda: VectorUnit({}))
     readouts: dict[str, Record] = field(default_factory=dict)
+    regions: dict[str, LinearRegion] = field(default_factory=dict)
 
     indexed: tuple[Kernel, ...] = ()
 
@@ -387,17 +389,12 @@ class DirectPort:
         )
 
 
-class Capability(Protocol):
-    def bind(self, record: Record) -> None: ...
-
-
 @dataclass(frozen=True)
 class Option:
-    """Extra capabilities available only under a validated hardware profile."""
+    """A validated hardware profile that provides what the design declares."""
 
     key: str
     selection: Selection
-    capabilities: tuple[Capability, ...]
 
 
 class Architecture(Software[ConfigT, CatalogT], Generic[ConfigT, CatalogT]):
@@ -456,6 +453,7 @@ class Architecture(Software[ConfigT, CatalogT], Generic[ConfigT, CatalogT]):
             dot=self.engines.matrix,
             indexed=self.engines.indexed,
             readouts=self.engines.readouts,
+            regions=self.engines.regions,
             lanes=self.engines.vector.mappings,
             references=self.engines.vector.references,
             programming=self.issue.protocol,
@@ -473,8 +471,6 @@ class Architecture(Software[ConfigT, CatalogT], Generic[ConfigT, CatalogT]):
         option = self.profile(profile)
         if not option.key or option.key in record["config"]["parameters"]:
             raise ValueError("expected a new profile key")
-        for capability in option.capabilities:
-            capability.bind(record)
         option.selection.bind(record, option.key)
 
     def target(self) -> SoftwareTarget:

@@ -61,14 +61,17 @@ toolchain they are linked with is :class:`~merlin.runtime.toolchain.Tools`.
 
 from __future__ import annotations
 
+import gc
 import json
 import math
+import multiprocessing
 import os
 import shutil
 import tempfile
+import threading
 import time
 from collections.abc import Callable
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 
@@ -94,6 +97,7 @@ from merlin.oot.engines import (
 from merlin.oot.grading.input import compile_case
 from merlin.oot.grading.probe import (
     ABIS,
+    UNWRITTEN,
     Program,
     _jail,
     _run,
@@ -108,12 +112,11 @@ from merlin.runtime.artifact import link_input
 from merlin.runtime.host_phase import HostProfile
 from merlin.runtime.toolchain import Tools
 from merlin.verification import reference
-from merlin.verification.numerical import load_program
+from merlin.verification.numerical import is_float, load_program
 
 LoadIO = Callable[[], tuple[list[np.ndarray], list[np.ndarray]]]
 
 ABI = ABIS[0]
-FLOATS = ("f32", "f64")
 
 
 def _interface_inputs(capture, program, interface, text, inputs):
@@ -175,18 +178,21 @@ def run_interfaces(repo, bundle, program, variants, out, *, engine, sims=None, e
 # ---- the ABI and the harness ------------------------------------------------------------------
 
 
-def inputs_for(params: list[Param], seed: int, index: int) -> list[np.ndarray]:
-    """Seeded inputs: full-range int8, wider integers within +-2^20 (a bias stays a bias), floats standard normal."""
+def inputs_for(params: list[Param], seed: int, index: int, *, bound: int = 2**20) -> list[np.ndarray]:
+    """Seeded inputs: full-range int8, wider integers within ``bound`` (a bias stays a bias), floats standard normal."""
     rng = np.random.default_rng([seed, index])
     arrays = []
     for p in params:
         if p.output:
             continue
-        if p.element in FLOATS:
-            arrays.append(rng.standard_normal(size=p.shape).astype(reference.storage_dtype(p.element)))
+        if is_float(kind := reference.storage_dtype(p.element)):
+            arrays.append(rng.standard_normal(size=p.shape).astype(kind))
             continue
-        info = np.iinfo(reference.storage_dtype(p.element))
-        low, high = max(info.min, -(2**20)), min(info.max, 2**20)
+        if p.element == "i1":
+            arrays.append(rng.integers(0, 2, size=p.shape).astype(bool))
+            continue
+        info = np.iinfo(kind)
+        low, high = max(info.min, -bound), min(info.max, bound)
         arrays.append(rng.integers(low, high, size=p.shape, endpoint=True, dtype=info.dtype))
     return arrays
 
@@ -197,9 +203,12 @@ def program_inputs(program: Program, params: list[Param], target: str, env, seed
 
     A ``dispatch_tile`` program whose design tile has a bounded reference domain (a block-scaled floating tile:
     finite codes, scale codes in range, partial sums that fit their lanes) gets operands inside that domain,
-    because outside it the reference is undefined and the device need not agree with anything. Every other
+    because outside it the reference is undefined and the device need not agree with anything. A
+    ``dispatch_region`` program is legal for every input value, so its integers are full range. Every other
     program gets :func:`inputs_for`.
     """
+    if program.family == "dispatch_region":
+        return inputs_for(params, seed, index, bound=2**64)
     if program.mapping is not None:
         from merlin.contracts import load_design
         from merlin.contracts.dialects.virtual import sample_virtual_tile
@@ -214,10 +223,65 @@ def program_inputs(program: Program, params: list[Param], target: str, env, seed
     return inputs_for(params, seed, index)
 
 
+#: After the call, the harness checks a digest of each input and the guard bytes around each input and output.
+GUARD = 0xA5
+DIGEST_BASE = 0x9E3779B97F4A7C15
+MEMORY = f"""typedef uint64_t __attribute__((may_alias)) merlin_word;
+static inline uint64_t merlin_mix(uint64_t digest, uint64_t word) {{
+  return digest * {DIGEST_BASE:#x}u + (word ^ word >> 29);
+}}
+static uint64_t merlin_digest(const void *data, size_t size) {{
+  const merlin_word *words = data;
+  uint64_t digest = 0, rest = 0;
+  for (size_t i = 0; i < size / 8; ++i) digest = merlin_mix(digest, words[i]);
+  for (size_t i = size / 8 * 8; i < size; ++i) rest |= (uint64_t)((const unsigned char *)data)[i] << i % 8 * 8;
+  return size % 8 ? merlin_mix(digest, rest) : digest;
+}}
+static int merlin_damaged(const unsigned char *guard, size_t size) {{
+  const unsigned char *end = guard + size;
+  for (; guard < end && (uintptr_t)guard % 8; ++guard) if (*guard != {GUARD:#x}) return 1;
+  for (; end - guard >= 8; guard += 8) if (*(const merlin_word *)guard != {GUARD * 0x0101010101010101:#x}u) return 1;
+  for (; guard < end; ++guard) if (*guard != {GUARD:#x}) return 1;
+  return 0;
+}}
+"""
+
+
+def digest(value: np.ndarray) -> int:
+    """What ``merlin_digest`` returns for the bytes of ``value``: a polynomial in its mixed 64-bit words."""
+    data = value.tobytes()
+    words = np.frombuffer(data + bytes(-len(data) % 8), "<u8")
+    powers = np.full(words.size, DIGEST_BASE, np.uint64)
+    powers[:1] = 1
+    return int(((words ^ words >> np.uint64(29)) * np.multiply.accumulate(powers)[::-1]).sum(dtype=np.uint64))
+
+
+def guard_bytes(value: np.ndarray) -> int:
+    """The size of the zone on each side of a tensor: more than one row of it, in whole 64-byte lines."""
+    row = value.itemsize * (value.shape[-1] if value.ndim else 1)
+    return (row // 64 + 2) * 64
+
+
+def memory_checks(inputs, zoned) -> str:
+    """C that reports an input that changed, from ``(name, value)``, and a write around a tensor, from
+    ``(what, zones, bytes)`` with the C expressions of its two zones."""
+
+    def check(condition, what):
+        return f'  if ({condition}) {{ ++bad; printf("{MARKER} damage: {what}\\n"); }}\n'
+
+    return "".join([
+        *(check(f"merlin_digest({name}, {value.nbytes}) != {digest(value):#x}u", f"changed its input {name}")
+          for name, value in inputs),
+        *(check(f"merlin_damaged({zone}, {size})", f"wrote outside its {what}")
+          for what, zones, size in zoned for zone in zones)])
+
+
 HARNESS = """/* merlin oot run: {name}. Calls forward() once, timed with rdcycle, and checks every output element. */
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 
+{memory}
 {prototype};
 
 {arrays}
@@ -274,7 +338,7 @@ def _float_literal(value: float, ctype: str) -> str:
     return value.hex() + suffix
 
 
-def _array(ctype: str, name: str, values: np.ndarray, *, const: bool = True) -> str:
+def _literals(ctype: str, values: np.ndarray) -> str:
     values = np.asarray(values)
     if values.dtype.kind == "V":  # a storage-only float (bf16, f8E4M3FN): the C ABI carries its raw words
         values = values.view(f"<u{values.dtype.itemsize}")
@@ -282,36 +346,68 @@ def _array(ctype: str, name: str, values: np.ndarray, *, const: bool = True) -> 
         numbers = [_float_literal(float(v), ctype) for v in values.ravel()]
     else:
         numbers = [str(int(v)) for v in values.ravel()]
-    rows = ",\n  ".join(", ".join(numbers[i : i + 24]) for i in range(0, len(numbers), 24))
+    return ",\n  ".join(", ".join(numbers[i : i + 24]) for i in range(0, len(numbers), 24))
+
+
+def _array(ctype: str, name: str, values: np.ndarray, *, const: bool = True) -> str:
     qualifier = "static const " if const else ""
-    return f"{qualifier}{ctype} {name}[{len(numbers)}] __attribute__((aligned(64))) = {{\n  {rows}\n}};\n"
+    return (f"{qualifier}{ctype} {name}[{np.size(values)}] __attribute__((aligned(64))) = "
+            f"{{\n  {_literals(ctype, values)}\n}};\n")
 
 
-def harness(name: str, params: list[Param], inputs: list[np.ndarray], expected: list[np.ndarray]) -> str:
+def _guarded(ctype: str, name: str, size: int, fill: str, zone: int, *, const: str = "") -> str:
+    """An array ``name`` between two guard zones, ``<name>_held.before`` and ``<name>_held.after``."""
+    guard = f"{{[0 ... {zone - 1}] = {GUARD:#x}}}"
+    return (
+        f"static {const}struct {{ unsigned char before[{zone}]; {ctype} values[{size}] __attribute__((aligned(64))); "
+        f"unsigned char after[{zone}]; }} {name}_held __attribute__((aligned(64))) = {{{guard}, {{{fill}}}, {guard}}};\n"
+        f"{const}{ctype} *const {name} = {name}_held.values;\n")
+
+
+def _stored(param: Param, values: np.ndarray) -> np.ndarray:
+    """The bytes that :func:`_array`'s literals give an input. Every NaN is written as the same one."""
+    values = np.asarray(values, reference.storage_dtype(param.element))
+    return np.where(np.isnan(values), values.dtype.type(np.nan), values) if values.dtype.kind == "f" else values
+
+
+def harness(name: str, params: list[Param], inputs: list[np.ndarray], expected: list[np.ndarray], *,
+            exact_float: bool = False) -> str:
     """The C source that calls ``forward`` on ``inputs`` and compares its outputs with ``expected``.
 
     Integer outputs must match element for element; floating outputs as whole-phase grading compares
     them (:func:`merlin.oot.grading.phase.float_check`: exact, or within ``merlin.verification``'s float
-    policy), since a compiler that follows the IR may still sum or fuse in another order.
+    policy), since a compiler that follows the IR may still sum or fuse in another order. ``exact_float``
+    drops that allowance. A BF16 or FP8 output starts as the complement of its golden, which that check looks for, because the
+    sentinel of the other types can be an ordinary number there.
     """
-    from merlin.oot.grading.phase import float_check
-    from merlin.verification.numerical import FloatPolicy
+    from merlin.oot.grading.phase import float_check, float_limits
 
-    arrays = [_array(p.ctype, p.name, x) for p, x in zip([p for p in params if not p.output], inputs, strict=True)]
-    checks = []
+    arrays, checks, held, zoned = [], [], [], []
+
+    def guarded(kind, param, value, fill, const=""):
+        zone = guard_bytes(value)
+        arrays.append(_guarded(param.ctype, param.name, param.size, fill, zone, const=const))
+        zoned.append((f"{kind} {param.name}", (f"{param.name}_held.before", f"{param.name}_held.after"), zone))
+
+    for p, x in zip([p for p in params if not p.output], inputs, strict=True):
+        guarded("input", p, np.asarray(x), _literals(p.ctype, x), "const ")
+        held.append((p.name, _stored(p, x)))
     for p, want in zip([p for p in params if p.output], expected, strict=True):
         arrays.append(_array(p.ctype, f"{p.name}_expected", want))
+        kind = np.dtype(reference.storage_dtype(p.element))
+        limits = None if exact_float else float_limits(kind)
         # A sentinel, not zeros, so a forward() that writes nothing cannot pass on an all-zero result.
-        fill = f"{{[0 ... {p.size - 1}] = ({p.ctype})0x5a5a5a5a}}"
-        arrays.append(f"{p.ctype} {p.name}[{p.size}] __attribute__((aligned(64))) = {fill};\n")
-        if p.element in FLOATS:
-            check = float_check(p.name, np.asarray(want, reference.storage_dtype(p.element)), FloatPolicy())
+        guarded("result", p, want, _literals(p.ctype, ~np.asarray(want, kind).view(f"<u{kind.itemsize}")) if limits and kind.kind == "V"
+                else f"[0 ... {p.size - 1}] = ({p.ctype}){UNWRITTEN:#x}")
+        if limits:
+            check = float_check(p.name, np.asarray(want, kind), limits)
             checks.append(FLOAT_CHECK.format(check=check, name=p.name, marker=MARKER))
         else:
             checks.append(CHECK.format(size=p.size, name=p.name, marker=MARKER))
     return HARNESS.format(
         name=name, prototype=prototype(params), arrays="\n".join(arrays), call=", ".join(p.name for p in params),
-        checks="".join(checks), marker=MARKER, overrun=STACK_OVERRUN_EXIT,
+        checks="".join(checks) + memory_checks(held, zoned), marker=MARKER, memory=MEMORY,
+        overrun=STACK_OVERRUN_EXIT,
     )  # fmt: skip
 
 
@@ -344,7 +440,8 @@ class RunReport:
         return self.build_error is None and bool(self.results) and all(r.passed for r in self.results)
 
     def to_dict(self) -> dict:
-        return {**asdict(self), "passed": self.passed}
+        return {**asdict(self), "passed": self.passed,
+                **tally([{"name": r.program, "passed": r.passed} for r in self.results])}  # fmt: skip
 
 
 def run(
@@ -449,8 +546,10 @@ def run(
     return prune(report, out, keep=keep)
 
 
-#: How an engine run that read no result reads (merlin.oot.engines.base.read_result, Engine.run_one).
-NO_RESULT = ("with no result (a trap, hang or crash)", "timed out after")
+def gave_no_result(outcome: Outcome) -> bool:
+    """Whether the engine crashed on the program or the clock stopped it: another engine may still judge it."""
+    crashed = not outcome.passed and outcome.cycles is None and "with no result (a trap, hang or crash)" in outcome.detail
+    return outcome.passed is None or crashed
 
 
 def confirm_runtime(result: Outcome, choice: Choice, target: str, tools: Tools, timeout_s: float,
@@ -471,15 +570,15 @@ def confirm_runtime(result: Outcome, choice: Choice, target: str, tools: Tools, 
         "passed": rtl.passed, "cycles": rtl.cycles, "seconds": round(seconds, 3), "detail": rtl.detail,
     }
     if not rtl.passed:
-        result.passed = False
-        result.detail = f"{engine.name} confirmation failed: {rtl.detail}"
+        result.passed = rtl.passed
+        result.detail = f"{engine.name} confirmation {'failed: ' if rtl.passed is False else ''}{rtl.detail}"
 
 
 def escalate(repo: Path, report: RunReport, *, fidelity: str, count: int, families: tuple[str, ...] | None = None,
              max_dim: int = 96, sandbox: bool = False, timeout_s: float = 300.0, isa: str | None = None,
              tools: Tools | None = None, unpinned: bool = False, sims: Path | None = None, design: Path | None = None,
              jobs: int | None = None, priority: int | None = None, deny: tuple[Path, ...] = ()) -> RunReport:  # fmt: skip
-    """Run again on ``fidelity`` each program ``report``'s engine read no result for (a trap, crash or hang).
+    """Run again on ``fidelity`` each program ``report``'s engine read no result for (a trap, a crash or the time limit).
 
     For an engine that may reject code the hardware runs (one Spike extension crashed on
     the RTL-legal no-op address ``0xE0007FFF``; the vendored one does not, and escalation stays as the
@@ -488,8 +587,7 @@ def escalate(repo: Path, report: RunReport, *, fidelity: str, count: int, famili
     but is left out of the geomean and the speedup (``metrics.untimed``); its profile says ``escalated``.
     The programs are drawn again as ``report`` drew them (same count, seed, families and bound).
     """
-    crashed = [i for i, r in enumerate(report.results)
-               if not r.passed and r.cycles is None and any(m in r.detail for m in NO_RESULT)]  # fmt: skip
+    crashed = [i for i, r in enumerate(report.results) if gave_no_result(r)]
     if not crashed:
         return report
     manifest, plan = load(repo), resolve(repo)
@@ -537,20 +635,45 @@ def jobs_for(programs: int, given: int | None = None) -> int:
     return max(1, min(wanted, programs))
 
 
-def ordered(work, items, jobs: int, *, cost=None) -> list:
+_work = None  # what the forked workers of :func:`ordered` run; a fork inherits it, so it need not pickle
+
+
+def _forked(item):
+    return _work(item)
+
+
+def _can_fork() -> bool:
+    return threading.active_count() == 1  # a lock that another thread holds would stay locked in the fork
+
+
+def ordered(work, items, jobs: int, *, cost=None, processes: bool = False) -> list:
     """``[work(item) for item in items]``, with up to ``jobs`` items at once; results in the items' order.
 
-    Workers are threads: each item's work is subprocesses (the compiler, the linker, the
-    simulator), so the threads only wait. With ``cost`` (item -> number), the costliest items start
-    first. Workers run inside a CPU slot the caller holds (:func:`merlin.common.cpu_pool.carry`).
-    An exception in one item is raised after all finish.
+    Workers are threads, which suits work that waits for subprocesses. With ``processes`` they are forks of this
+    process, because threads parse IR one at a time. The work of a fork changes nothing here but its result, which has
+    to pickle.
+
+    With ``cost`` (item -> number), the costliest items start first. Workers run inside a CPU slot the caller holds
+    (:func:`merlin.common.cpu_pool.carry`). An exception in one item is raised after all finish.
     """
+    global _work
     items, work = list(items), cpu_pool.carry(work)
     if jobs <= 1 or len(items) <= 1:
         return [work(item) for item in items]
     order = sorted(range(len(items)), key=lambda i: -cost(items[i])) if cost else range(len(items))
-    with ThreadPoolExecutor(max_workers=jobs, thread_name_prefix="merlin-oot-run") as pool:
-        futures = {i: pool.submit(work, items[i]) for i in order}
+    if processes and _can_fork():
+        _work, call = work, _forked
+        workers = ProcessPoolExecutor(min(jobs, len(items)), mp_context=multiprocessing.get_context("fork"))
+        gc.freeze()  # a collection in a fork would otherwise copy every page of this process
+    else:
+        call, workers = work, ThreadPoolExecutor(max_workers=jobs, thread_name_prefix="merlin-oot-run")
+    try:
+        with workers as pool:
+            futures = {i: pool.submit(call, items[i]) for i in order}
+    finally:
+        if call is _forked:
+            _work = None
+            gc.unfreeze()
     return [futures[i].result() for i in range(len(items))]
 
 
@@ -627,7 +750,18 @@ def _key(identity: dict, program: Program, index: int, seed: int) -> str:
     return cache.key(program.name, {**identity, "program": program.text, "index": index, "seed": seed})
 
 
-def _reused(key: str) -> Outcome | None:
+def _engine_identity(report: RunReport, engine: Engine, isa: str | None, timeout_s: float) -> dict | None:
+    """What, besides the ELF, decides an execution; None when it must run again (as for :func:`_identity`)."""
+    build = report.engine_build or {}
+    if not build.get("pinned") or "1" in (os.environ.get("MERLIN_FINAL"), os.environ.get(FRESH_ENV)):
+        return None
+    from merlin.oot.repository.versions import SNAPSHOT_IGNORE
+
+    return {"engine": engine.name, "build": build, "run": engine.option.run, "isa": isa, "timeout_s": timeout_s,
+            "code": cache.tree_digest(Path(__file__).parents[1] / "engines", ignore=SNAPSHOT_IGNORE)}
+
+
+def _reused(key: str, same: str = "compiler, program") -> Outcome | None:
     entry = cache.lookup("runs", key)
     if entry is None:
         return None
@@ -636,7 +770,7 @@ def _reused(key: str) -> Outcome | None:
     except (OSError, ValueError):
         return None
     saved = raw.get("seconds", 0.0)
-    note = f" (reused: same compiler, program and engine build; {saved:.1f}s saved)"
+    note = f" (reused: same {same} and engine build; {saved:.1f}s saved)"
     return Outcome(**{**raw, "reused": True, "pruned": True, "seconds": 0.0, "detail": raw.get("detail", "") + note})
 
 
@@ -845,7 +979,8 @@ def _compile_and_link(repo, command, plan, program: Program, index: int, seed: i
         expected = reference.evaluate(reference.parse(program.text), inputs)
     inputs = compiled_inputs(dest / "compile", inputs, getattr(program.captured, "program", None))
     if goldens is None:
-        (dest / "harness.c").write_text(harness(program.name, params, inputs, expected))
+        (dest / "harness.c").write_text(harness(program.name, params, inputs, expected,
+                                               exact_float=program.exact_float))
         sources = [dest / "harness.c"]
     else:
         from merlin.oot.grading.phase import harness as phase_harness
@@ -881,6 +1016,20 @@ def geomean(values) -> float | None:
     return round(math.exp(sum(math.log(v) for v in values) / len(values)), 3) if values else None
 
 
+def tally(checks: list[dict]) -> dict:
+    """How many programs passed, failed and were not measured (``passed`` None), and the names of the last."""
+    states = [c["passed"] for c in checks]
+    return {"counts": {"passed": states.count(True), "failed": states.count(False), "not_measured": states.count(None)},
+            "not_measured": [c["name"] for c in checks if c["passed"] is None]}
+
+
+def unmeasured(checks: list[dict]) -> str:
+    """What a summary adds when a check was not measured, so nobody reads it as a wrong program; else nothing."""
+    found = tally(checks)
+    names = ", ".join(found["not_measured"])
+    return f"; {found['counts']['failed']} failed, {found['counts']['not_measured']} not measured ({names})" if names else ""
+
+
 def verdict(report: RunReport, baseline: RunReport | None = None, *, gate: bool = True,
             require_full_timing: bool = False, require_candidate_timing: bool = False) -> dict:
     """A grading verdict: one check per program, cycles (and speedups over ``baseline``) and the ELFs.
@@ -892,6 +1041,9 @@ def verdict(report: RunReport, baseline: RunReport | None = None, *, gate: bool 
     A correct program the engine could not time (an estimate may be missing) is neither a failure nor
     free: it passes, it is left out of the geomeans and the speedup (taken over the programs both
     versions were timed on), and it is named in ``metrics.untimed`` (``untimed_count``) and the summary.
+
+    A program the clock stopped is neither correct nor wrong: its check's ``passed`` is None, ``counts`` and
+    ``not_measured`` keep it apart from the failures, and the verdict does not pass.
 
     Candidate timing can be required independently to let a compiler recover cases the baseline
     could not time. The speedup still uses only cases with a genuine estimate on both sides.
@@ -914,7 +1066,7 @@ def verdict(report: RunReport, baseline: RunReport | None = None, *, gate: bool 
             if gate:
                 passed = passed and b is not None and b.passed
             if b is not None and not b.passed:  # a failing check is shown at every level: no cycles in it
-                detail = f"{'correct' if r.passed and gate else detail}; baseline failed: {b.detail}"
+                detail = f"{'correct' if r.passed and gate else detail}; baseline {'' if b.passed is None else 'failed: '}{b.detail}"
             if r.passed and b is not None and b.passed and r.cycles and b.cycles:  # an estimate may be missing
                 speedups[r.program] = round(b.cycles / r.cycles, 4)
                 detail += f", baseline {b.cycles} cycles, speedup {speedups[r.program]}x"
@@ -923,12 +1075,13 @@ def verdict(report: RunReport, baseline: RunReport | None = None, *, gate: bool 
         if not passed:
             # Only engine evidence can distinguish an interrupted simulation from a bad result.
             timeout = r.profile.get("timeout_s")
-            timed_out = (not r.passed and r.cycles is None and type(timeout) in (int, float)
-                         and math.isfinite(timeout) and timeout > 0)
+            timed_out = r.passed is None or (not r.passed and r.cycles is None and type(timeout) in (int, float)
+                                             and math.isfinite(timeout) and timeout > 0)
             if not timed_out or (gate and baseline is not None and (b is None or not b.passed)):
                 incorrect.append(r.program)
         if r.passed and (not r.cycles or (b is not None and b.passed and not b.cycles)):
             untimed.append(r.program)
+    found = tally(checks)
     for name, failed in (("build", report.build_error), ("baseline build", gate and baseline and baseline.build_error)):
         if failed:
             incorrect.insert(0, name)
@@ -975,16 +1128,16 @@ def verdict(report: RunReport, baseline: RunReport | None = None, *, gate: bool 
     passed = bool(checks) and all(c["passed"] for c in checks)
     if not passed:  # what is wrong, as opposed to too slow to time
         metrics["incorrect"] = incorrect
-    correct = sum(c["passed"] for c in checks)
+    correct = sum(bool(c["passed"]) for c in checks)
     # The summary says only what is correct: the agent's brief shows it at every feedback level, while
     # cycles and speedups (in metrics) reach the agent only at the performance level.
-    summary = f"{correct}/{len(checks)} programs correct on {report.engine} (seed {report.seed})"
+    summary = f"{correct}/{len(checks)} programs correct on {report.engine} (seed {report.seed}){unmeasured(checks)}"
     if untimed:
         summary += f"; {len(untimed)} correct with no cycle estimate (not timed, not scored)"
     if report.engine_build is not None and not engine_build["pinned"]:
         summary += f"; engine build {engine_build['state']}, not pinned"
     return {"passed": passed, "summary": summary, "checks": checks, "metrics": metrics, "artifacts": artifacts,
-            "seed": report.seed, "engine": report.engine, "programs": report.programs}  # fmt: skip
+            **found, "seed": report.seed, "engine": report.engine, "programs": report.programs}  # fmt: skip
 
 
 __all__ = [

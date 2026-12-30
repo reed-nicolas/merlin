@@ -97,6 +97,8 @@ Use `merlin oot index-study-tests` to link numerical, timing and proof evidence.
 
 The generated [manifest](../src/merlin/oot/repository/manifest.py) selects the compiler command. Its argument list must include `{input}` and `{out}`. Optional fields are `{python}`, `{repo}` and `{context}`. A placed program carries private tensor functions and ordinary host calls. The context gives the chosen recipe, knobs and available dispatches.
 
+`dispatch_region` is a linear tensor region: every output is a weighted sum of inputs plus a constant, and of matrix products of inputs when the row declares `products`. The manifest lists the design rows it takes in `region_mappings`, and Merlin places regions only for listed rows. The compile context names the row, exit, scale and relu, and the function body remains the definition.
+
 ```text
 merlin.placed ──► tile ──► isa ──┬──► LLVM routines + host calls
                                   └──► device image + ABI
@@ -124,9 +126,9 @@ For the Gemmini starter, each xDSL conversion implements `convert(text)`. Record
 <details>
 <summary>Dispatch forms and host fallback</summary>
 
-The manifest's `accepts` lists the supported forms. An unqualified `dispatch` is a 2-D signed i8 product with i32 accumulation. Modifiers appear in order, `batched`, `shared`, `bias`, `relu`, then `scale` or `scales`. One scale applies to all columns. Grouped scales use the declared `scale_columns`. Direct convolution with ReLU or nonunit scaling uses the `scales` form and records the readout.
+The manifest's `accepts` lists the supported forms. An unqualified `dispatch` is a 2-D signed i8 product with i32 accumulation, or a product of short floats if the design declares a mapping with its formats. Modifiers appear in order, `batched`, `shared`, `bias`, `relu`, then `scale` or `scales`. One scale applies to all columns. Grouped scales use the declared `scale_columns`. Direct convolution with ReLU or nonunit scaling uses the `scales` form and records the readout.
 
-`dispatch_tile` requires a declared tile mapping. Use `dispatch_elementwise` for declared elementwise mappings. The host fallback must preserve arithmetic, layouts and result type. Inspect the selected route and contract digest in `placement.json`. `dispatch_move` requires [marked moves](design-format.md#matrix-units). `merlin.prepared` inputs instead declare workload families. [Placement code](../src/merlin/compiler/placement/__init__.py)
+`dispatch_tile` requires a declared tile mapping. Use `dispatch_elementwise` for declared elementwise mappings. One can hold a plain operation on tensors of any size, such as an addition or `exp`, and the compiler cuts it into tiles of the vector unit. The body has the arithmetic of the program there, as in a product of short floats, and the device may round in other places. The contract of a plain operation has its name, element type, shape, the argument that each operand reads, and the bits of an immediate. The contract of a product of short floats has `transposed` if the second factor arrives by its other axis, as the mapping loads it. The host fallback must preserve arithmetic, layouts and result type. Inspect the selected route and contract digest in `placement.json`. `dispatch_move` requires [marked moves](design-format.md#matrix-units). `merlin.prepared` inputs instead declare workload families. [Placement code](../src/merlin/compiler/placement/__init__.py)
 
 </details>
 
@@ -178,9 +180,12 @@ Run these checks after implementing the conversions. Use the same inputs, engine
 | `rtl-checks REPO --gate fence_before_return,output_store_coverage` | Completion and stores in the command trace |
 | `rtl-checks REPO --gate program_result,pass_results` | Whole-program proof and comparisons with successive passes enabled |
 | `certify REPO` | Keep proved binaries, retrying with shorter pass prefixes |
-| `qualify REPO --bundle BUNDLE --whole-phase` | Captured phases against saved outputs |
+| `qualify REPO --bundle BUNDLE --whole-phase` | Captured phases against saved outputs. On functional Spike, also the [order, fence and address rules](../src/merlin/oot/grading/command_rules.py) of the design for the commands that each phase issues |
+| `qualify REPO --bundle BUNDLE --whole-phase --limit-code-growth` | Also the size of the code for each accepted form at two tensor sizes |
 
 Inspect `passes.json` for `same`, `unused`, `undecided` or `wrong`. A command trace does not measure RTL cycles. See [runtime](runtime.md), [compiler composition](oot-composition.md) and [experiments](../examples/experiments/README.md).
+
+A simulator that reaches the time limit gives no result. The verdict then marks that check `"passed": null`, counts it in `counts.not_measured` and names it in `not_measured`. It is not a failure, because the simulation may only be slow. It never passes either, because a program that loops forever looks the same. The result is not remembered, so run it again with a longer `--timeout`. A cycle limit, a trap or a crash fails, and so does a compiler that times out.
 
 ### Standalone historical replay
 

@@ -41,8 +41,12 @@ def compiler_identity(repo, commit=None):
 
 
 def retryable(outcome):
-    return outcome.cycles is None and (outcome.passed or "timed out after " in outcome.detail
-                                       or "with no result" in outcome.detail)
+    return outcome.passed is None or outcome.cycles is None and (outcome.passed or "with no result" in outcome.detail)
+
+
+def status(passed, cycles):
+    return ("not_measured" if passed is None else "failed" if not passed
+            else "timed" if genuine_cycles(cycles) else "untimed")
 
 
 def toolchain_identity(tools):

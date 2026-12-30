@@ -92,6 +92,37 @@ def test_a_block_scaled_tile_program_is_drawn_inside_its_reference_domain():
     assert np.isfinite(expected.astype(np.float32)).all()
 
 
+@pytest.mark.parametrize("name", ["atlas", "mx_gemmini"])
+def test_float_programs_are_drawn_in_every_form_that_placement_hands_over(name):
+    from types import SimpleNamespace
+
+    from merlin.compiler.frontend import ir
+    from merlin.compiler.placement import outlined
+    from merlin.contracts import load_design
+    from merlin.oot.repository.forms import forms_of
+
+    path = Path(__file__).resolve().parents[3] / "examples/designs" / name
+    design, options = load_design(path / "spec"), dict(unit=name, design=path, max_dim=9, plain=True,
+                                                       manifest=SimpleNamespace(outlined_dispatches=True))
+    products, reads, ranks = set(), set(), set()
+    for program in probe.draw(240, 5, kinds=("dispatch", "dispatch_batched", "dispatch_elementwise"), **options):
+        dispatch, = outlined.dispatches(ir.parse(program.text))
+        ranks.add((forms_of(program.text)[0]["form"], len(dispatch.call.result_types[0].get_shape())))
+        if program.family != "dispatch_elementwise":
+            product, = dispatch.projections()
+            products.add((product.transposed, len(set(product.operands))))
+        elif len(getattr(found := dispatch.elementwise(design), "operands", ())) == 2 and len(shape := tuple(found.shape)) > 1:
+            forms = {None: "number", shape: "whole", shape[-1:]: "row", (*shape[:-1], 1): "column"}
+            reads |= {(forms[None if index is None else tuple(dispatch.call.operand_types[index].get_shape())], slot)
+                      for slot, index in enumerate(found.operands)}
+    assert products == {(False, 1), (False, 2)} | ({(True, 1), (True, 2)} if name == "atlas" else set())
+    assert ranks == {("dispatch", 2), ("dispatch_batched", 3), *(("dispatch_elementwise", rank) for rank in (1, 2, 3))}
+    assert reads > {("whole", 0), *((form, 1) for form in ("whole", "row", "column", "number"))}
+    first = [{program.name.rsplit("_", 1)[0] for program in probe.draw(4, seed, kinds=("dispatch_elementwise",), **options)}
+             for seed in (1, 2)]
+    assert first[0] != first[1]
+
+
 @pytest.mark.parametrize(
     ("record", "message"),
     [
@@ -459,12 +490,12 @@ assert len(list(GemminiIsa.operations)) == 30
     subprocess.run([sys.executable, "-c", code], cwd=repo / "tools", check=True)
     phase_tiers = [t for t in config.tiers if "--whole-phase" in t.argv]
     assert {t.final for t in phase_tiers} == {True, False}
-    public = next(t for t in phase_tiers if not t.final)
+    public = next(t for t in phase_tiers if t.name == "public-phase")
     assert (public.cwd / public.argv[public.argv.index("--bundle") + 1] / "bundle.json").is_file()
     for tier in config.tiers:
         if "run" in tier.argv or "probe" in tier.argv:
             families = tier.argv[tier.argv.index("--families") + 1].split(",")
-            assert set(families) <= set(probe.PROGRAMS)
+            assert set(families) <= {*probe.PROGRAMS, *oot.accepts, "dispatch_region"}
             # A tier of product programs grades the connected case; the model's families are their own tiers.
             assert "matmul_chain" in families or not any(f.startswith("matmul") for f in families)
 
@@ -533,6 +564,26 @@ def test_the_costliest_programs_start_first_and_results_keep_their_order(monkeyp
     (staging / "outcome.json").write_text(json.dumps({"seconds": 4.0}))
     cache.publish("runs", cache.key(programs[2].name, {"x": 1}), staging, move=True)
     assert execution.expected_costs(programs) == [9.0, 1.0, 4.0]  # history for all: the seconds they took
+
+
+def test_forked_workers_run_at_once_and_only_their_results_come_back(monkeypatch):
+    import multiprocessing
+
+    monkeypatch.setattr(execution, "_can_fork", lambda: True)
+    here, meet = [], multiprocessing.get_context("fork").Barrier(2)
+
+    def work(item):
+        here.append(item)
+        meet.wait(20)  # passes only if two items run at once
+        if item == 9:
+            raise ValueError("nine")
+        return item * 10, os.getpid()
+
+    results = execution.ordered(work, [1, 5, 3, 4], 2, processes=True)
+    assert [value for value, _ in results] == [10, 50, 30, 40] and here == []
+    assert len({pid for _, pid in results} - {os.getpid()}) == 2
+    with pytest.raises(ValueError, match="nine"):
+        execution.ordered(work, [1, 9], 2, processes=True)
 
 
 def test_a_run_compiles_in_a_cpu_slot_and_simulates_under_the_engine_cap(tmp_path, monkeypatch):

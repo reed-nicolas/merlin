@@ -34,13 +34,17 @@ The [starter](oot-repository-format.md) contains dialect definitions and empty c
 
 ## How the operator screen selects a subset
 
-The [registry screen](../src/merlin/testgen/support/registry.py) tries three routes.
+The [registry search](../src/merlin/testgen/support/registry.py) names no operator. The [generator](../src/merlin/testgen/support/generate.py) checks and writes what it finds.
 
-* **Binary calls.** Select nonmutating, nonaliasing schemas with two tensor arguments, defaults for the rest and one tensor result. On meta tensors, check the expected shape, layout and dtype. Gemmini's signed-byte inputs can also be widened exactly to i32. A matrix product must return a strided i32 matrix, with matching batch dimensions.
-* **Family probes.** Supply the additional arguments an overload needs. For example, `addmm` needs a bias, `mv` takes a vector and `linear` takes output-major weights. These calls come from an explicit set of signatures. The screen cannot establish support for every parameter combination.
-* **Window products.** Match functional ATen schemas by the input, weight, bias, stride, padding, dilation and group arguments. The stride signature gives the spatial rank. For the variable-rank form, sample two dimensions with transposition disabled. A proposed signature can fail even in eager PyTorch.
+1. Inventory the installed PyTorch ATen overloads. Keep every dispatcher operator that mutates nothing and returns only tensors.
+2. Fill the arguments from schema types, defaults and probe shapes that cross the design's tile edge. The PyTorch meta device decides which combinations are legal. Running each accepted call under autograd records the operators that it and its gradient call, with arguments that agree.
+3. Try each call on the narrowest signed integers that a local memory holds, widened to the accumulator format, and as a quantized call (binary32 inputs, then a rounded and saturated integer result). Try matched calls again with empty inputs, and those that turn each integer into one float with a float result and between float tensors. With `--bundle`, try the calls of the captured workload as well.
+4. Execute the call on the CPU, import it through model2MLIR, and decode it. A match needs a declared `region_mappings` row or a matrix mapping. PyTorch, the interpreted MLIR and, for a region, the design reference must return the same bytes. A call without an integer CPU kernel is computed in binary64, and is kept only if every value is a whole number below 2^53.
+5. Keep a call only if it shows something new: its operator, a kind of computation, a way of writing one, or a hardware limit, such as an overfilled memory or a running sum past the partial-sum width. Pair calls so that a sum reads the rescaled result of another sum. Exercise matrix mappings at tile, tail and batched shapes with positive and negative composition obligations. Emit each region row's own programs: every exit, the least and greatest term counts, tile and tail shapes, and a refusal just past each bound.
 
-The [generator](../src/merlin/testgen/support/generate.py) compares eager, exported and imported results, then checks which source operations map to legal regions. A recognized product inside a convolution can still leave packing and other operations on the host. Check the execution trace before counting device work.
+With `--seed N`, the cases are random calls of the matched overloads instead: other shapes, numbers and input values. The same seed gives the same cases. Use a seed that no compiler author has seen for a final grade.
+
+The report lists every overload with its matching calls or the reason from the furthest stage it reached. Operators are an output of the search. `MERLIN_CPUS` sets the number of worker processes. Source-operator admission records which pieces have device candidates.
 
 ### How a matrix equation becomes a convolution test
 
@@ -58,13 +62,13 @@ N = output channels per group
 
 The [window reference](../src/merlin/testgen/support/windows.py) gathers these patches and evaluates the declared MAC, partial accumulation and raw readout. It adds bias separately when present. This checks the indexing and arithmetic without prescribing how a backend implements the window. The integer proof bounds the panel and full sum over all signed byte values. Its current scope is signed i8 inputs with i32 accumulation and raw output. Floating and block-scaled reductions need their own rounding and packing proofs.
 
-For the strided probe, a 9 × 9 input with three channels, four 3 × 3 filters, unit padding and stride two gives `M=25, K=27, N=4`. In `support.json`, check `window.signed_dot` for the proof, `eager_exact` and `mlir_exact` for numerical results, and `source_regions` and `window_dispatches` for the selected placement. The CLI reports binary obligations and window observations separately. The latter describe individual witnesses and do not gate binary obligations.
+For example, a 9 × 9 input with three channels, four 3 × 3 filters, unit padding and stride two gives `M=25, K=27, N=4`. The search reads the window from the schema's argument names (input, weight, bias, stride, padding, dilation, groups). In `support.json`, check `window.signed_dot` for the proof, `eager_exact` and `mlir_exact` for numerical results, and `source_regions` and `window_dispatches` for the selected placement. A window with more than 2^18 products keeps PyTorch's results as its reference. `unproved_windows` lists the window overloads without any mapping and says why. The CLI reports obligations and window observations separately. The latter do not gate the obligations.
 
 ```sh
 merlin design support "$SPEC" --repository "$OOT" --out out/scratch/compiler-operators
 ```
 
-This optional manifest check applies to operator-family probes. It reads the compiler’s plan, forms and schedules without executing backend code. A compiler may accept `dispatch` and exclude `direct_convolution`. Such a program can return exact values on the host. The connected qualification suite also requests a direct window crossing a reduction tile boundary. The schedule and mapping must occur together on an emitted dispatch. An outlined direct window still leaves the choice of explicit commands or a hardware sequencer to the backend. See [Gemmini’s sequencers](../examples/designs/gemmini/spec/isa.py) and [controller equations](../examples/designs/gemmini/spec/sw.py) for the distinct state, traffic and issue semantics needed to check a hardware launch.
+This optional manifest check applies to the calls that a matrix mapping executes. It reads the compiler’s plan, forms and schedules without executing backend code. A compiler may accept `dispatch` and exclude `direct_convolution`. Such a program can return exact values on the host. The connected qualification suite also requests a direct window crossing a reduction tile boundary. The schedule and mapping must occur together on an emitted dispatch. An outlined direct window still leaves the choice of explicit commands or a hardware sequencer to the backend. See [Gemmini’s sequencers](../examples/designs/gemmini/spec/isa.py) and [controller equations](../examples/designs/gemmini/spec/sw.py) for the distinct state, traffic and issue semantics needed to check a hardware launch.
 
 ## Derive workload coverage
 
