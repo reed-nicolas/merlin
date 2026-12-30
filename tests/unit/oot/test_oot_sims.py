@@ -386,6 +386,13 @@ def test_the_shipped_declarations_are_well_formed():
     assert tl100.run["region"] == "us-east-1" and tl100.run["batch"] == 1
     assert tl100.remote["agfi"] == {"env": "MERLIN_EXT_ATLAS_TL100_AGFI"}  # the host supplies the image id
     assert historical.unavailable and historical.remote is None
+    penguin = declarations.levels(DESIGNS / "penguin" / "sims")
+    assert [lv.fidelity for lv in penguin] == ["cycle-accurate", "fpga-sim"]
+    for lv in penguin:
+        option, = lv.options
+        assert lv.target == "penguin" and engines.build(option).fidelity == lv.fidelity
+        shared = atlas[lv.fidelity].options[0]
+        assert option.to_dict() == {**shared.to_dict(), "name": option.name}
     mx = {lv.fidelity: lv for lv in declarations.levels(DESIGNS / "mx_gemmini" / "sims")}
     assert {f: [o.name for o in lv.options] for f, lv in mx.items()} == {
         "functional": ["spike-mx"], "cycle-approx": ["spike-mx-timed"], "cycle-accurate": ["verilator-mx"]}
@@ -398,9 +405,9 @@ def test_the_shipped_declarations_are_well_formed():
                 continue
             assert engines.build(o).fidelity == lv.fidelity
             assert all(len(e["sha256"]) == 64 for e in o.binaries.values())
-    names = [o.name for lv in [*gemmini.values(), *atlas.values(), *mx.values()] for o in lv.options]
+    names = [o.name for lv in [*gemmini.values(), *atlas.values(), *penguin, *mx.values()] for o in lv.options]
     assert len(names) == len(set(names))  # an engine name picks one option across designs too
-    for name in ("gemmini", "atlas", "mx_gemmini"):
+    for name in ("gemmini", "atlas", "penguin", "mx_gemmini"):
         assert "## Simulators" in (DESIGNS / name / "README.md").read_text()
 
 

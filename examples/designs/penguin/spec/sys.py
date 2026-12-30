@@ -21,7 +21,8 @@ def systems(parent: System, *, atlas: Design) -> tuple[System, ...]:
     vmem = atlas.software["memories"]["vmem"]
     fabric = Fabric(
         memory="vmem", size_bytes=vmem["bytes"], banks=vmem["banks"],
-        issuer="vector", transport="mmio", pointer_bits=64, handoffs=HANDOFFS,
+        issuer="vector", transport="mmio",
+        pointer_bits=atlas.software["configuration"]["address_bits"], handoffs=HANDOFFS,
     )
     cores = (Core("shuttle", (host,)), Core("atlas", (device,)))
     return (parent.derive("penguin", cores=cores, add=(Backend(atlas.name, "atlas"),), fabric=fabric),)
