@@ -1,0 +1,84 @@
+{
+  "status": "Standalone compiler declarations and Rocket LLVM lowering for selected E4M3FN, FP4 E2M1 and FP6 E3M2 LUT K32 tiles.",
+  "hardware": {
+    "repository": "https://github.com/grammy117/gemmini",
+    "branch": "mx-gem-patched",
+    "revision": "6ef699bafad985ae0bdb07ed1e527b7ad94403bc",
+    "config": "MxGemminiRocketConfig",
+    "note": "ucb-bar/gemmini master 27e74cd9 plus PR 434 (mxgen bumped to 0fe52bc6) and PR 435 (a config that stores read takes effect after the older stores and before the younger ones: Controller.scala, ReservationStation.scala). Not on ucb-bar/gemmini yet; when both land there, use the commit that contains them. MxGemminiRocketConfig (chipyard/GemminiConfigs.scala) is ConfigsMx.scala's mxDefault: the DIM-16 mesh with the codebook LUT and two vector units. The design specification describes this revision.",
+    "paths": [
+      "src/main/scala/gemmini/GemminiISA.scala",
+      "src/main/scala/gemmini/ConfigsMx.scala",
+      "src/main/scala/gemmini/MxConfigFragments.scala",
+      "src/main/scala/gemmini/Controller.scala",
+      "src/main/scala/gemmini/LoopMatmul.scala",
+      "src/main/scala/gemmini/ExecuteController.scala",
+      "src/main/scala/gemmini/LocalAddr.scala",
+      "src/main/scala/gemmini/MxRequantizer.scala",
+      "src/main/scala/gemmini/MxScaleFmt.scala",
+      "src/main/scala/gemmini/ReservationStation.scala",
+      "src/main/scala/gemmini/ScaleFactorMem.scala",
+      "src/main/scala/gemmini/Scratchpad.scala",
+      "src/main/scala/gemmini/SpadRequant.scala",
+      "src/main/scala/gemmini/vpu/Vpu.scala",
+      "src/main/scala/gemmini/vpu/VpuMath.scala",
+      "src/main/scala/gemmini/QuantLut.scala",
+      "chipyard/GemminiConfigs.scala"
+    ],
+    "submodules": {
+      "mxgen": "0fe52bc659d42352cd3893b389cae33bd44af662",
+      "software/libgemmini": "0b6b830027c71491e5b357c5fcf578801f75b9db",
+      "software/gemmini-rocc-tests": "a8e1f335b223085c8438c61d2f5b7351068df7c2"
+    }
+  },
+  "host_abi": {
+    "repository": "https://github.com/ucb-bar/gemmini-rocc-tests",
+    "branch": "dev",
+    "revision": "a8e1f335b223085c8438c61d2f5b7351068df7c2",
+    "paths": [
+      "include/gemmini.h",
+      "include/gemmini_counter.h",
+      "mx/include/mx_host.h",
+      "mx/mxtests.py"
+    ],
+    "parameters": {
+      "repository": "https://github.com/ucb-bar/libgemmini",
+      "revision": "0b6b830027c71491e5b357c5fcf578801f75b9db",
+      "paths": [
+        "params/mx_d16_fp4_e3m2x2_e4m3_lut_vpu.yaml"
+      ],
+      "adaptation": "This revision has no per-configuration include/gemmini_params_*.h headers, and the RTL generator writes none for MX configurations (headerFileName is empty). mx/mxtests.py writes include/gemmini_params.h from a libgemmini parameter file; this one describes MxGemminiRocketConfig (DIM 16, 4 scratchpad banks of 4096 rows, 512 accumulator rows, 64 weight codebooks)."
+    }
+  },
+  "workloads": {
+    "repository": "https://github.com/ucb-bar/npu-exploration",
+    "branch": "main",
+    "revision": "83cb8deb4679ed545d9394955f24bc91491ed886",
+    "paths": [
+      "baremetal/mxgemmini/gen/llama_mx_common.py",
+      "baremetal/mxgemmini/gen/moe_mx_common.py",
+      "baremetal/mxgemmini/include/mx_native.h",
+      "rtl_exact/rtl_datapath.py",
+      "rtl_exact/mxgemmini_rtl.json",
+      "rtl_exact/mxgemmini_rtl_dim4.json",
+      "rtl_exact/mxgemmini_rtl_dim8.json",
+      "rtl_exact/mxgemmini_rtl_dim32.json",
+      "baremetal/mxgemmini/gen/gen_llama_layer_mx.py",
+      "baremetal/mxgemmini/gen/gen_mlp_proj_fp6.py",
+      "baremetal/mxgemmini/gen/golden_llama_layer_e2e.py",
+      "baremetal/mxgemmini/gen/golden_moe_mx.py"
+    ]
+  },
+  "public_format": "merlin.design",
+  "interpretation_scope": {
+    "loading": "bundled design package",
+    "instruction_layouts": 42,
+    "numerical_execution": "Exact independent references for finite E4M3FN/E8M0, packed FP4 E2M1 and FP6 E3M2 LUT K32 tiles, checked on the selected simulator.",
+    "hardware_binding": "Selected scale memory geometry is checked against CIRCT. Logical scale-window timing follows the target schedule and simulator timing."
+  },
+  "notices": [
+    "licenses/gemmini.txt",
+    "licenses/mxgen.txt",
+    "licenses/npu-exploration.txt"
+  ]
+}
