@@ -62,7 +62,9 @@ def _evaluate(designs, signatures, op, env):
     if op.attributes["design_sha256"].data != design.sha256:
         raise ReferenceError(f"{unit}.{mapping} has a different selected design")
     signature = signatures[unit].get(mapping)
-    if signature is None or len(op.operands) not in ((2, 3) if signature.seeded else (2,)) or len(op.results) != 1:
+    arity = len(op.operands)
+    chain = signature is not None and arity >= 4 and arity % 2 == 0 and is_anchored(design, mapping)
+    if signature is None or not (arity == 2 or signature.seeded and (arity == 3 or chain)) or len(op.results) != 1:
         raise ReferenceError(f"{unit}.{mapping} has no executable reference for this tile form")
 
     def operand(value):
@@ -73,14 +75,19 @@ def _evaluate(designs, signatures, op, env):
         return array.tobytes()
 
     types = [value.type for value in (*op.operands, *op.results)]
-    shapes = [*signature.shapes, *([signature.shapes[-1]] if len(op.operands) == 3 else [])]
+    pairs = arity // 2
+    shapes = list(signature.shapes[:2]) * pairs + [signature.shapes[-1]] * (1 + arity % 2)
+    elements = [signature.element] * (2 * pairs) + [signature.result] * (1 + arity % 2)
     if ([type_.get_shape() for type_ in types] != shapes
-            or [str(type_.element_type) for type_ in types] != [signature.element] * 2 + [signature.result] * (len(types) - 2)):
+            or [str(type_.element_type) for type_ in types] != elements):
         raise ReferenceError(f"{unit}.{mapping} differs from the numerical reference ABI")
     m, n, k = signature.mnk
     evaluate = (partial(anchored_words, m=m, n=n, k=k) if is_anchored(design, mapping)
                 else partial(evaluate_virtual_tile, design, mapping))
-    output = evaluate(*(operand(value) for value in op.operands))
+    args = [operand(value) for value in op.operands]
+    output = evaluate(*(args if arity == 3 else args[:2]))
+    for i in range(2, 2 * pairs, 2):
+        output = evaluate(args[i], args[i + 1], output)
     result_type = op.results[0].type
     dtype = np.dtype(storage_dtype(str(result_type.element_type))).newbyteorder("<")
     return [np.frombuffer(output, dtype=dtype).reshape(result_type.get_shape())]

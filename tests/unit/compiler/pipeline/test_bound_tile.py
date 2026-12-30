@@ -624,3 +624,40 @@ def test_connect_checks_every_descriptor_before_it_changes_a_shared_program():
     module = ir.parse(text)
     connect(module, contracts, {0: "device_0", 1: "device_1"})
     assert not definitions(module)
+
+
+@pytest.mark.parametrize("pairs", [2, 4])
+def test_ordered_bound_pairs_round_between_instructions(pairs):
+    import numpy as np
+    from merlin.compiler.interface.tiles import tile_op
+    from merlin.verification import reference
+    from merlin.verification.tile import evaluator, exact_words
+
+    design = load_design(Path(__file__).resolve().parents[4] / "examples/designs/atlas/spec")
+    mapping = "mxu1_matmul"
+    design.software["target"] = "renamed"
+    module = ir.parse(tile_program(design, mapping).replace(TILE, SOURCE))
+    entry = ir.entry_function(module)
+    block = entry.body.block
+    op = block.first_op
+    for _ in range(2 * (pairs - 1)):
+        block.insert_arg(block.args[0].type, len(block.args))
+    entry.update_function_type()
+    op.set_operands(block.args)
+    values = np.random.default_rng(47).integers(8, 119, (2 * pairs, 32, 32), dtype=np.uint8)
+    args = list(values.view(reference.storage_dtype("f8E4M3FN")))
+    evaluate = evaluator([design])
+    expected, = reference.evaluate(module, args, evaluate_bound=evaluate)
+    wrong, = reference.evaluate(module, args[2:4] + args[:2] + args[4:], evaluate_bound=evaluate)
+    assert not exact_words(expected, wrong)
+    recipe = reference_recipe(design, mapping)
+    placed = outlined.materialize_tiles(module, [design], recipe)
+    outlined.stamp(module, {}, placed)
+    assert outlined.verify(module, [design], tiles=placed)["dispatches"] == {"renamed": 1}
+    actual, = reference.evaluate(module, args, evaluate_bound=evaluate)
+    assert exact_words(expected, actual)
+    bad_args = ir.entry_function(module.clone()).body.block.args
+    with pytest.raises(InterfaceError):
+        tile_op(design, mapping, bad_args[:-1])
+    with pytest.raises(InterfaceError):
+        tile_op(design, "mxu0_matmul", bad_args)

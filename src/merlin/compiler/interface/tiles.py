@@ -114,9 +114,10 @@ def recipe_members(recipe):
 def verify_tile(op, design, *, attributes=None, expected=None):
     """Check one tile. ``expected`` holds the pins already computed in the caller's pass, by unit and mapping."""
     if attributes is None and (ir.op_name(op) not in (SOURCE, TILE) or op.regions or op.successors):
-        raise InterfaceError("a bound tile has two operands, an optional seed and no regions or successors")
-    if len(op.operands) not in (2, 3) or len(op.results) != 1:
-        raise InterfaceError("a bound tile has two operands, an optional seed and one result")
+        raise InterfaceError("a bound tile cannot have regions or successors")
+    arity = len(op.operands)
+    if (arity != 3 and (arity < 2 or arity % 2)) or len(op.results) != 1:
+        raise InterfaceError("a bound tile requires operand pairs or a seeded pair and one result")
     metadata = op.attributes if attributes is None else attributes
     attrs = {k: getattr(metadata.get(k), "data", None) for k in PINS}
     mapping = attrs["mapping"]
@@ -129,7 +130,14 @@ def verify_tile(op, design, *, attributes=None, expected=None):
     from merlin.contracts.isa.policy import forbidden, instruction_uses, refuse
 
     refuse(forbidden(design), instruction_uses(design, mapping), what=f"tile {mapping}")
-    inputs, output = _types(design, mapping, len(op.operands) == 3)
+    inputs, output = _types(design, mapping, arity == 3)
+    if arity > 3:
+        from merlin.contracts.dialects.virtual import is_anchored, virtual_tile_signatures
+
+        signature = virtual_tile_signatures(design).get(mapping)
+        if not signature or not signature.seeded or not is_anchored(design, mapping):
+            raise InterfaceError("ordered pairs require a rounded anchored continuation")
+        inputs *= arity // 2
     if [v.type for v in op.operands] != inputs or [v.type for v in op.results] != [output]:
         raise InterfaceError(f"{mapping} tile expects {inputs} -> {output}")
 
@@ -188,6 +196,11 @@ def reuse_candidates(function, designs, *, placed=None):
             prior_group = group
             last_weight = None
             partials.clear()
+        if len(op.operands) > 3:
+            last_weight = None
+            partials.clear()
+            site += 1
+            continue
         weight = op.operands[1]
         previous = last_weight
         resident = (row["weight_slots"] and "load_weights" in roles) or "rhs" in row.get("retained_inputs", ())

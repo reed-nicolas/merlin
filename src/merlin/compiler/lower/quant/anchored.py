@@ -98,7 +98,6 @@ def _readout(b, total, anchor):
 
 def emit(block, shape):
     """Two passes over K find the shared exponent and accumulate aligned terms."""
-    lhs, rhs, *seed = block.args
     m, n, k = shape
     output = tensor.EmptyOp([], TensorType(bf16, (m, n)))
     body = Block(arg_types=[bf16])
@@ -106,8 +105,19 @@ def emit(block, shape):
     row, column = (builder.emit(IndexOp, axis) for axis in (0, 1))
     zero = builder.constant(0)
     inactive_exp = builder.constant(-256)
-    if seed:
-        value = builder.emit(tensor.ExtractOp, seed[0], [row, column], bf16)
+    args = block.args
+    partial = builder.emit(tensor.ExtractOp, args[2], [row, column], bf16) if len(args) == 3 else None
+    for i in range(0, 2 * (len(args) // 2), 2):
+        partial = _instruction(builder, row, column, args[i], args[i + 1], partial, k, zero, inactive_exp)
+    body.add_op(YieldOp(partial))
+    op = GenericOp([], [output.tensor], Region(body), [AffineMapAttr(AffineMap.identity(2))],
+                   [IteratorTypeAttr.parallel()] * 2, [output.tensor.type])
+    block.add_ops([output, op])
+    return op.results[0]
+
+
+def _instruction(builder, row, column, lhs, rhs, value, k, zero, inactive_exp):
+    if value is not None:
         initial, initial_exp = builder.decode(value, fraction=7, exponent_mask=255, bias=127, sign=32768, width=i16)
         initial_exp = builder.emit(arith.SelectOp, builder.emit(arith.CmpiOp, initial, zero, "eq"),
                                    inactive_exp, initial_exp)
@@ -127,8 +137,4 @@ def emit(block, shape):
         return b.emit(arith.AddiOp, total, _align(b, product, exponent, anchor))
 
     total = builder.loop(k, _align(builder, initial, initial_exp, anchor), accumulate)
-    body.add_op(YieldOp(_readout(builder, total, anchor)))
-    op = GenericOp([], [output.tensor], Region(body), [AffineMapAttr(AffineMap.identity(2))],
-                   [IteratorTypeAttr.parallel()] * 2, [output.tensor.type])
-    block.add_ops([output, op])
-    return op.results[0]
+    return _readout(builder, total, anchor)
