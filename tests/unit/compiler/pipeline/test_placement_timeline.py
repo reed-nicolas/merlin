@@ -13,6 +13,7 @@ from xdsl.ir.affine import AffineMap
 from merlin.compiler.frontend import ir
 from merlin.compiler.frontend.prepare import FrontendProgram
 from merlin.compiler.interface import structured
+from merlin.compiler.interface.tiles import SOURCE, TILE, reference_recipe, tile_program
 from merlin.compiler.pipeline import lower_prepared
 from merlin.compiler.placement import PlacementError, place
 from merlin.contracts import load_design
@@ -178,3 +179,21 @@ def test_window_and_sum_charge_external_tensors_and_lane_work():
         _, ingress, compute, egress = result["baseline"]["events"]
         assert ingress["bytes"] == reads
         assert compute["compute_ns"] == taps * egress["bytes"] / model["units"][DESIGN.name]["elements_per_ns"]
+
+
+@pytest.mark.parametrize("unit,mapping,seeded,macs,input_bytes", [
+    ("atlas", "mxu1_matmul", True, 32**3, 32 * 32 * (1 + 1 + 2)),
+    ("mx_gemmini", "projection", False, 16 * 16 * 32, 2 * 16 * 33),
+])
+def test_bound_tile_prices_logical_products_and_physical_inputs(unit, mapping, seeded, macs, input_bytes):
+    design = load_design(Path(__file__).resolve().parents[4] / "examples/designs" / unit / "spec")
+    text = tile_program(design, mapping, seeded=seeded).replace(TILE, SOURCE)
+    plan = {"schema": "merlin.plan", "placement": {"automatic": {"platform": platform(design, parallel=True)}}}
+    result = lower_prepared(FrontendProgram.from_prepared_ir("forward", text), [design], plan,
+                            tile_recipe=reference_recipe(design, mapping))
+    cost = result.dispatch_search["cost_search"]
+    assert cost["complete"] and not cost["unpriced"]
+    events = cost["baseline"]["events"]
+    compute, = [e for e in events if e["kind"] == "compute"]
+    assert compute["useful_macs"] == compute["full_tile_macs"] == macs
+    assert [e["bytes"] for e in events if e["kind"] == "input"] == [input_bytes]
