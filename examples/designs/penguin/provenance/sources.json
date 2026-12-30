@@ -1,0 +1,30 @@
+{
+  "public_format": "merlin.design",
+  "status": "EE290SimConfig and the required order for a placed image. CPU qualification does not check the handoffs.",
+  "sources": {
+    "chipyard": {
+      "url": "https://github.com/ucb-bar/chipyard",
+      "revision": "245f2a9d203be685176cc01e26e28029c5593202",
+      "sha256": {
+        "generators/chipyard/src/main/scala/config/AtlasConfigs.scala": "02c329e522090f259373d2a8090897774e7a84f1fa6e83e50f7c3b8c28670643"
+      }
+    },
+    "atlas-npu": {
+      "url": "https://github.com/ucb-bar/atlas-npu",
+      "revision": "0079c0541111197741a231c002e3843fa6f545b2",
+      "sha256": {
+        "src/main/scala/atlas/scalar/ScalarCore.scala": "3ae39e67520d7d684d3aaa57c060ca4f7b191f30be8b783ae3b0f4d8f0aeca3a",
+        "src/main/scala/diplomatic/top/AtlasTile.scala": "739227ce265adba1136ab7c9c38f40832749ac3b11fe42f11e039da30bea0b7b",
+        "src/main/scala/diplomatic/memory/DMA.scala": "9b802f714f8afa08758ea97d2e92629645e99bf51d7d7af943fb87a93344dfad"
+      }
+    },
+    "atlas-mlir": {
+      "url": "https://github.com/ucb-bar/atlas-mlir",
+      "revision": "ccaf4b1916b168f07a50ea312419c8de896894f0",
+      "sha256": {
+        "runtime/atlas_host.c": "0278365d8d6756449f353ffb04b7964056473f2d44ee9a5d453916977c97853e",
+        "tools/check_dma_ring.py": "cc4fb24173eae0cb1640caa2672e95a8e732aa14db8e5f728e963cae91be5e7e"
+      }
+    }
+  }
+}
