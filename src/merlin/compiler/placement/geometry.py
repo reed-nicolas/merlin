@@ -4,6 +4,7 @@ from math import prod
 
 from merlin.compiler.frontend import ir
 from merlin.compiler.semantic.panels import panel_choices
+from merlin.contracts.dialects.virtual import virtual_tile_signatures
 
 
 def output_panels(rows, columns, tile, *, accumulator_bits, storage_bytes):
@@ -54,12 +55,18 @@ def _packed(shapes, parameters):
 def annotate(rows, ops, sites, designs):
     """Only attach estimates to matched products. Keep semantic IDs stable."""
     mappings = {d.name: d.software.get("mappings", {}) for d in designs}
+    signatures = {d.name: virtual_tile_signatures(d) for d in designs}
     shapes = {}
     for index, site in sites.items():
         if site.kind == "float" and (ir.fp32_matmul(ops[index]) or ir.fp32_batched_matmul(ops[index])):
             lhs, rhs = (v.type.get_shape() for v in ops[index].inputs)
             if min(*lhs, *rhs) > 0:
                 shapes[site.site] = (prod(lhs[:-2]), lhs[-2], rhs[-1], lhs[-1])
+        if site.kind == "bound_tile":
+            # A packed operand can carry metadata or span multiple hardware tiles.
+            attrs = ops[index].attributes
+            if signature := signatures[attrs["unit"].data].get(attrs["mapping"].data):
+                shapes[site.site] = (1, *signature.mnk)
         if site.kind == "integer":
             shape = ir.matrix_shape(ops[index])
             if len(shape) not in (3, 4):
