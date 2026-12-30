@@ -48,8 +48,8 @@ class FormError(ValueError):
 
 def parse_form(name: str) -> frozenset[str]:
     """The features of a form name; raises :class:`FormError` for a name outside the grammar."""
-    if name == "dispatch_tile":
-        return frozenset({"tile"})
+    if name in {"dispatch_tile", "dispatch_tile_chain"}:
+        return frozenset({name.removeprefix("dispatch_")})
     if name == "dispatch_elementwise":
         return frozenset({"elementwise"})
     if name == "dispatch_move":
@@ -107,7 +107,9 @@ def region_form(region: dict[str, Any]) -> str:
 
 def required_form(region):
     """Name the backend capability needed by a discovered mapping."""
-    return "dispatch_tile" if region.get("kind") == "bound_tile" else region_form(region)
+    if region.get("kind") == "bound_tile":
+        return "dispatch_tile_chain" if "pairs" in region.get("parameters", {}) else "dispatch_tile"
+    return region_form(region)
 
 
 def host_gaps(search, *, cover):
@@ -152,7 +154,7 @@ def host_gaps(search, *, cover):
 
 def accepts_mapping(manifest, form, mapping):
     """Use the same mapping contract for discovery and the materialized call."""
-    if form == "dispatch_tile":
+    if form in {"dispatch_tile", "dispatch_tile_chain"}:
         return mapping in manifest.tile_mappings
     if form == "dispatch_elementwise":
         mappings = getattr(manifest, "elementwise_mappings", ())
@@ -164,7 +166,7 @@ def supports_region(manifest, region):
     form = required_form(region)
     if not accepts_form(manifest.accepts, form) or not accepts_mapping(manifest, form, region.get("mapping")):
         return False
-    if form == "dispatch_tile":
+    if form in {"dispatch_tile", "dispatch_tile_chain"}:
         return True
     params = region["parameters"]
     return DIRECT_CONVOLUTION not in params or DIRECT_CONVOLUTION in manifest.dispatch_schedules
@@ -221,7 +223,7 @@ def forms_of(text: str, *, dialects=()) -> list[dict[str, Any]]:
         for dispatch in outlined.dispatches(module):
             attrs = dispatch.attributes
             if dispatch.is_tile:
-                rows.append({"form": "dispatch_tile", "unit": attrs["unit"].data, "sites": [],
+                rows.append({"form": f"dispatch_{attrs['kind'].data}", "unit": attrs["unit"].data, "sites": [],
                              "mapping": attrs["mapping"].data, "body": "outlined"})
                 continue
             if dispatch.is_elementwise or dispatch.is_move:
@@ -279,7 +281,7 @@ def program(form: str, m: int, k: int, n: int, *, unit: str, batch: int = 1, sca
     Arguments are the left operand(s), the right operand and the bias, in that order;
     the results are the committed values. ``unit`` names the dispatch's unit.
     """
-    if form in {"dispatch_tile", "dispatch_elementwise", "dispatch_move"}:
+    if form in {"dispatch_tile", "dispatch_tile_chain", "dispatch_elementwise", "dispatch_move"}:
         raise FormError("this dispatch form requires an outlined program and an explicit design mapping")
     features = parse_form(form)
     if "scales" in features:
@@ -340,7 +342,7 @@ def placed_program(form, m, k, n, *, design, batch=1, scale=1.0):
     from merlin.compiler.placement import outlined
     from merlin.contracts.numerics.readout import column_scale
 
-    if form in {"dispatch_elementwise", "dispatch_move", "dispatch_tile"}:
+    if form in {"dispatch_elementwise", "dispatch_move", "dispatch_tile", "dispatch_tile_chain"}:
         raise FormError("generate this dispatch from its design mapping, not signed contraction geometry")
     features = parse_form(form)
     lead = (batch,) if "batched" in features else ()

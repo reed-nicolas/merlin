@@ -162,6 +162,8 @@ def import_tiles(text: str, *, tile, target, design_sha256, contracts, resident_
             if dispatch is None:
                 raise ValueError("tile import requires a straight-line region of placed calls")
             attrs = dispatch.attributes
+            if attrs.get("kind") == builtin.StringAttr("tile_chain"):
+                raise ValueError("the starter tile importer does not implement dispatch_tile_chain")
             if attrs.get("kind") != builtin.StringAttr("tile"):
                 mappings.append(_placed_raw_product(dispatch, raw_dispatch_mappings))
                 continue

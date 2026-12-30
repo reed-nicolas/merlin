@@ -47,10 +47,12 @@ def _element(fmt):
     return constructor()
 
 
-def _types(design, mapping, seeded):
+def _types(design, mapping, seeded, *, pairs=1):
     from merlin.contracts.dialects.virtual import virtual_tile_signatures
 
     signature = virtual_tile_signatures(design).get(mapping)
+    if pairs > 1 and (signature is None or not signature.seeded):
+        raise InterfaceError("a tile chain requires a seeded numerical contract")
     if signature is not None and signature.lane_precision:
         if seeded:
             raise InterfaceError(f"{mapping} does not support a seeded packed block tile")
@@ -64,7 +66,7 @@ def _types(design, mapping, seeded):
     m, n, k = row["tile"]
     operand, result = (_element(design.numerics["formats"][reduction[role]]) for role in ("operand", "result"))
     inputs = [builtin.TensorType(operand, (m, k)),
-              builtin.TensorType(operand, (n, k) if row["transpose_weights"] else (k, n))]
+              builtin.TensorType(operand, (n, k) if row["transpose_weights"] else (k, n))] * pairs
     output = builtin.TensorType(result, (m, n))
     if seeded:
         inputs.append(output)
@@ -114,8 +116,12 @@ def recipe_members(recipe):
 def verify_tile(op, design, *, attributes=None, expected=None):
     """Check one tile. ``expected`` holds the pins already computed in the caller's pass, by unit and mapping."""
     if attributes is None and (ir.op_name(op) not in (SOURCE, TILE) or op.regions or op.successors):
-        raise InterfaceError("a bound tile has two operands, an optional seed and no regions or successors")
-    if len(op.operands) not in (2, 3) or len(op.results) != 1:
+        raise InterfaceError("a bound tile cannot have regions or successors")
+    chain = attributes is not None and attributes.get("kind") == builtin.StringAttr("tile_chain")
+    arity = len(op.operands)
+    if chain and (arity < 4 or len(op.results) != 1):
+        raise InterfaceError("a tile chain requires at least two pairs, an optional seed and one result")
+    if not chain and (arity not in (2, 3) or len(op.results) != 1):
         raise InterfaceError("a bound tile has two operands, an optional seed and one result")
     metadata = op.attributes if attributes is None else attributes
     attrs = {k: getattr(metadata.get(k), "data", None) for k in PINS}
@@ -129,7 +135,8 @@ def verify_tile(op, design, *, attributes=None, expected=None):
     from merlin.contracts.isa.policy import forbidden, instruction_uses, refuse
 
     refuse(forbidden(design), instruction_uses(design, mapping), what=f"tile {mapping}")
-    inputs, output = _types(design, mapping, len(op.operands) == 3)
+    pairs, seeded = divmod(arity, 2)
+    inputs, output = _types(design, mapping, seeded, pairs=pairs)
     if [v.type for v in op.operands] != inputs or [v.type for v in op.results] != [output]:
         raise InterfaceError(f"{mapping} tile expects {inputs} -> {output}")
 
@@ -142,10 +149,12 @@ def tile_op(design, mapping, operands):
     return op
 
 
-def tile_program(design, mapping, *, seeded=False, outlined=False):
+def tile_program(design, mapping, *, seeded=False, outlined=False, pairs=1):
     from merlin.compiler.interface.materialize import stamp
 
-    inputs, output = _types(design, mapping, seeded)
+    if pairs != 1 and (pairs < 2 or not outlined):
+        raise InterfaceError("tile chains require outlined placement and at least two pairs")
+    inputs, output = _types(design, mapping, seeded, pairs=pairs)
     block = Block(arg_types=inputs)
     attributes = {key: builtin.StringAttr(value) for key, value in _pins(design, mapping).items()}
     module = builtin.ModuleOp([func.FuncOp("forward", (inputs, [output]), Region(block))])
@@ -153,7 +162,8 @@ def tile_program(design, mapping, *, seeded=False, outlined=False):
         from merlin.compiler.placement.outlined import UNITS, insert_tile, verify
 
         module.attributes[UNITS] = builtin.DictionaryAttr({design.name: attributes["design_sha256"]})
-        op = insert_tile(module, design, mapping, block.args, output, attributes)
+        op = insert_tile(module, design, mapping, block.args, output, attributes,
+                         kind="tile_chain" if pairs > 1 else "tile")
     else:
         op = tile_op(design, mapping, block.args)
         stamp(module, "forward", {design.name: design.sha256})
@@ -184,10 +194,15 @@ def reuse_candidates(function, designs, *, placed=None):
         row = units[unit].software["mappings"][mapping]
         roles = {s["role"] for s in row["stages"]}
         group = (unit, mapping)
-        if group != prior_group:
+        chain = attrs.get("kind") == builtin.StringAttr("tile_chain")
+        if group != prior_group or chain:
             prior_group = group
             last_weight = None
             partials.clear()
+        if chain:
+            # Internal residency belongs to the backend. A chain occupies one site.
+            site += 1
+            continue
         weight = op.operands[1]
         previous = last_weight
         resident = (row["weight_slots"] and "load_weights" in roles) or "rhs" in row.get("retained_inputs", ())
@@ -306,8 +321,35 @@ def verified_contract_values(module, designs, recipe):
     return verified_tile_values(module, designs, recipe) | verified_values(module, designs)
 
 
-def materialize_tiles(module, designs, recipe, *, host=(), device=None):
-    """Materialize verified recipe-bound computations in source occurrence order."""
+def _chains(bound, host, supports_region):
+    """Join private device continuations at the last step, after each site has a placement."""
+    from merlin.contracts.dialects.virtual import virtual_tile_signatures
+
+    eligible = {op: attrs for i, (op, _, attrs) in enumerate(bound) if i not in host}
+    chains = {}
+    for end, design, attrs in reversed(bound):
+        if end not in eligible or len(end.operands) != 3:
+            continue
+        steps = [end]
+        while len(steps[-1].operands) == 3:
+            seed = steps[-1].operands[2]
+            prev = seed.owner
+            if (not seed.has_one_use() or eligible.get(prev) != attrs or prev.parent is not end.parent):
+                break
+            steps.append(prev)
+            del eligible[prev]
+        if len(steps) == 1:
+            continue
+        mapping = attrs["mapping"]
+        region = {"kind": "bound_tile", "mapping": mapping, "parameters": {"pairs": len(steps)}}
+        if supports_region(region) and (signature := virtual_tile_signatures(design).get(mapping)) and signature.seeded:
+            chains[end] = steps[::-1]
+            chains.update((op, ()) for op in steps[1:])
+    return chains
+
+
+def materialize_tiles(module, designs, recipe, *, host=(), device=None, supports_region=None):
+    """Materialize verified tiles in order, emitting a chain at its last use."""
     from merlin.compiler.interface import _check_tensor_body
     from merlin.compiler.placement.outlined import tile_region
 
@@ -315,9 +357,13 @@ def materialize_tiles(module, designs, recipe, *, host=(), device=None):
     host = set(host)
     if not host <= set(range(len(bound))):
         raise InterfaceError("a host tile placement does not refer to a verified source tile")
+    chains = _chains(bound, host, supports_region) if device and supports_region else {}
     placed = []
     for ordinal, (op, design, attrs) in enumerate(bound):
         mapping = attrs["mapping"]
+        steps = chains.get(op, (op,))
+        if not steps:
+            continue
         if ordinal in host:
             region = tile_region(design, mapping, list(op.operand_types), host=True)
             block = region.block
@@ -328,7 +374,14 @@ def materialize_tiles(module, designs, recipe, *, host=(), device=None):
         elif device is None:
             Rewriter.replace_op(op, tile_op(design, mapping, op.operands))
         else:
-            Rewriter.replace_op(op, device(module, design, mapping, op.operands, op.results[0].type,
-                                           {key: builtin.StringAttr(value) for key, value in attrs.items()}))
+            pins = {key: builtin.StringAttr(value) for key, value in attrs.items()}
+            operands, kind = op.operands, "tile"
+            if len(steps) > 1:
+                operands = [v for step in steps for v in step.operands[:2]] + list(steps[0].operands[2:])
+                kind = "tile_chain"
+                attrs = dict(attrs, pairs=len(steps))
+            Rewriter.replace_op(op, device(module, design, mapping, operands, op.results[0].type, pins, kind=kind))
+            for step in reversed(steps[:-1]):
+                Rewriter.erase_op(step)
         placed.append({**attrs, "placement": "host" if ordinal in host else attrs["unit"]})
     return placed

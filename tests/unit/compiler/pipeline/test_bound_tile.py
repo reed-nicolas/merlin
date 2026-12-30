@@ -624,3 +624,127 @@ def test_connect_checks_every_descriptor_before_it_changes_a_shared_program():
     module = ir.parse(text)
     connect(module, contracts, {0: "device_0", 1: "device_1"})
     assert not definitions(module)
+
+
+@pytest.mark.parametrize("seeded", [False, True])
+def test_chain_uses_ordered_readouts_and_requires_compiler_opt_in(seeded):
+    import numpy as np
+    from functools import partial
+
+    from merlin.oot.repository import forms, hooks, scaffold
+    from merlin.oot.repository.manifest import parse
+    from merlin.verification import reference
+    from merlin.verification.tile import evaluator, exact_words
+
+    path = Path(__file__).resolve().parents[4] / "examples/designs/atlas/spec"
+    design, mapping = load_design(path), "mxu1_matmul"
+    module = ir.parse(tile_program(design, mapping, seeded=seeded).replace(TILE, SOURCE))
+    entry = ir.entry_function(module)
+    block = entry.body.block
+    first, ret = block.ops
+    module.attributes.clear()
+    for i, arg in enumerate(block.args[:2]):
+        block.insert_arg(arg.type, 2 + i)
+    second = first.clone()
+    second.set_operands([*block.args[2:4], *first.results])
+    block.insert_op_before(second, ret)
+    ret.set_operands(second.results)
+    entry.update_function_type()
+    recipe = reference_recipe(design, mapping)
+    prepared = FrontendProgram.from_prepared_ir("forward", ir.print_generic(module))
+    raw = scaffold.manifest_for(design.name, "xdsl", ["isa"], input="merlin.placed")
+    raw.update(accepts=["dispatch_tile"], tile_mappings=[mapping])
+    old = parse(raw)
+    new = parse(dict(raw, accepts=["dispatch_tile", "dispatch_tile_chain"]))
+
+    def lower(manifest):
+        return lower_prepared(prepared, [design], tile_recipe=recipe,
+                              supports_region=partial(forms.supports_region, manifest))
+
+    placed, singles = lower(new), lower(old)
+    assert placed.placement["dispatches"] == 1 and singles.placement["dispatches"] == 2
+    assert lower_prepared(prepared, [design], tile_recipe=recipe).text == singles.text
+    host = lower_prepared(prepared, [design], tile_recipe=recipe, supports_region=lambda _: False)
+    assert host.placement["dispatches"] == 0
+    first_site = singles.placement["sites"][0]["site"]
+    plan = {"schema": "merlin.plan", "placement": {"sites": {first_site: "host"}}}
+    mixed = lower_prepared(prepared, [design], plan, tile_recipe=recipe, supports_region=partial(forms.supports_region, new))
+    assert [row["form"] for row in forms_of(mixed.text)] == ["dispatch_tile"]
+    assert outlined.verify(ir.parse(placed.text), [design])["contractions"] == {design.name: 2}
+    wrong = dict(placed.placement["bound_tiles"][0], pairs=3)
+    with raises(InterfaceError, contains="differ from the source tiles"):
+        outlined.verify(ir.parse(placed.text), [design], tiles=[wrong])
+    assert hooks.refused_dispatches(old, placed.text) and not hooks.refused_dispatches(new, placed.text)
+
+    values = np.random.default_rng(42).integers(8, 119, (4, 32, 32), dtype=np.uint8)
+    args = list(values.view(reference.storage_dtype("f8E4M3FN")))
+    if seeded:
+        args.append(np.full((32, 32), 1024, dtype=reference.storage_dtype("bf16")))
+    expected, = reference.evaluate(module, args, evaluate_bound=evaluator([design]))
+    swapped, = reference.evaluate(module, args[2:4] + args[:2] + args[4:], evaluate_bound=evaluator([design]))
+    assert not exact_words(expected, swapped)
+    if seeded:
+        zeroed, = reference.evaluate(module, [*args[:-1], np.zeros_like(args[-1])], evaluate_bound=evaluator([design]))
+        assert not exact_words(expected, zeroed)
+    for text in (placed.text, singles.text, host.text, mixed.text):
+        actual, = reference.evaluate(reference.parse(text), args)
+        assert exact_words(actual, expected)
+
+    ret.set_operands([*first.results, *second.results])
+    entry.update_function_type()
+    observed = FrontendProgram.from_prepared_ir("forward", ir.print_generic(module))
+    kept = lower_prepared(observed, [design], tile_recipe=recipe, supports_region=partial(forms.supports_region, new))
+    assert [row["form"] for row in forms_of(kept.text)] == ["dispatch_tile"] * 2
+    with raises(InterfaceError, contains="two operands"):
+        first.set_operands(block.args[:4])
+        outlined.materialize_tiles(module, [design], recipe)
+
+
+def test_chain_probe_and_starter_import():
+    from types import SimpleNamespace
+    from xdsl.ir import Dialect
+    from merlin.oot.grading import probe
+    from merlin.oot.repository.tile_import import import_tiles
+
+    path = Path(__file__).resolve().parents[4] / "examples/designs/atlas/spec"
+    design = load_design(path)
+    manifest = SimpleNamespace(outlined_dispatches=True, tile_mappings=("mxu1_matmul",))
+    programs = probe.draw(4, 7, kinds=("dispatch_tile_chain",), manifest=manifest, unit=design.name, design=path)
+    assert [len(outlined.dispatches(ir.parse(p.text))[0].call.operands) for p in programs] == [4, 5, 8, 9]
+    with raises(ValueError, contains="dispatch_tile_chain"):
+        import_tiles(programs[0].text, tile=Dialect("example", []), target=design.name,
+                     design_sha256=design.sha256, contracts={}, resident_weights=())
+
+
+def test_chain_breaks_reuse_and_occupies_one_site():
+    from merlin.compiler.interface.tiles import reuse_candidates
+
+    design = load_design(Path(__file__).resolve().parents[4] / "examples/designs/atlas/spec")
+    mapping = "mxu1_matmul"
+    module = ir.parse(tile_program(design, mapping, pairs=2, outlined=True))
+    entry = ir.entry_function(module)
+    block = entry.body.block
+    chain, ret = block.ops
+    pins = {key: outlined.dispatches(module)[0].attributes[key] for key in PINS}
+
+    def single(before, seed=()):
+        call = outlined.insert_tile(module, design, mapping, [*block.args[:2], *seed], chain.results[0].type, pins)
+        block.insert_op_before(call, before)
+        return call
+
+    first = single(chain)
+    after = single(ret, first.results)
+    last = single(ret, after.results)
+    ret.set_operands([*chain.results, *last.results])
+    entry.update_function_type()
+    placed = outlined.tile_calls(outlined.dispatches(module))
+    assert outlined.verify(module, [design])["dispatches"] == {design.name: 4}
+    options = reuse_candidates(entry, [design], placed=placed)
+    assert [(r["kind"], r["producer"], r["consumer"]) for r in options] == [
+        ("retain_weight", 2, 3), ("retain_rounded_partial", 2, 3),
+    ]
+    function = outlined.dispatches(module)[1].block
+    partial, _ = [op for op in function.ops if op.name == "linalg.generic"]
+    function.last_op.set_operands(partial.results)
+    with raises(InterfaceError, contains="body disagrees"):
+        outlined.verify(module, [design])

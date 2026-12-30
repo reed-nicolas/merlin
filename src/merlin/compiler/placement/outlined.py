@@ -15,6 +15,8 @@ from merlin.compiler.interface import InterfaceError, _check_tensor_body, struct
 from merlin.compiler.interface.tiles import PINS
 from merlin.compiler.placement import loop as loop_scope
 
+TILE_KINDS = (builtin.StringAttr("tile"), builtin.StringAttr("tile_chain"))
+
 
 @dataclass(frozen=True)
 class Dispatch:
@@ -51,7 +53,7 @@ class Dispatch:
 
     @property
     def is_tile(self) -> bool:
-        return self.attributes.get("kind") == builtin.StringAttr("tile")
+        return self.attributes.get("kind") in TILE_KINDS
 
     @property
     def is_elementwise(self) -> bool:
@@ -124,16 +126,28 @@ def tile_region(design, mapping, types, *, host=False):
     from merlin.compiler.lower.quant.tile_body import emit
 
     body = Block(arg_types=types)
-    body.add_op(func.ReturnOp(emit(body, design, mapping, host=host)))
+    if len(types) <= 3:
+        body.add_op(func.ReturnOp(emit(body, design, mapping, host=host)))
+        return Region(body)
+
+    from xdsl.rewriter import InsertPoint, Rewriter
+
+    partial = body.args[-1:] if len(types) % 2 else ()
+    for i in range(0, len(types) - 1, 2):
+        operands = (*body.args[i:i + 2], *partial)
+        step = Block(arg_types=[v.type for v in operands])
+        partial = (emit(step, design, mapping, host=host),)
+        Rewriter.inline_block(step, InsertPoint.at_end(body), operands)
+    body.add_op(func.ReturnOp(*partial))
     return Region(body)
 
 
-def insert_tile(module, design, mapping, operands, output, pins, *, names=None, shared=None):
+def insert_tile(module, design, mapping, operands, output, pins, *, kind="tile", names=None, shared=None):
     """Place one bound tile. ``shared`` maps pins and types to the definition an equal earlier tile made."""
-    key = (*pins.items(), *(value.type for value in operands), output)
+    key = (kind, *pins.items(), *(value.type for value in operands), output)
     if shared is not None and key in shared:
         return func.CallOp(shared[key], operands, [output])
-    attrs = dict(pins, kind=builtin.StringAttr("tile"), sites=builtin.ArrayAttr([]),
+    attrs = dict(pins, kind=builtin.StringAttr(kind), sites=builtin.ArrayAttr([]),
                  resident=builtin.DenseArrayBase.from_list(builtin.i64, []),
                  resident_results=builtin.DenseArrayBase.from_list(builtin.i64, []))
     region = tile_region(design, mapping, [value.type for value in operands])
@@ -143,13 +157,13 @@ def insert_tile(module, design, mapping, operands, output, pins, *, names=None, 
     return call
 
 
-def materialize_tiles(module, designs, recipe, *, host=(), shared_tiles=False):
+def materialize_tiles(module, designs, recipe, *, host=(), shared_tiles=False, supports_region=None):
     """Place the bound tiles. With ``shared_tiles``, equal tiles of straight code share one definition."""
     from merlin.compiler.interface.tiles import materialize_tiles
 
     # Later placement can add calls inside control flow, where each definition keeps one call.
     straight = shared_tiles and not host and not any(isinstance(op, (scf.IfOp, scf.ForOp)) for op in ir.entry_function(module).walk())
-    return materialize_tiles(module, designs, recipe, host=host, device=partial(
+    return materialize_tiles(module, designs, recipe, host=host, supports_region=supports_region, device=partial(
         insert_tile, names=function_names(module), shared={} if straight else None))
 
 
@@ -175,7 +189,7 @@ def _symbol_references(attribute):
 def _shareable(function):
     """Only a bound tile without source sites or residency can serve several calls."""
     attrs, empty = function.attributes[PLACEMENT], builtin.DenseArrayBase.from_list(builtin.i64, [])
-    return (isinstance(attrs, builtin.DictionaryAttr) and attrs.data.get("kind") == builtin.StringAttr("tile")
+    return (isinstance(attrs, builtin.DictionaryAttr) and attrs.data.get("kind") in TILE_KINDS
             and attrs.data.get("sites") == builtin.ArrayAttr([])
             and all(attrs.data.get(key) == empty for key in ("resident", "resident_results")))
 
@@ -275,7 +289,7 @@ def adapt_tile_panel(module, design):
 
 
 def tile_calls(rows):
-    return {row.call: row.attributes for row in rows if row.attributes.get("kind") == builtin.StringAttr("tile")}
+    return {row.call: row.attributes for row in rows if row.is_tile}
 
 
 def verify(module, designs=None, *, tiles=None):
@@ -313,7 +327,7 @@ def verify(module, designs=None, *, tiles=None):
                 or not isinstance(mapping, builtin.StringAttr)):
             raise InterfaceError("placed computation requires a declared unit and mapping")
         unit = unit.data
-        if attrs.get("kind") == builtin.StringAttr("tile") and attrs.get("design_sha256") != units.data[unit]:
+        if dispatch.is_tile and attrs.get("design_sha256") != units.data[unit]:
             raise InterfaceError("placed tile design digest differs from the module's unit pin")
         sites = attrs.get("sites")
         if not isinstance(sites, builtin.ArrayAttr) or not all(isinstance(site, builtin.StringAttr) for site in sites):
@@ -349,9 +363,13 @@ def verify(module, designs=None, *, tiles=None):
     from merlin.compiler.interface.tiles import verify_reuse
 
     placed = tile_calls(calls)
-    if tiles is not None and ([[attrs[key].data for key in PINS] for attrs in placed.values()]
-                  != [[row[key] for key in PINS] for row in tiles if row["placement"] != "host"]):
-        raise InterfaceError("placed tiles differ from the source tiles")
+    if tiles is not None:
+        actual = [([attrs[key].data for key in PINS], len(call.operands) // 2)
+                  for call, attrs in placed.items()]
+        expected = [([row[key] for key in PINS], row.get("pairs", 1))
+                    for row in tiles if row["placement"] != "host"]
+        if actual != expected:
+            raise InterfaceError("placed tiles differ from the source tiles")
     verify_reuse(module, designs, placed=placed, attribute=REUSE)
     try:
         ir.verify(module)
@@ -395,7 +413,7 @@ def _verify_dispatch(dispatch, design, pins):
             operations = design.numerics["elementwise"][declared["semantics"]]["operations"]
             require_mapping(design, mapping, recognize(dispatch.block, operations))
         return 0
-    if attrs.get("kind") == builtin.StringAttr("tile"):
+    if dispatch.is_tile:
         from merlin.common.digest import is_sha256
         from merlin.compiler.interface.tiles import verify_tile
 
@@ -403,12 +421,16 @@ def _verify_dispatch(dispatch, design, pins):
             raise InterfaceError("placed tile requires a numerical contract digest")
         if attrs.keys() != {*PINS, "kind", "sites", "resident", "resident_results"}:
             raise InterfaceError("placed tile requires its pins and no extra schedule metadata")
+        pairs = len(dispatch.call.operands) // 2
+        if (pairs < 1 or len(dispatch.call.results) != 1
+                or (pairs > 1) != (attrs["kind"].data == "tile_chain")):
+            raise InterfaceError("placed tile arity disagrees with its kind")
         if design is not None:
             verify_tile(dispatch.call, design, attributes=attrs, expected=pins)
             expected = tile_region(design, mapping, dispatch.block.arg_types).block
             if not ir.same_typed_graph(expected, dispatch.block):
                 raise InterfaceError("placed tile body disagrees with the bound numerical contract")
-        return 1
+        return pairs
     if attrs.get("schedule") is not None:
         if attrs["schedule"] != builtin.StringAttr("direct_convolution") or "retain" in attrs:
             raise InterfaceError("invalid placed convolution schedule")

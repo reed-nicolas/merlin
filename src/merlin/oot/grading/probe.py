@@ -217,13 +217,14 @@ def draw(count: int, seed: int, *, kinds: tuple[str, ...] = ("matmul",), max_dim
         from merlin.contracts import load_design
 
         selected = load_design(design_path(unit, design))
-    if "dispatch_tile" in kinds:
+    if {"dispatch_tile", "dispatch_tile_chain"}.intersection(kinds):
         from merlin.contracts import load_design
 
         path = design_path(unit, design)
         if not path.is_dir() or not tile_mappings:
             raise ValueError("typed tile probes require a selected design and implemented tile_mappings")
-        selected = load_design(path)
+        if selected is None:
+            selected = load_design(path)
         if selected.name != unit or not set(tile_mappings) <= selected.software["mappings"].keys():
             raise ValueError("tile probe targets a mapping outside the selected design")
     elementwise = []
@@ -297,16 +298,27 @@ def draw(count: int, seed: int, *, kinds: tuple[str, ...] = ("matmul",), max_dim
             programs.append(Program(f"{kind}_{name}_{operation}_{i}", witness(selected, name, operation, rows),
                                     shape, kind, design=design, interface=True))
             continue
-        if kind == "dispatch_tile":
+        if kind in {"dispatch_tile", "dispatch_tile_chain"}:
             from merlin.compiler.interface.tiles import tile_program
+            from merlin.contracts.dialects.virtual import virtual_tile_signatures
 
-            mapping = tile_mappings[(i // len(kinds)) % len(tile_mappings)]
+            mappings, pairs = tile_mappings, 1
+            if kind == "dispatch_tile_chain":
+                signatures = virtual_tile_signatures(selected)
+                mappings = [m for m in mappings if m in signatures and signatures[m].seeded]
+                if not mappings:
+                    raise ValueError("a tile chain probe requires a seeded tile mapping")
+            cycle, index = divmod(i // len(kinds), len(mappings))
+            if kind == "dispatch_tile_chain":
+                pairs = (2, 4)[cycle // 2 % 2]
+            mapping = mappings[index]
             row = selected.software["mappings"][mapping]
-            seeded = bool((i // (len(kinds) * len(tile_mappings))) % 2 and
-                          any(s["role"] == "load_seed" for s in row["stages"]))
+            seeded = bool(cycle % 2 and any(s["role"] == "load_seed" for s in row["stages"]))
             shape = dict(zip(("m", "n", "k"), row["tile"], strict=True), seeded=int(seeded))
+            if pairs > 1:
+                shape["pairs"] = pairs
             programs.append(Program(f"{kind}_{mapping}_{i}",
-                                    tile_program(selected, mapping, seeded=seeded, outlined=outlined),
+                                    tile_program(selected, mapping, seeded=seeded, outlined=outlined, pairs=pairs),
                                     shape, kind, design=design, interface=outlined, mapping=mapping))
             continue
         if kind in families.FAMILIES:

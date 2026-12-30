@@ -327,7 +327,7 @@ def check(bundle_dir: Path, prepared: Any, normalized: Any, text: str, *, before
 
 def _dispatch_benchmark(runner, bundle, prepared, normalized, text, kinds, reference, *,
                         evaluate_bound=None, designs=(), tile_recipe=None, structured=False, outlined=False,
-                        trace_origins=False, shared_tiles=False):
+                        trace_origins=False, shared_tiles=False, supports_region=None):
     from merlin.compiler.interface import verify
     from merlin.compiler.interface.materialize import outline, stamp
     from merlin.compiler.normalize.check import _arguments
@@ -342,7 +342,8 @@ def _dispatch_benchmark(runner, bundle, prepared, normalized, text, kinds, refer
         if outlined:
             from merlin.compiler.placement.outlined import materialize_tiles, stamp as stamp_outlined
 
-            tiles = materialize_tiles(trial, designs, tile_recipe, host=candidate.host_tiles, shared_tiles=shared_tiles)
+            tiles = materialize_tiles(trial, designs, tile_recipe, host=candidate.host_tiles, shared_tiles=shared_tiles,
+                                      supports_region=supports_region)
             stamp_outlined(trial, candidate.units, tiles)
         else:
             if evaluate_bound is not None:
@@ -446,7 +447,7 @@ def lower(bundle: Any, designs: list[Any], plan: dict[str, Any] | str | Path | N
 
         def supports_region(region):
             return (region.get("kind") != "bound_tile" or region["mapping"] in tile_mappings) and (
-                admit_region is None or admit_region(region))
+                admit_region(region) if admit_region is not None else "pairs" not in region.get("parameters", {}))
 
     return _lower_programs(programs, bundle, designs, plan, intake_s=intake_s,
                            check_level=check_level, keep_stages=keep_stages, dispatch_runner=dispatch_runner,
@@ -568,7 +569,7 @@ def _lower_programs(programs, bundle, designs, plan, *, intake_s, check_level, k
             benchmark = _dispatch_benchmark(dispatch_runner, bundle, prepared, normalized, text, kinds, reference,
                                             evaluate_bound=evaluate_bound, designs=designs, tile_recipe=tile_recipe,
                                             structured=structured, outlined=outlined, trace_origins=trace_origins,
-                                            shared_tiles=plan["placement"].get("shared_tiles", False))
+                                            supports_region=supports_region, shared_tiles=plan["placement"].get("shared_tiles", False))
         identity = None
         if plan["placement"].get("automatic") is not None:
             from merlin.common.digest import sha256_file
@@ -587,7 +588,7 @@ def _lower_programs(programs, bundle, designs, plan, *, intake_s, check_level, k
         if outlined:
             from merlin.compiler.placement.outlined import materialize_tiles as place_tiles, stamp as stamp_outlined
 
-            tiles = place_tiles(module, designs, tile_recipe, host=placement.host_tiles,
+            tiles = place_tiles(module, designs, tile_recipe, host=placement.host_tiles, supports_region=supports_region,
                                 shared_tiles=plan["placement"].get("shared_tiles", False))
             stamp_outlined(module, placement.units, tiles)
             if any(plan["placement"].get(key) for key in ("conditional", "loops", "tensor_loops")):
@@ -651,6 +652,7 @@ def _lower_programs(programs, bundle, designs, plan, *, intake_s, check_level, k
             from merlin.compiler.schedule import program as program_schedule
 
             census = verify_outlined(module, designs, tiles=tiles)  # also runs the standard MLIR verifier
+            placed["dispatches"] = sum(census["dispatches"].values())
             schedule = program_schedule.build(module, verified=True)
         else:
             census = verify_interface(module, designs)

@@ -15,6 +15,12 @@ Merlin fills in the placeholders. `{input}` is the [placed program](../05-lower-
 
 `accepts` in the manifest lists the dispatch forms your compiler lowers, such as `dispatch` for a bare product or `dispatch_bias_relu_scale` for one that absorbs the whole quantized epilogue. Merlin hands the compiler no other form ([forms.py](../../src/merlin/oot/repository/forms.py)).
 
+## Ordered tile products
+
+When a compiler lists `dispatch_tile_chain` alongside `dispatch_tile`, placement can join two or more device tiles with the same seeded mapping and contract. Each intermediate result must have only one use as the seed of the next tile. Otherwise, the original tiles keep their placements. The call has kind `tile_chain`. Its operands are alternating left and right tensors followed by an optional initial seed. Each pair uses the pinned tile contract. Pass its exact readout to the next pair as the seed and return only the last result.
+
+Placement counts one dispatch for the chain and one contraction per pair. A chain occupies one site for reuse indices. Its internal storage belongs to the backend, and no reuse candidate crosses the call.
+
 ## The receipt
 
 The compiler writes the IR of each level and a receipt, `compile.json`. This one comes from the [transfer example](../08-compiler-optimizations/count-the-transfers-of-a-dispatch.md), shortened:

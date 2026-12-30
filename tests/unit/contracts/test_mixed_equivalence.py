@@ -306,3 +306,28 @@ def test_repacking_preserves_original_scale_binding_and_order():
         changed[index] ^= 1
         with pytest.raises(ValueError, match=reason):
             verify_updates(fold, sources, [*calls[:-1], (lhs, bytes(changed))])
+
+
+def test_tile_chain_composes_a_rectangular_per_mac_machine():
+    import numpy as np
+
+    from merlin.compiler.interface import InterfaceError
+    from merlin.compiler.interface.tiles import tile_program
+    from merlin.contracts.dialects.virtual import evaluate_virtual_tile
+    from merlin.verification import reference
+
+    design = _machine("Probe", "small")
+    with pytest.raises(InterfaceError, match="seeded numerical contract"):
+        tile_program(design, "small", pairs=2, outlined=True)
+    stages = design.software["mappings"]["small"]["stages"]
+    stages.insert(1, dict(stages[0], role="load_seed"))
+    design.validate()
+    text = tile_program(design, "small", pairs=2, outlined=True)
+    rng = np.random.default_rng(19)
+    inputs = [rng.integers(8, 112, shape, dtype=np.uint8).view(reference.storage_dtype("f8E4M3FN"))
+              for shape in [(3, 11), (11, 7)] * 2]
+    a, b, c, d = (v.tobytes() for v in inputs)
+    seed = evaluate_virtual_tile(design, "small", a, b)
+    expected = evaluate_virtual_tile(design, "small", c, d, seed)
+    actual, = reference.evaluate(reference.parse(text), inputs)
+    assert actual.tobytes() == expected
