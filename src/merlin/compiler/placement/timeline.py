@@ -68,6 +68,9 @@ def _boundary(ops, row):
         return tuple(sources), tuple(root.results)
     if "work" not in row:
         raise Unpriced("no work model for this site")
+    if "contract_sha256" in row["signature"]:
+        op = ops[row["ops"][0]]
+        return tuple(op.operands), tuple(op.results)
     if row["unit"] == HOST:
         op = ops[row["ops"][0]]
         return tuple(op.inputs), tuple(op.results)
