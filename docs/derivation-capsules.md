@@ -34,7 +34,7 @@ Section tests use live operands and outputs from the parent phase. Repeat a flag
 | Under `tests/capsules/` | Evidence |
 | --- | --- |
 | `index.json`, `proofs/` | Design and source digests, case origins, Lean definitions and checker status |
-| `operators/` | [ATen witnesses](design-derivation.md), CPU outputs, imports and expected refusals |
+| `operators/` | [ATen witnesses](design-derivation.md), programs emitted from each region row, CPU outputs, imports and expected refusals |
 | `calibration/`, `quantization.json` | TorchAO recipes, scale choices, bundle identities and numerical checks |
 | `sections/` | Parent phase and site, live operands and expected output |
 | `tiles/`, `convolutions/`, `floating/` | Applicable packing, window and ordered reduction tests |

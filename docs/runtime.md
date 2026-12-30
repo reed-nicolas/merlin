@@ -139,7 +139,7 @@ The design's `sw.py` can declare the control CPU extensions used by the scaffold
 | Option | Effect |
 |---|---|
 | `target_triple`, `compatible_triples`, `object_flags` | Select compatible host and OOT objects. |
-| `expand_bf16` | Expand casts. Values used only for transport may move as 16-bit integers. |
+| `expand_bf16` | Expand casts. Without it, the built-in runtime supplies the bf16 conversions. Values used only for transport may move as 16-bit integers. |
 | `optimize_host_ir` | Run LLVM `default<O2>` before object generation. Enabled by default. |
 | `contraction_lanes` | Block 1–8 contiguous outputs with independent ordered accumulators. Default 1. |
 | `data_cache` | Supply `bytes` and `line_bytes` to tile eligible static permutations. |

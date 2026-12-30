@@ -27,6 +27,9 @@ def changed():
         entries["blockdot"] = entries.pop("matmul")
     for case in design.application["matmuls"]:
         case["mapping"] = "blockdot"
+    for region in design.software["region_mappings"].values():
+        if region.get("products") == "matmul":
+            region["products"] = "blockdot"
     for paths in (design.software["readout_bindings"]["blockdot"], design.numerics["readouts"]):
         paths["narrow"] = paths.pop("scaled")
     mapping = design.software["mappings"]["blockdot"]
@@ -87,5 +90,6 @@ def test_specialists_follow_active_measures(changed):
 def test_refuse_missing_coordination_capabilities(changed, missing):
     settings, _ = recipes._settings_stack(recipes._DEFAULTS / "coordination.yaml")
     changed.software[missing].clear()
+    changed.software["region_mappings"].clear()  # a region needs the readouts that this test removes
     with pytest.raises(ConfigError, match="no supported"):
         recipes._coordination(settings["run"], changed, "specialists")

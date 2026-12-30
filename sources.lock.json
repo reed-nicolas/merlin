@@ -53,9 +53,9 @@
     "model2mlir-frontend": {
       "repository": "https://github.com/ucb-bar/model2MLIR.git",
       "branch": "refactor/incremental-migration",
-      "commit": "c3eb306d87def202de7476610ac920f96237a581",
-      "tree": "85f700ad722cef56065a2a432eec935688525152",
-      "role": "capture producer for src/merlin/compiler/frontend (m2m.bundle); local branch, not published"
+      "commit": "6e3b6f980b91c6253a1a635e1e5e4db028b8c69f",
+      "tree": "925f4459dc750fe27e7d0d15d7a517a45c7817e8",
+      "role": "capture producer for src/merlin/compiler/frontend (m2m.bundle)"
     },
     "lean-mlir": {
       "repository": "https://github.com/opencompl/lean-mlir.git",

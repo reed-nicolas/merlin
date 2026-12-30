@@ -740,8 +740,9 @@ def _accepts_dispatch(manifest: Manifest, row: dict) -> bool:
     from merlin.oot.repository.forms import accepts_form
 
     body = row.get("body")
+    listed = {"dispatch_tile": manifest.tile_mappings, "dispatch_region": manifest.region_mappings}.get(row["form"])
     return accepts_form(manifest.accepts, row["form"]) and (
-        row["form"] != "dispatch_tile" or row["mapping"] in manifest.tile_mappings
+        listed is None or row["mapping"] in listed
     ) and ("schedule" not in row or row["schedule"] in manifest.dispatch_schedules) and (
         body == "outlined" if manifest.outlined_dispatches else
         body is None or (body == "structured" and manifest.structured_dispatches)

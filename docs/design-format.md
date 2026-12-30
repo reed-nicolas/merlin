@@ -177,6 +177,14 @@ individual output. Availability, guards, aliasing and arbitration still constrai
 particular execution. The effect scope distinguishes unknown local access from an
 explicit declaration of no local access. A footprint entry can itself be conditional.
 
+`Compute.regions` names the linear work a unit accepts beyond its own reduction. Each
+[LinearRegion](../src/merlin/contracts/programming.py) gives the input formats, weight range,
+number of terms and command stages. Placement offers a row to a compiler that declares support for it.
+
+The software view may also state `host_work_limits`, which replace the defaults of
+`merlin oot qualify --limit-host-work`: `arithmetic_per_element` (1.0), `float_per_element` (0.25)
+and `data_bytes_per_output_byte` (0.5). A limit that it leaves out keeps its default.
+
 ### State and transfers
 
 For a tagged DMA pair, use `TaggedChannel.from_wait(isa, beat_bytes=beat, address_bits=bits)`.

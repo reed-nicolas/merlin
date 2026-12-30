@@ -10,7 +10,7 @@ import torch
 
 ROOT = Path(__file__).resolve().parents[1]
 REPORT = json.loads((ROOT / "support.json").read_text())
-CASES = [row for row in REPORT["cases"] if "directory" in row]
+CASES = [row for row in REPORT["cases"] if "directory" in row and "export_exact" in row]  # PyTorch cannot run the others.
 
 
 @pytest.mark.parametrize("case", CASES, ids=lambda c: c["overload"] + "-" + c["form"])
@@ -48,8 +48,15 @@ def test_obligation(obligation, design):
 
     assert "case" in obligation, obligation
     case = REPORT["cases"][obligation["case"]]
-    assert case["status"] == "checked", case
+    assert case["status"] in ("checked", "emitted"), case
     path = ROOT / case["directory"]
+    if "region" in case:
+        from merlin.compiler.frontend import ir
+        from merlin.testgen.support.search import classify_region
+
+        _, record = classify_region(design, ir.parse((path / "program.mlir").read_text()))
+        assert satisfies(dict(case, region=record), obligation), obligation
+        return
     current = discover(design, (path / "program.mlir").read_text())
     assert current == json.loads((path / "candidates.json").read_text())
     if case.get("source") == "indexed":

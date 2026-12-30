@@ -24,6 +24,8 @@ These files say which builds are correct. The `.env` files, which are untracked 
 | `MERLIN_EXT_GSIM` | `gsim` | the gsim checkout (its commit is checked) |
 | `fpga-run-elf` on `PATH`, plus AWS credentials | `firesim` | the host's FireSim wrapper |
 
+Apply [`libgemmini-rounding.patch`](libgemmini-rounding.patch) in spike-timing's `examples/gemmini` before you run `build.py`. Without it, Spike rounds a scaled result just below a whole number up to the next one, for example 109 times 1/109 to 2, and calls a correct compiler wrong. The RTL returns 1. The digests in `functional.json` and `cycle-approx.json` are of builds without the patch, so repin after the build or pass `--unpinned`.
+
 Set paths in the environment or in a local copy of [the template](../.env.example). Use `merlin oot sims --setup --design examples/designs/gemmini --dry-run` to preview bindings from existing checkouts.
 
 ## Checking and repinning

@@ -8,7 +8,8 @@ Follow [fusion and dispatch discovery, numerical recipe selection, and OOT captu
 | --- | --- | --- |
 | Which shared PyTorch modules survive capture, numerical checks and placement? | [Module suite](modules/suite.py) | `merlin design module-tests` reports unsupported recipes, refusals and checked dispatches separately. |
 | What values should a declared exact-integer matrix case produce? | [matmul.generate_matmul](matmul/generate.py), [seeded case drawing](matmul/cases.py) | `merlin design generate` writes operands, expected results and MLIR. |
-| Which installed PyTorch overloads satisfy the design's contraction and readout obligations? | [support.generate_support](support/generate.py), [registry screen](support/registry.py) | `merlin design support` writes the registry inventory, PyTorch exports, model2MLIR programs, candidate reports and replay tests. |
+| Which installed PyTorch overloads match one of the design's mappings? | [support.generate_support](support/generate.py), [registry screen](support/registry.py) | `merlin design support` writes the registry inventory, PyTorch exports, model2MLIR programs, candidate reports and replay tests. |
+| Does every core ATen operation run, on the device or on the CPU? | [support.core.generate_core](support/core.py), [grading.operators.check_operators](../oot/grading/operators.py) | `merlin design core` writes a program for each core overload with PyTorch's result. `merlin oot check-operators` runs them and prints one row for each operation. |
 | Which regions of a supplied program can dispatch, and which have execution witnesses? | [support.dispatch](support/dispatch.py), [support.coverage](support/coverage.py) | `merlin design dispatch` and `merlin design coverage` enumerate placement choices and join observed executions to regions. |
 | What should be sampled from an application? | [workload capture](../compiler/quantization/workload.py), [site selection](workload/sections.py), [family profiles](workload/families.py) | `merlin design workload` creates a frontend input. `capture` captures an app-defined workload. `family-profile` counts witnessed geometries in supplied captures. |
 | How do I prepare the same operator and workload corpus for a study? | [Corpus builder](workload/corpus.py) | `merlin design corpus` takes a trusted workload selection manifest, a development capture, and any additional declared captures. It writes verified PyTorch bundles, section coverage, and checked interfaces. |
@@ -33,6 +34,23 @@ merlin design module-tests examples/designs/gemmini/spec \
 ```
 
 The operator screen exercises a bounded domain. A support report records its shapes, dtypes, positive and negative obligations, and accepted registry calls. Capsule production combines those witnesses with the applicable numerical checks and supplied application phases. The discovery and proof rules live in [the compiler](../compiler/discovery/). Downstream graders use the published cases and workload frequencies. Historical OOT suites can use their original Python import paths through the static re-exports in [_compat](_compat). See the [capsule and replay walkthrough](../../../docs/derivation-capsules.md) for the full frontend and proof-tool setup.
+
+### Check every core ATen operation
+
+Three commands generate the programs and check them. No case file is stored. Run them in the PyTorch frontend environment, with the simulator that the design's `sims/` declares.
+
+```sh
+merlin design support examples/designs/gemmini/spec --out "$TMPDIR/derived"
+merlin design core --overload aten._fft_c2r.default --out "$TMPDIR/core"
+merlin oot check-operators COMPILER_REPO --design examples/designs/gemmini \
+  --derived "$TMPDIR/derived" --core "$TMPDIR/core" --out "$TMPDIR/operators" --sandbox
+```
+
+`design core` takes the overloads that the installed PyTorch tags `core`, and the ones that `--overload` adds. The calls come from PyTorch's OpInfo samples and their gradients, then from the operator schema. `core.json` holds the call that was chosen for each overload, and the reason for each call that the importer refused. The command exits 1 if an overload has no program.
+
+`check-operators` puts an operation on the device if the derived suite covers it, or if `--device FILE` names it. With that file, every other operation runs on the CPU, and a named one that the suite does not cover fails. A device operation passes only if all its derived programs do, with exact results and within the limit on CPU work. Merlin compiles every other operation without the author's compiler, and the program runs without the accelerator. Integers must be exact. A CPU float may differ by 1e-5 plus 1e-4 of the reference. An uninitialized result (`empty`) is compared by type and shape.
+
+An operation without a program is a failure and keeps its row. On each side the command also corrupts the reference of one passing program, which must then fail because a value differs, not because of a crash or a time limit. It exits 0 only if every operation passes, both corrupted references fail and the compiler passes the code growth check. `operators.json` holds the rows. `--sandbox` hides both suites from the compiler. Add `--unpinned` if your simulator build differs from the design's pinned one.
 
 Use [package_cases](workload/pytorch_corpus.py) to save a PyTorch case, a checked CPU golden, and its lowered `merlin_iface` together. A case supplies its export directory, concrete inputs, and independently computed expected arrays. To capture and replay a whole phase's live section boundaries, run `python -m merlin.testgen.workload.section_replay phase BUNDLE --design SPEC --program PHASE --out DIR` in the PyTorch frontend environment. The command checks both the PyTorch section graph and the connected interfaces. [Experiment prep](../../../examples/tutorials/02-experiment-prep.ipynb) shows how to supply example cases.
 

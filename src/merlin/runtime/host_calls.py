@@ -93,7 +93,7 @@ def merge_loops(function):
 def bufferize(module, source, directory, *, expand_bf16=False, contraction_lanes=1,
               reuse_host_temporaries=False, join_in_place=False, timeout=300):
     """Keep fixed host temporaries in a caller-owned arena and lower all remaining host IR."""
-    from merlin.infra.mlir import tensor_to_llvm
+    from merlin.infra.mlir import separate_results, tensor_to_llvm
     from merlin.infra.processes import run
     from merlin.compiler.global_opt.host_contraction import block_host_contractions
     from merlin.compiler.global_opt.host_views import fold_repeated_reads
@@ -119,6 +119,7 @@ def bufferize(module, source, directory, *, expand_bf16=False, contraction_lanes
     ])
     widen_strict_exp(module)
     clamp_before_rounding(module)
+    separate_results(module)
     module.verify()
     source.write_text(ir_text(module))
 
