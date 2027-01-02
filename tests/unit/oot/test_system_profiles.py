@@ -62,6 +62,16 @@ def test_component_and_system_only_packages():
                 handoff.check(handoff.events[:i] + handoff.events[i+1:])
 
 
+def test_penguin_keeps_the_ee290_host_and_binds_atlas():
+    root = Path("examples/designs")
+    (_, ee290), _ = load_systems(root / "saturn/spec")
+    (penguin,), _ = load_systems(root / "penguin/spec")
+    assert penguin.component("vector") == ee290.component("vector")
+    assert penguin.unresolved == ee290.unresolved
+    assert compiler_plan(penguin)["locations"] == {"shuttle": ["rvv"], "atlas": ["atlas"]}
+    assert {(h.source, h.destination) for h in penguin.fabric.handoffs} == {("vector", "atlas"), ("atlas", "vector")}
+
+
 def test_external_file_never_runs(tmp_path):
     spec = tmp_path / "demo/spec"
     spec.mkdir(parents=True)

@@ -1,15 +1,16 @@
 # RVV
 
-Saturn, Kodiak and Iris share the RISC-V **vector instructions** in this design. Each system chooses the register width.
+Saturn, Kodiak, Iris and Penguin share the RISC-V **vector instructions** in this design. Each system chooses the register width.
 
 ```text
 rvv/spec/                  scalable instructions, arithmetic and an active register slice
 └── saturn/spec/sys.py     reference instances
     ├── kodiak/spec/sys.py two compute cores with a matrix unit and a scalar core
-    └── iris/spec/sys.py   two harts with a matrix unit and a vector-only hart
+    ├── iris/spec/sys.py   two harts with a matrix unit and a vector-only hart
+    └── penguin/spec/sys.py a Shuttle core beside an Atlas core
 ```
 
-Each child names its parent in `PARENT`. The vector component keeps one implementation digest in all four systems, and only its modes change. See [describe a system](../../../docs/01-describe-a-design/describe-a-system.md).
+Each child names its parent in `PARENT`. The vector component keeps one implementation digest in all five systems, and only its modes change. See [describe a system](../../../docs/01-describe-a-design/describe-a-system.md).
 
 | Declared in [`spec/`](spec/) | Left open |
 |---|---|

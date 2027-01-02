@@ -1,0 +1,33 @@
+{
+  "schema": "merlin.oot.sims",
+  "target": "penguin",
+  "fidelity": "fpga-sim",
+  "about": "The Penguin26 chip configuration on an FPGA.",
+  "options": [
+    {
+      "name": "penguin-firesim",
+      "driver": null,
+      "about": "Penguin26 and its bringup host in FireSim. The runnable option is firesim-atlas-tl100 in the Atlas design.",
+      "sources": [
+        {
+          "name": "bringup-chipyard",
+          "repo": "https://github.com/ucb-ee194-tapeout/bringup-chipyard.git",
+          "commit": "245f2a9d203be685176cc01e26e28029c5593202"
+        },
+        {
+          "name": "firesim",
+          "repo": "https://github.com/firesim/firesim.git",
+          "commit": "da2a1cbcebbb96e21c551ebef513fd95a9d73403"
+        }
+      ],
+      "build": {
+        "target_config": "FireSimTetheredPenguin26TL100Config",
+        "platform_config": "FRFCFS16GBQuadRank_BaseF2Config",
+        "guest_chip_mhz": 500,
+        "serial_tl_mhz": 100
+      },
+      "binaries": {},
+      "unavailable": "Programs run through firesim-atlas-tl100, which has the driver and the image."
+    }
+  ]
+}

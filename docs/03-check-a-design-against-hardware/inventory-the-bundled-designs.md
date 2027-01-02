@@ -24,11 +24,12 @@ Read `availability` first: a disabled form has an encoding and nothing more. `ev
 
 ## Designs and systems
 
-Seven bundled designs have all six files. Four directories hold only a `sys.py` and inherit the rest:
+Seven bundled designs have all six files. Five directories hold only a `sys.py` and inherit the rest:
 
 ```text
 RVV ── Saturn ─┬─ Iris      two compute harts and a vector-only hart
-               └─ Kodiak    two compute cores and a scalar core
+               ├─ Kodiak    two compute cores and a scalar core
+               └─ Penguin   a Shuttle core and an Atlas core
 Muon ─ Radiance             replicated issuers and a shared matrix interface
 ```
 

@@ -398,9 +398,11 @@ def test_the_shipped_declarations_are_well_formed():
                 continue
             assert engines.build(o).fidelity == lv.fidelity
             assert all(len(e["sha256"]) == 64 for e in o.binaries.values())
-    names = [o.name for lv in [*gemmini.values(), *atlas.values(), *mx.values()] for o in lv.options]
+    penguin = declarations.levels(DESIGNS / "penguin" / "sims")
+    assert {o.name for lv in penguin for o in lv.options if not o.driver and o.unavailable} == {"penguin-rtl", "penguin-firesim"}
+    names = [o.name for lv in [*gemmini.values(), *atlas.values(), *penguin, *mx.values()] for o in lv.options]
     assert len(names) == len(set(names))  # an engine name picks one option across designs too
-    for name in ("gemmini", "atlas", "mx_gemmini"):
+    for name in ("gemmini", "atlas", "penguin", "mx_gemmini"):
         assert "## Simulators" in (DESIGNS / name / "README.md").read_text()
 
 

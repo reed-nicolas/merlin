@@ -23,6 +23,7 @@ These examples build on the accelerators above. Each `sys.py` shows what the sys
 | [Saturn](saturn/README.md) | [Two choices of vector register width for RVV](saturn/spec/sys.py) |
 | [Kodiak](kodiak/README.md) | [An outer-product unit on each of two Saturn cores](kodiak/spec/sys.py) |
 | [Iris](iris/README.md) | [A matrix extension on two Saturn harts and a third hart for data movement](iris/spec/sys.py) |
+| [Penguin](penguin/README.md) | [A Shuttle core that starts Atlas and waits for it](penguin/spec/sys.py) |
 | [Radiance](radiance/README.md) | [Two Muon cores that issue commands to a shared MX-Gemmini unit](radiance/spec/sys.py) |
 
 To write your own design, start with [one transfer](../../docs/01-describe-a-design/example-design-with-one-transfer.md) or [one computation](../../docs/01-describe-a-design/example-design-with-one-computation.md). The [design guide](../../docs/01-describe-a-design/README.md) explains how the files fit together.

@@ -1,0 +1,20 @@
+{
+  "public_format": "merlin.design",
+  "status": "Values of EE290SimPeripheralConfig and the host's handoff steps in the atlas-mlir runtime. No program was compared with the handoffs.",
+  "sources": {
+    "chipyard": {
+      "url": "https://github.com/ucb-bar/chipyard",
+      "revision": "245f2a9d203be685176cc01e26e28029c5593202",
+      "sha256": {
+        "generators/chipyard/src/main/scala/config/AtlasConfigs.scala": "02c329e522090f259373d2a8090897774e7a84f1fa6e83e50f7c3b8c28670643"
+      }
+    },
+    "atlas-mlir": {
+      "url": "https://github.com/ucb-bar/atlas-mlir",
+      "revision": "3b4c6aee46218449ed2ca068116b111501a4d26a",
+      "sha256": {
+        "runtime/atlas_host.c": "0278365d8d6756449f353ffb04b7964056473f2d44ee9a5d453916977c97853e"
+      }
+    }
+  }
+}

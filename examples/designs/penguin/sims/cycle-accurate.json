@@ -1,0 +1,41 @@
+{
+  "schema": "merlin.oot.sims",
+  "target": "penguin",
+  "fidelity": "cycle-accurate",
+  "about": "Chipyard EE290SimConfig RTL with both compute units.",
+  "options": [
+    {
+      "name": "penguin-rtl",
+      "driver": null,
+      "about": "The whole SoC in Verilator, with the host core, its vector unit and Atlas. The runnable option is verilator-atlas in the Atlas design.",
+      "sources": [
+        {
+          "name": "bringup-chipyard",
+          "repo": "https://github.com/ucb-ee194-tapeout/bringup-chipyard.git",
+          "commit": "245f2a9d203be685176cc01e26e28029c5593202"
+        },
+        {
+          "name": "atlas-npu",
+          "repo": "https://github.com/ucb-bar/atlas-npu.git",
+          "commit": "eee27e2113e832ea9678500b1f33fb89fc29d569"
+        },
+        {
+          "name": "saturn",
+          "repo": "https://github.com/ucb-bar/saturn-vectors.git",
+          "commit": "de04946ac1ce878c79a4d6e74e493c5f440908e2"
+        },
+        {
+          "name": "shuttle",
+          "repo": "https://github.com/ucb-bar/shuttle.git",
+          "commit": "a535c02dafa2cb33110873ea79265eae43931570"
+        }
+      ],
+      "build": {
+        "config": "EE290SimConfig",
+        "memory_model": "mm_magic"
+      },
+      "binaries": {},
+      "unavailable": "Programs run through verilator-atlas, which has the driver for this build."
+    }
+  ]
+}
