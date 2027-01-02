@@ -17,7 +17,7 @@ static int merlin_forward(void *context, const void *const *inputs, void *const 
                           void *workspace, size_t capacity) {
 ```
 
-All temporaries live in `workspace`, and a slot is reused after its last reader.
+All temporaries live in `workspace`, and a slot is reused after its last reader. A device call must not write its inputs. They can be the caller's own buffers, and the driver does not notice a change.
 
 ## Pointer lists
 

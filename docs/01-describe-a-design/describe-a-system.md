@@ -44,6 +44,8 @@ Omitting `dlen` preserves the parent’s datapath width. Pass `dlen=None`
 to leave it unspecified. Each selection makes a new component. The parent and its other children
 keep their original modes. Physical execution still needs its own evidence.
 
+`merlin lower` takes designs and not systems. Repeat `--design` for each design that may get work.
+
 Each hardware role needs exactly one backend. A design that exposes itself takes `systems(design: Design)` instead, as [`rvv/spec/sys.py`](../../examples/designs/rvv/spec/sys.py) does. A keyword-only `Design` parameter names a sibling design whose commands the system forwards, as in [`radiance/spec/sys.py`](../../examples/designs/radiance/spec/sys.py).
 
 Inspect the assembled profile with these commands.

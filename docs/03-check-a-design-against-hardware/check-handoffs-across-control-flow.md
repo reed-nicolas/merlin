@@ -1,6 +1,6 @@
 # Check handoffs across control flow
 
-After this page you can test whether a scheduled program completes every handoff a system declares, on each path through its branches and loops.
+After this page you can test whether a scheduled program completes the handoffs around each launch of a system that declares a `collective`, on each path through its branches and loops.
 
 A [system](../01-describe-a-design/describe-a-system.md) can declare the steps of a handoff between two of its units. The bundled Radiance system has two, in [`sys.py`](../../examples/designs/radiance/spec/sys.py):
 
