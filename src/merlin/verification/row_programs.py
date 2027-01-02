@@ -78,7 +78,7 @@ class RowPrograms:
             if rule["rounding"] == "function" or len(rule["operations"]) != 1:
                 continue
             op, = rule["operations"]
-            if op not in {"row_sum_f32_tree_broadcast", "row_max_total_broadcast", "maximum",
+            if op not in {"row_sum_f32_tree_broadcast", "row_max_total_broadcast", "maximum", "minimum",
                           "add", "subtract", "multiply"} and rule["rounding"] != "table":
                 continue
             instruction = mapping["instruction"]["id"]
@@ -263,6 +263,8 @@ class RowPrograms:
                     value = _reduce(a, rhs[0], width, maximum=op == "row_max_total_broadcast")
                 elif op == "maximum":
                     value = np.where(_key(a) > _key(rhs[0]), a, rhs[0])
+                elif op == "minimum":
+                    value = np.where(_key(a) < _key(rhs[0]), a, rhs[0])
                 elif op in ("add", "subtract", "multiply"):
                     fn = {"add": np.add, "subtract": np.subtract, "multiply": np.multiply}[op]
                     value = _bits(fn(_wide(a), _wide(rhs[0])), truncate=self.rules[self.semantics[instruction]]["rounding"] == "truncate")

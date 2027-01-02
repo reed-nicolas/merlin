@@ -71,14 +71,14 @@ def test_handoff_needs_a_reaching_write_and_a_declared_path():
 
 
 def test_row_arithmetic_binds_to_local_names_and_exact_constants():
-    ops = ("sub", "maximum", "exponential", "add", "recip")
+    ops = ("sub", "maximum", "exponential", "minimum", "add", "recip")
     isa = {op: SimpleNamespace(name=op.upper()) for op in ops}
-    exp = ClampedExp(floor=13, one=7, zero=0, max_identity=15)
+    exp = ClampedExp(floor=13, ceiling=14, one=7, zero=0, max_identity=15)
     rows = RowPrograms(isa, **{op: op for op in ops})
     rows(exp.sigmoid)
     stages = rows.records["sigmoid"]["stages"]
     assert [step[1] for step in stages] == [op.upper() for op in ops]
-    assert stages[1][-1] == 13 and stages[3][2] == 7
+    assert stages[1][-1] == 13 and stages[3][-1] == 14 and stages[4][2] == 7
     with pytest.raises(AttributeError, match="mul"):
         rows(exp.silu)
 

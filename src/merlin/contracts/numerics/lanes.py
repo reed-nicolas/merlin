@@ -64,6 +64,7 @@ ROW_OPERATIONS = {
     "sub": "sub",
     "mul": "mul",
     "maximum": "maximum",
+    "minimum": "minimum",
     "reduce_sum": "row_sum",
     "reduce_max": "row_max",
     "recip": "reciprocal",

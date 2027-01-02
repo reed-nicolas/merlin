@@ -15,9 +15,13 @@ def residual_add(r: RowProgram, x: RowValue, residual: RowValue) -> None:
 
 @dataclass(frozen=True, kw_only=True)
 class ClampedExp:
-    """Clamp the exponential input from below. All constants are encoded lane values."""
+    """Clamp the exponential input from below, and in sigmoid its result from above so that the reciprocal is finite.
+
+    All constants are encoded lane values.
+    """
 
     floor: int
+    ceiling: int
     zero: int
     one: int
     max_identity: int
@@ -26,7 +30,8 @@ class ClampedExp:
         r.negative = r.sub(self.zero, x)
         r.clamped = r.maximum(r.negative, self.floor)
         r.exp = r.exponential(r.clamped)
-        r.denominator = r.add(self.one, r.exp)
+        r.limited = r.minimum(r.exp, self.ceiling)
+        r.denominator = r.add(self.one, r.limited)
         r.gate = r.recip(r.denominator)
 
     def silu(self, r: RowProgram, x: RowValue) -> None:

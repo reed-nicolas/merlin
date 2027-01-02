@@ -128,18 +128,27 @@ def test_norms_match_independent_reference_words():
     assert evaluate_row("rms_norm", x, epsilon=1e-5).tolist() == [rms * 64]
 
 
-def test_sigmoid_and_silu_follow_the_exp_floor_sequence():
+def test_minimum_orders_zeros_infinities_and_nans_by_sign():
+    """Penguin rtl-math 6184baa compares the words, so a NaN lies beyond the infinity of its sign."""
+    x, y, expected = np.array([(0, 0x8000, 0x8000), (0x7fc1, 0x7f80, 0x7f80), (0xff80, 0xffc1, 0xffc1),
+                               (0x3f80, 0xbf80, 0xbf80), (0xbf80, 0xc000, 0xc000)], np.uint16).T
+    program = {"inputs": ["x", "y"], "stages": [["out", "VMIN_BF16", "x", "y"]]}
+    for left, right in ((x, y), (y, x)):
+        np.testing.assert_array_equal(RowPrograms(load_design(SPEC)).evaluate(program, left, y=right), expected)
+
+
+def test_sigmoid_and_silu_clamp_exp_on_both_sides():
     evaluate_row = RowPrograms(load_design(SPEC)).evaluate
 
-    # Penguin 6184baa. Only -88.5 overflows among finite BF16 inputs.
+    # Penguin 6184baa. Without the ceiling, -88.5 alone gives another result, which is infinite.
     x = np.array([3.25, -87.5, -88, -88.5, -89, -1000, 1000, -0.], dtype=np.float32)
-    assert evaluate_row("sigmoid", x).tolist() == [0x3f78, 0x5a, 4, 0x7f80, 0, 0, 0x3f80, 0x3f00]
-    assert evaluate_row("silu", x).tolist() == [0x404a, 0x8376, 0x8130, 0xff80, 0x8000, 0x8000, 0x447a, 0x8000]
+    assert evaluate_row("sigmoid", x).tolist() == [0x3f78, 0x5a, 4, 0, 0, 0, 0x3f80, 0x3f00]
+    assert evaluate_row("silu", x).tolist() == [0x404a, 0x8376, 0x8130, 0x8000, 0x8000, 0x8000, 0x447a, 0x8000]
     words = np.arange(65536, dtype=np.uint16)
     for name in ("sigmoid", "silu"):
         result = evaluate_row(name, words)
         overflow = ((words & 0x7fff) < 0x7f80) & ((result & 0x7fff) >= 0x7f80)
-        assert words[overflow].tolist() == [0xc2b1]
+        assert not overflow.any()
         assert np.all(result[(words & 0x7fff) > 0x7f80] == (0 if name == "sigmoid" else 0x7fc0))
     live = np.array([5.0159077644348145], dtype=np.float32)
     assert evaluate_row("silu", live).tolist() == [0x40a1]

@@ -235,7 +235,8 @@ DIRECT = direct_lanes(
 
 
 # Encoded BF16 constants. Clamp exp inputs at -128 to prevent wrap on masked lanes.
-EXP = ClampedExp(floor=0xc300, zero=0, one=0x3f80, max_identity=0xff80)
+# VRECIP_BF16 returns infinity for each finite word above 2^127, so sigmoid limits exp to 2^127.
+EXP = ClampedExp(floor=0xc300, ceiling=0x7f00, zero=0, one=0x3f80, max_identity=0xff80)
 GELU = TanhGELU(cubic=0x3d37, scale=0x3f4c, one=0x3f80, half=0x3f00)  # 0.044715 and sqrt(2/pi)
 NORM = Normalization(zero=0)
 # Numerical witnesses for checking a row result. The compiler chooses its implementation.
