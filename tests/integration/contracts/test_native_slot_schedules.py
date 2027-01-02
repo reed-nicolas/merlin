@@ -127,7 +127,7 @@ def test_an_architectural_rename_can_alias_a_physical_port(tmp_path, index, old,
             check_schedules(None, text, DESIGN)
     else:
         assert result == bytes.fromhex("8042") * 2048
-        assert check_schedules(None, text, DESIGN)["p"]["cycles"] in (518, 485)
+        assert check_schedules(None, text, DESIGN)["p"]["cycles"] == (487, 485)[index]
 
 
 def test_rotated_continuation_chain_against_native(tmp_path):

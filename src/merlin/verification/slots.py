@@ -233,7 +233,9 @@ class _SlotReplay:
         _need(source.holds is not None and source.holds[0] == self.rhs.name, f"register {register} holds no weight tile")
         done = self.now + unit["rows"]
         self.bank(register, "read", self.machine.ports.operand_read, unit["rows"])
-        slot.holds, slot.written, state.port["fill"] = source.holds, done, done
+        # Without serializing, the product follows the fill through the array one cycle behind.
+        ready = done if unit["serialize_weight_fill"] else self.now + 1
+        slot.holds, slot.written, state.port["fill"] = source.holds, ready, done
         source.read = max(source.read, done + 1)
         self.idle = max(self.idle, done + 1)
 

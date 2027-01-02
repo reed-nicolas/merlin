@@ -62,6 +62,15 @@ def test_a_wrong_operand_is_refused(name, number, fields, reason):
         check(changed(schedule, find(schedule, name, number), **fields))
 
 
+def test_a_product_follows_the_first_weight_row_or_the_whole_tile():
+    early, late = (plan((32, 32, 32), ATLAS, unit) for unit in SCHEDULES)
+    assert find(early, "product") == find(early, "weight_fill") + 1
+    assert check(early)["cycles"] == 238
+    wait = find(late, "weight_fill") + 1
+    with pytest.raises(ScheduleError, match="weight slot 0 is still loading"):
+        check(changed(late, wait, cycles=late.body[wait].args[0][1].value - 1))
+
+
 def test_k_steps_must_stay_in_order_because_each_one_rounds():
     # Swap the K tiles of both operands: the same terms, added in another order.
     schedule = plan((32, 64, 32), ATLAS, "mxu1_matmul")
@@ -107,15 +116,10 @@ def test_traversal_must_preserve_each_output_reduction():
         check_schedules(*versions, ATLAS)
 
     def mixed(left, right):
-        schedule = plan((64, 32, 32), ATLAS, names[0])
-        index = 0
-        body = []
-        for call in schedule.body:
-            if call.unit is not None:
-                call = replace(call, unit=(left, right)[index])
-            body.append(call)
-            index += int(call.instr == "readout")
-        return print_schedules({"p": replace(schedule, body=tuple(body))})
+        # Each output tile keeps the waits of its own unit.
+        first, second = (plan((64, 32, 32), ATLAS, unit) for unit in (left, right))
+        body = (*first.body[:find(first, "tile_store", 1) + 1], *second.body[find(second, "tile_store", 1) + 1:])
+        return print_schedules({"p": replace(first, body=body)})
 
     forward, reverse = mixed(*names), mixed(*reversed(names))
     first, second = [check_schedules(None, s, ATLAS)["p"]["arithmetic"] for s in (forward, reverse)]

@@ -30,7 +30,7 @@ def printed(shape, design, mapping):
 
 
 @pytest.mark.parametrize("mapping, shape, expected", [
-    ("mxu0_matmul", (32, 128, 32), 482), ("mxu1_matmul", (32, 128, 32), 447), ("mxu0_matmul", (96, 32, 96), 1262),
+    ("mxu0_matmul", (64, 64, 32), 487), ("mxu1_matmul", (32, 128, 32), 447), ("mxu0_matmul", (96, 32, 96), 1262),
 ])
 def test_rotation_is_shorter_and_still_correct(mapping, shape, expected):
     before = printed(shape, ATLAS, mapping)
