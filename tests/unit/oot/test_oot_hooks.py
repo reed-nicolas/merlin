@@ -642,6 +642,35 @@ def test_lower_uses_the_repository_plan_and_admits_its_forms(tmp_path):
         hooks.lower(repo, FIXTURES / "int8", [gemmini], tmp_path / "out3")
 
 
+def test_lower_prices_the_launches_of_a_given_plan(tmp_path):
+    from merlin.compiler.placement import PlacementError
+    from merlin.oot.cli import main
+
+    repo = _iface_compiler(tmp_path / "r", accepts=("dispatch",))
+    _edit(repo / hooks.PLAN, lambda plan: plan.update(placement={"automatic": {}}))
+    command = ["lower", str(repo), "--bundle", str(FIXTURES / "int8"), "--design", str(DESIGNS / "gemmini/spec"),
+               "--check", "none"]
+    assert main([*command, "--out", str(tmp_path / "first")]) == 0
+    plan = json.loads((tmp_path / "first/selected-plan.json").read_text())
+    automatic = plan["placement"]["automatic"]
+    (key, selected), = automatic["selections"].items()
+    rates = dict(macs_per_ns=1, elements_per_ns=1, bytes_per_ns=1, launch_ns=1)
+    platform = dict(parallel=False, units={"host": rates, "gemmini": rates},
+                    links={"gemmini": dict(resource="bus", bytes_per_ns=1, latency_ns=0)})
+    automatic.update(platform=platform, launches={key: [[i] for i in range(len(selected))]})
+    (tmp_path / "plan.json").write_text(json.dumps(plan))
+    assert main([*command, "--plan", str(tmp_path / "plan.json"), "--out", str(tmp_path / "priced")]) == 0
+    first, priced = ((tmp_path / name / "forward/interface.mlir").read_bytes() for name in ("first", "priced"))
+    assert first == priced
+    cost = json.loads((tmp_path / "priced/forward/dispatch-search.json").read_text())["cost_search"]
+    assert [e["kind"] for e in cost["selected"]["events"]].count("launch") == len(selected)
+    # The host works between the products, so they cannot share a launch.
+    automatic["launches"] = {key: [list(range(len(selected)))]}
+    (tmp_path / "plan.json").write_text(json.dumps(plan))
+    with pytest.raises(PlacementError, match="not ready"):
+        main([*command, "--plan", str(tmp_path / "plan.json"), "--out", str(tmp_path / "joined")])
+
+
 @pytest.mark.parametrize("malformed", ["path", "schema", "sha256", "container", "nul-path"])
 def test_malformed_int8_recipe_reference(tmp_path, malformed):
     manifest = json.loads((FIXTURES / "int8" / "bundle.json").read_text())

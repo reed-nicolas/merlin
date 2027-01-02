@@ -124,6 +124,10 @@ def select(text, ops, sites, menus, groups, plan, result, benchmark, identity, r
         study["status"] = "fusion_policy"
     output = materialize(selected) if selected != baseline else result
     rows_selected = [by_id[id_] for id_ in selected]
+    if study["status"] == "replayed" and "platform" in auto:
+        from .timeline import price
+
+        study["cost_search"] = price(ops, rows_selected, auto["platform"], auto.get("launches", {}).get(key))
     producers = {value: row["id"] for row in rows_selected for value in row["outputs"]}
     edges = [
         {**port, "producer": producers[port["value"]], "consumer": row["id"]}

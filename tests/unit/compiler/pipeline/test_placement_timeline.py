@@ -181,11 +181,11 @@ def test_window_and_sum_charge_external_tensors_and_lane_work():
         assert compute["compute_ns"] == taps * egress["bytes"] / model["units"][DESIGN.name]["elements_per_ns"]
 
 
-@pytest.mark.parametrize("unit,mapping,seeded,macs,input_bytes", [
-    ("atlas", "mxu1_matmul", True, 32**3, 32 * 32 * (1 + 1 + 2)),
-    ("mx_gemmini", "projection", False, 16 * 16 * 32, 2 * 16 * 33),
+@pytest.mark.parametrize("unit,mapping,seeded,macs,input_bytes,output_bytes", [
+    ("atlas", "mxu1_matmul", True, 32**3, 32 * 32 * (1 + 1 + 2), 32 * 32 * 2),
+    ("mx_gemmini", "projection", False, 16 * 16 * 32, 2 * 16 * 33, 512),
 ])
-def test_bound_tile_prices_logical_products_and_physical_inputs(unit, mapping, seeded, macs, input_bytes):
+def test_bound_tile_prices_logical_products_and_physical_inputs(unit, mapping, seeded, macs, input_bytes, output_bytes):
     design = load_design(Path(__file__).resolve().parents[4] / "examples/designs" / unit / "spec")
     text = tile_program(design, mapping, seeded=seeded).replace(TILE, SOURCE)
     plan = {"schema": "merlin.plan", "placement": {"automatic": {"platform": platform(design, parallel=True)}}}
@@ -196,4 +196,163 @@ def test_bound_tile_prices_logical_products_and_physical_inputs(unit, mapping, s
     events = cost["baseline"]["events"]
     compute, = [e for e in events if e["kind"] == "compute"]
     assert compute["useful_macs"] == compute["full_tile_macs"] == macs
-    assert [e["bytes"] for e in events if e["kind"] == "input"] == [input_bytes]
+    assert compute["compute_ns"] == macs / 64
+    assert [e["bytes"] for e in events if e["kind"] in ("input", "output")] == [input_bytes, output_bytes]
+
+
+def replay(text, devices, model, launches=None, **automatic):
+    """Place ``text``, then price the selected dispatches again as the given launches."""
+    first = place(text, devices, {"automatic": automatic}).search
+    key = first["program_key"]
+    auto = dict(platform=model, selections={key: first["selected"]})
+    if launches is not None:
+        auto["launches"] = {key: launches}
+    search = place(text, devices, {"automatic": auto}).search
+    assert search["selected"] == first["selected"] and search["status"] == "replayed"
+    return search["cost_search"]
+
+
+def traffic(cost):
+    assert not cost["unpriced"]
+    return [(e["kind"], e["bytes"]) for e in cost["selected"]["events"] if e["kind"] in ("input", "output")]
+
+
+def chain(*, third=None, keep=None):
+    """A product, then its rounded result times the same right operand, then perhaps one more product, whose left
+    operand is the "other" argument or the "rounded" result. All final products are returned, and with ``keep`` also the
+    "rounded" or the "accumulated" first result. The unit rounds only when nothing needs the accumulated result."""
+    tile = builtin.TensorType(builtin.i8, (16, 16))
+    block = Block(arg_types=[tile] * 3)
+    lhs, rhs, other = block.args
+    first = structured.signed_dot(block, lhs, rhs)
+    code = structured.scaled_readout(block, first, 0.5)
+    values = {"other": other, "rounded": code, "accumulated": first}
+    results = [structured.signed_dot(block, code, rhs)]
+    if third:
+        results.append(structured.signed_dot(block, values[third], rhs))
+    if keep:
+        results.append(values[keep])
+    block.add_op(func.ReturnOp(*results))
+    module = builtin.ModuleOp([func.FuncOp("forward", ([tile] * 3, [v.type for v in results]), Region(block))])
+    return ir.print_generic(module)
+
+
+@pytest.mark.parametrize("parallel", [False, True])
+def test_a_launch_pays_once_and_moves_only_what_crosses_it(parallel):
+    # Both products read the same right operand, and the host adds their results.
+    text, model = graph(16, merge=True), platform(DESIGN, parallel=parallel)
+    alone, apart, joint = (replay(text, [DESIGN], model, launches) for launches in (None, [[0], [1]], [[0, 1]]))
+    assert traffic(alone) == traffic(apart) == [("input", 512), ("output", 1024)] * 2
+    assert traffic(joint) == [("input", 768), ("output", 2048)]
+    spent = {name: sum(e["end_ns"] - e["start_ns"] for e in cost["selected"]["events"] if e["resource"] == DESIGN.name)
+             for name, cost in (("apart", apart), ("joint", joint))}
+    assert spent["apart"] == spent["joint"]
+    if not parallel:
+        assert alone == apart
+        # One launch, one copy each way, and the second load of the shared operand.
+        rates, link = model["units"][DESIGN.name], model["links"][DESIGN.name]
+        saved = rates["launch_ns"] + 2 * link["latency_ns"] + 256 / link["bytes_per_ns"]
+        assert apart["selected"]["estimated_ns"] - joint["selected"]["estimated_ns"] == pytest.approx(saved)
+
+
+def test_a_launch_keeps_a_value_inside_unless_somebody_else_reads_it():
+    model = platform(DESIGN)
+    # 256 bytes for each operand and the rounded result, 1024 for an accumulated result.
+    assert traffic(replay(chain(), [DESIGN], model)) == [("input", 512), ("output", 256), ("input", 512), ("output", 1024)]
+    assert traffic(replay(chain(), [DESIGN], model, [[0, 1]])) == [("input", 512), ("output", 1024)]
+    assert traffic(replay(chain(keep="rounded"), [DESIGN], model, [[0, 1]])) == [("input", 512), ("output", 1280)]
+    later = replay(chain(third="rounded"), [DESIGN], model, [[0, 1], [2]])
+    assert traffic(later) == [("input", 512), ("output", 1280), ("input", 512), ("output", 1024)]
+
+
+def test_host_work_runs_between_the_launches_that_need_it():
+    # The host rounds the first result for the second product. The third product needs neither.
+    text, model = chain(third="other", keep="accumulated"), platform(DESIGN)
+    early, late = (replay(text, [DESIGN], model, launches) for launches in ([[0, 2], [1]], [[0], [2, 1]]))
+    assert traffic(early) == [("input", 768), ("output", 2048), ("input", 512), ("output", 1024)]
+    assert traffic(late) == [("input", 512), ("output", 1024), ("input", 768), ("output", 2048)]
+    for cost in early, late:
+        events = cost["selected"]["events"]
+        rounding = next(i for i, e in enumerate(events) if e["resource"] == "host" and e["kind"] == "compute")
+        assert [e["kind"] for e in events[:rounding]].count("launch") == 1
+
+
+@pytest.mark.parametrize("launches,problem", [
+    ([[0, 1]], "each of the 3"),
+    ([[0, 1], [1, 2]], "each of the 3"),
+    ([[0, 1], [3]], "each of the 3"),
+    ([[1, 0], [2]], "not ready"),
+    ([[1], [0, 2]], "not ready"),
+])
+def test_wrong_launches_are_refused(launches, problem):
+    with pytest.raises(PlacementError, match=problem):
+        replay(chain(third="other"), [DESIGN], platform(DESIGN), launches)
+
+
+def test_a_launch_cannot_wait_for_the_host_or_span_two_units():
+    with pytest.raises(PlacementError, match="not ready"):
+        replay(chain(keep="accumulated"), [DESIGN], platform(DESIGN), [[0, 1]])
+    devices = [DESIGN, _second_unit()]
+    text, model = graph(16, shared=False), platform(*devices)
+    found = place(text, devices, {"automatic": {}}).search
+    units = {(r["unit"], *r["sites"]): r["id"] for r in found["alternatives"]}
+    split = [units[d.name, r["sites"][0]] for d, r in
+             zip(devices, (r for r in found["alternatives"] if r["id"] in found["selected"]), strict=True)]
+    auto = dict(platform=model, selections={found["program_key"]: split}, launches={found["program_key"]: [[0, 1]]})
+    with pytest.raises(PlacementError, match="one unit"):
+        place(text, devices, {"automatic": auto})
+
+
+@pytest.mark.parametrize("change,problem", [
+    (dict(launches=[[0]]), "need a platform"),
+    (dict(launches={"other": [[0]]}), "a selection for each"),
+    (dict(platform=None), "need a platform"),
+    (dict(launches={"key": [[]]}), "dispatch indices"),
+    (dict(launches={"key": [[True]]}), "dispatch indices"),
+    (dict(launches={"key": [0]}), "dispatch indices"),
+])
+def test_launches_need_a_selection_and_a_platform(change, problem):
+    auto = {"platform": platform(DESIGN), "selections": {"key": []}, "launches": {"key": [[0]]}} | change
+    auto = {k: v for k, v in auto.items() if v is not None}
+    with pytest.raises(PlacementError, match=problem):
+        place(graph(16), [DESIGN], {"automatic": auto})
+
+
+def test_an_index_is_the_place_of_a_dispatch_in_the_lowered_program():
+    from merlin.oot.placement import PlacedProgram
+
+    text, launches = chain(third="other"), [[2], [0, 1]]
+
+    def run(**automatic):
+        plan = {"schema": "merlin.plan", "placement": {"automatic": automatic}}
+        return lower_prepared(FrontendProgram.from_prepared_ir("forward", text), [DESIGN], plan, outlined=True)
+
+    first = run()
+    key = first.dispatch_search["program_key"]
+    priced = run(platform=platform(DESIGN), selections={key: first.dispatch_search["selected"]}, launches={key: launches})
+    assert priced.text == first.text
+    dispatches = PlacedProgram(priced.text, DESIGN).dispatches
+    assert [e["sites"] for e in priced.dispatch_search["cost_search"]["selected"]["events"] if e.get("sites")] == [
+        list(dispatches[i].sites) for launch in launches for i in launch]
+
+
+@pytest.mark.parametrize("parallel", [False, True])
+def test_dispatches_and_launches_run_in_the_given_order(parallel):
+    # The last launch needs no other one, and the one before it waits for the host.
+    cost = replay(chain(third="other", keep="accumulated"), [DESIGN], platform(DESIGN, parallel=parallel), [[0], [1], [2]])
+    events = [e for e in cost["selected"]["events"] if e["kind"] in ("launch", "output")]
+    assert [e["kind"] for e in events] == ["launch", "output"] * 3
+    assert all(a["end_ns"] <= b["start_ns"] for a, b in zip(events, events[1:]))
+    # In one launch the last dispatch does not overtake the one that waits for the first.
+    cost = replay(chain(third="other"), [DESIGN], platform(DESIGN, parallel=parallel), [[0, 1, 2]])
+    events = [e for e in cost["selected"]["events"] if e["kind"] == "compute"]
+    assert len(events) == 3 and all(a["end_ns"] <= b["start_ns"] for a, b in zip(events, events[1:]))
+
+
+def test_operands_that_the_host_joins_have_no_price_in_a_shared_launch():
+    # Two products become one dispatch with joined operands, and the third stays apart.
+    joined = {"prefer": ["batch_products"], "max_concat_bytes": 1024}
+    text, model = graph(16, branches=3, shared=False), platform(DESIGN)
+    assert traffic(replay(text, [DESIGN], model, [[0], [1]], fusion=joined))
+    cost = replay(text, [DESIGN], model, [[0, 1]], fusion=joined)
+    assert cost["unpriced"] == {"host packing for one of several dispatches in a launch": 1} and "selected" not in cost

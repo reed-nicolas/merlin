@@ -1164,7 +1164,7 @@ def _lower(args) -> int:
         return 2
     try:
         record = lower(_repo(args), args.bundle, [load_design(d) for d in designs], args.out, check_level=args.check,
-                       keep_stages=args.keep_stages)
+                       keep_stages=args.keep_stages, plan=args.plan)
     except HookRefusal as exc:
         for problem in exc.problems:
             print(f"refused: {problem}", file=sys.stderr)
@@ -1237,6 +1237,7 @@ def register(commands) -> None:
     lo.add_argument("--bundle", type=Path, required=True, help="an m2m.bundle directory")
     lo.add_argument("--design", type=Path, action="append",
                     help="a unit's design (repeatable; default $MERLIN_OOT_DESIGN)")
+    lo.add_argument("--plan", type=Path, help="merlin.plan JSON to use in place of the repository's plan")
     lo.add_argument("--out", type=Path, required=True)
     lo.add_argument("--keep-stages", action="store_true", help="retain normalized, global and dispatch MLIR")
     lo.add_argument("--check", choices=("final", "each", "none"), default="final",

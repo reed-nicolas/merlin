@@ -1029,17 +1029,18 @@ def context_file(repo: Path, manifest: Manifest, *, recipe: dict[str, Any] | Non
 
 
 def lower(repo: Path, bundle: Path, designs: list[Any], out: Path, *, check_level: str = "final",
-          elements: frozenset[str] = frozenset(), dialects=(), storage_type=None, keep_stages=False) -> dict[str, Any]:
+          elements: frozenset[str] = frozenset(), dialects=(), storage_type=None, keep_stages=False,
+          plan=None) -> dict[str, Any]:
     """Lower ``bundle`` the way this repository asked, and check that it can take the result.
 
     The recipe must be within ``schemes.json`` (else :class:`HookRefusal` before any work), the
-    repository's ``plan.json`` steers ``merlin.compiler.pipeline.lower``, and every dispatch
+    repository's ``plan.json``, or ``plan`` in its place, steers ``merlin.compiler.pipeline.lower``, and every dispatch
     must have a form the manifest accepts. Writes the lowering (``interface.mlir``,
     ``placement.json``, ``lowering.json`` per program), each program's ``context.json`` and
     ``hooks.json`` (``merlin.oot.lowering``); returns that record, ``ok`` false on a refused
     dispatch.
     """
-    from merlin.compiler.pipeline import digest, write
+    from merlin.compiler.pipeline import digest, load_plan, write
     from merlin.compiler.pipeline import lower as pipeline_lower
     from merlin.oot.repository.forms import supports_region
     from merlin.oot.repository.manifest import load as load_manifest
@@ -1054,6 +1055,8 @@ def lower(repo: Path, bundle: Path, designs: list[Any], out: Path, *, check_leve
     problems = admit_recipe(hooks.schemes, recipe)
     if problems:
         raise HookRefusal(problems)
+    if plan is not None:
+        hooks.plan = load_plan(plan)
     lowered = pipeline_lower(bundle, designs, hooks.plan, check_level=check_level, keep_stages=keep_stages,
                              tile_recipe=recipe["recipe"] if recipe else None, elements=elements,
                              tile_mappings=manifest.tile_mappings, dialects=dialects, storage_type=storage_type,

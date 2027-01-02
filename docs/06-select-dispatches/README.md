@@ -81,7 +81,27 @@ host product ──────────────────────�
 
 With `parallel: true`, each resource processes ready events in order. Devices sharing a link name contend in both directions. Follow `critical_path` through `events` to see which dependency or prior use delayed the result. This mode proposes a placement for verification. The synchronous runtime makes no overlap guarantee. With `parallel: false` and no runner, the compiler can select the lowest estimated serial time directly (`analytical_serial`). With a runner, promotion requires a measured whole-program win.
 
-The search tries changes across components, keeps improvements after repricing the graph, then explores combinations up to `max_plans` (default 256). Check `complete` and `unpriced`. Unknown costs can prevent comparison. Completeness refers only to enumerated legal covers under this resource model. The model assumes a single host queue, fixed rates and host-visible results at each dispatch.
+The search tries changes across components, keeps improvements after repricing the graph, then explores combinations up to `max_plans` (default 256). Check `complete` and `unpriced`. Unknown costs can prevent comparison. Completeness refers only to enumerated legal covers under this resource model. The model assumes a single host queue, fixed rates and one launch for each dispatch, with its results visible to the host.
+
+## Price the launches of a compiled placement
+
+A compiler may start the device once for several dispatches, and the host reads their results only when all of them are done. This is one launch. The compiler knows its launches only after it has compiled the placement, so a price takes two lowerings. Lower and compile, add the rates and the launches to the `selected-plan.json` of that lowering, and lower the same bundle again with `--plan`:
+
+```json
+"automatic": {"platform": {…}, "selections": {"4a976d0d…": […]},
+              "launches": {"4a976d0d…": [[0, 1], [2]]}}
+```
+
+If the file has `fusion` or `cost_models`, remove them. The selection already holds their result, and they exclude `platform`.
+
+Each inner list is one launch. Its dispatches run in the given order, and so do the launches of a unit. The numbers count the device dispatches in the order of the lowered program, like `index` in `context.json`. Each device dispatch belongs to one launch, and what a launch loads has to be computed before it.
+
+```text
+one launch each   launch → in → product → out → launch → in → product → out
+one for both      launch → in → product → product → out
+```
+
+A launch pays `launch_ns` once. It loads each outside value once and stores its results, except those that only its own dispatches read. Merlin keeps the placement and writes its price under `cost_search.selected` in `dispatch-search.json`. Without a cost for some step there is no price, and `unpriced` says why. An [out-of-tree compiler](../07-out-of-tree-compilers/README.md) passes the same file to `merlin oot lower --plan`, in place of its own plan.
 
 ## Pages in reading order
 

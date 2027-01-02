@@ -128,15 +128,25 @@ def _validate(plan: dict[str, Any], units: list[str]) -> dict[str, Any]:
         if any(plan.get(key) for key in ("conditional", "loops", "tensor_loops")):
             raise PlacementError("structured placement does not yet support automatic timing search")
         if not isinstance(auto, dict) or set(auto) - {"limit", "selections", "covers", "cost_models", "priority",
-                                                     "tile_reuse", "unmatched", "fusion", "residency", "platform"}:
+                                                     "tile_reuse", "unmatched", "fusion", "residency", "platform",
+                                                     "launches"}:
             raise PlacementError("automatic accepts limit, selections, covers, cost_models, priority, tile_reuse, "
-                                 "unmatched, fusion, residency and platform")
+                                 "unmatched, fusion, residency, platform and launches")
         if "platform" in auto:
             from .timeline import validate
 
             validate(auto["platform"])
             if any(k in auto for k in ("cost_models", "fusion")):
                 raise PlacementError("choose one of platform, cost_models or fusion")
+        launches = auto.get("launches", {})
+        if not isinstance(launches, dict) or launches and (
+                "platform" not in auto or not isinstance(auto.get("selections"), dict)
+                or not launches.keys() <= auto["selections"].keys()):
+            raise PlacementError("automatic launches need a platform, and a selection for each of their program keys")
+        if any(not isinstance(program, list) or any(not isinstance(launch, list) or not launch
+                                                     or any(type(i) is not int for i in launch) for launch in program)
+               for program in launches.values()):
+            raise PlacementError("automatic launches must list the dispatch indices of each launch")
         from .policy import validate, validate_residency
 
         validate(auto.get("fusion", {}))

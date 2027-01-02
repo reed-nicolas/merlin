@@ -226,10 +226,76 @@ def _schedule(tasks):
     return {"estimated_ns": elapsed, "critical_path": critical[::-1], "events": tasks}
 
 
-def estimate(ops, selected, platform):
+def _steps(nodes, launches):
+    """Return the steps in run order. Each launch is one, and so is each host operation, which runs early."""
+    nodes = list(nodes)
+    if launches is None:
+        return [[node] for node in nodes]
+    device = [node for node in nodes if node[1] and node[1]["unit"] != HOST]
+    if sorted(i for launch in launches for i in launch) != list(range(len(device))):
+        raise PlacementError(f"launches must list each of the {len(device)} device dispatches once")
+    groups = [[device[i] for i in launch] for launch in launches]
+    if any(len({row["unit"] for _, row, _, _ in group}) != 1 for group in groups):
+        raise PlacementError("a launch runs dispatches of one unit")
+    # Host work runs right after the last launch that makes one of its inputs.
+    after = {v: n for n, group in enumerate(groups, 1) for _, _, _, outputs in group for v in outputs}
+    host = [[] for _ in range(len(groups) + 1)]
+    for node in nodes:
+        _, row, inputs, outputs = node
+        if row is None or row["unit"] == HOST:
+            n = max((after.get(v, 0) for v in inputs), default=0)
+            after.update(dict.fromkeys(outputs, n))
+            host[n].append([node])
+    order = host[0] + [step for group, rest in zip(groups, host[1:], strict=True) for step in (group, *rest)]
+    missing = set(after)
+    for step in order:
+        for _, _, inputs, outputs in step:
+            if not missing.isdisjoint(inputs):
+                raise PlacementError("a launch reads a result that is not ready")
+            missing.difference_update(outputs)
+    return order
+
+
+def _work(ops, node, rates):
+    """The arithmetic and memory time of one host step or dispatch on its unit."""
+    i, row, inputs, outputs = node
+    read = sum(_bytes(v) for v in inputs if isinstance(v.type, TensorType))
+    write = sum(map(_bytes, outputs))
+    elements = sum(prod(v.type.get_shape()) for v in outputs)
+    work = row.get("work", {}) if row else {}
+    macs = work.get("full_tile_macs", work.get("useful_macs", 0))
+    operations = 0 if work else elements
+    if row is None and isinstance(ops[i], GenericOp):
+        try:
+            ranges = ops[i].get_static_loop_ranges()
+        except (ValueError, NotImplementedError) as exc:
+            raise Unpriced("unresolved host iteration domain") from exc
+        if len(ranges) != len(ops[i].iterator_types) or any(d < 0 for d in ranges):
+            raise Unpriced("dynamic host iteration domain")
+        operations = prod(ranges) * _scalar_steps(ops[i].body.block)
+    if row is None and ops[i].name == "linalg.reduce":
+        operations = prod(inputs[0].type.get_shape()) * _scalar_steps(ops[i].regions[0].block)
+    if row and row["unit"] != HOST:
+        params = row["signature"]["parameters"]
+        if "elementwise" in params:
+            window = params["elementwise"].get("window", {})
+            operations = elements * prod(window.get("kernel", ()))
+        else:
+            operations = elements * sum(k in params for k in ("relu", "scale", "bias_argument"))
+    rate = rates["macs_per_ns"]
+    if row and str(outputs[0].type.element_type) == "f32":
+        rate = rates.get("fp32_macs_per_ns")
+        if not rate:
+            raise Unpriced("missing FP32 MAC rate")
+    return macs / rate + operations / rates["elements_per_ns"], (read + write) / rates["bytes_per_ns"]
+
+
+def estimate(ops, selected, platform, launches=None):
     """Schedule by readiness on each engine and shared link.
 
-    All dispatches transfer to and from host memory. No implicit residency.
+    ``launches`` lists the device dispatches of each launch by their place in the program. They run in that order, and
+    so do the launches of a unit. Without it each dispatch is its own launch. A launch loads each value from host memory
+    once, and stores its results except those that only its own dispatches read.
     Parallel mode models independent queues, never permission to issue asynchronously.
     """
     events, ready = [], {}
@@ -245,61 +311,61 @@ def estimate(ops, selected, platform):
                            depends_on=sorted(waits), **facts))
         return [index]
 
-    for i, row, inputs, outputs in _live_graph(ops, selected):
-        deps = [j for v in inputs for j in ready.get(v, ())]
+    steps = _steps(_live_graph(ops, selected), launches)
+    last_launch = {}
+    readers = {v: {None} for v in ops[-1].operands}
+    for n, step in enumerate(steps):
+        for _, _, inputs, _ in step:
+            for v in inputs:
+                readers.setdefault(v, set()).add(n)
+    for n, step in enumerate(steps):
+        i, row, *_ = step[0]
+        made = dict.fromkeys(v for _, _, _, outputs in step for v in outputs)
+        read = dict.fromkeys(v for _, _, inputs, _ in step for v in inputs if v not in made)
+        deps = [j for v in read for j in ready.get(v, ())]
         if row is None and ops[i].name in ("tensor.empty", "arith.constant", "tensor.collapse_shape", "tensor.expand_shape"):
-            for value in outputs:
+            for value in made:
                 ready[value] = deps
             continue
         unit = row["unit"] if row else HOST
         rates = platform["units"].get(unit)
         if rates is None:
             raise Unpriced(f"missing rates for {unit}")
-        read = sum(_bytes(v) for v in inputs if isinstance(v.type, TensorType))
-        write = sum(map(_bytes, outputs))
-        elements = sum(prod(v.type.get_shape()) for v in outputs)
-        work = row.get("work", {}) if row else {}
-        macs = work.get("full_tile_macs", work.get("useful_macs", 0))
-        operations = 0 if work else elements
-        if row is None and isinstance(ops[i], GenericOp):
-            try:
-                ranges = ops[i].get_static_loop_ranges()
-            except (ValueError, NotImplementedError) as exc:
-                raise Unpriced("unresolved host iteration domain") from exc
-            if len(ranges) != len(ops[i].iterator_types) or any(d < 0 for d in ranges):
-                raise Unpriced("dynamic host iteration domain")
-            operations = prod(ranges) * _scalar_steps(ops[i].body.block)
-        if row is None and ops[i].name == "linalg.reduce":
-            operations = prod(inputs[0].type.get_shape()) * _scalar_steps(ops[i].regions[0].block)
         if unit != HOST:
-            params = row["signature"]["parameters"]
-            if "elementwise" in params:
-                window = params["elementwise"].get("window", {})
-                operations = elements * prod(window.get("kernel", ()))
-            else:
-                operations = elements * sum(k in params for k in ("relu", "scale", "bias_argument"))
-            packed = sum(row["signature"].get("concat_bytes", {}).values())
+            packed = sum(sum(member["signature"].get("concat_bytes", {}).values()) for _, member, _, _ in step)
+            if packed and len(step) > 1:
+                raise Unpriced("host packing for one of several dispatches in a launch")
             if packed:
                 deps = event("pack", HOST, 2 * packed / host["bytes_per_ns"], deps, bytes=2 * packed)
             link = platform["links"][unit]
             channel = "link:" + link["resource"]
-            deps = event("launch", HOST, rates["launch_ns"], deps, unit=unit)
-            deps = event("input", channel, link["latency_ns"] + read / link["bytes_per_ns"], deps, bytes=read)
-        rate = rates["macs_per_ns"]
-        if row and str(outputs[0].type.element_type) == "f32":
-            rate = rates.get("fp32_macs_per_ns")
-            if not rate:
-                raise Unpriced("missing FP32 MAC rate")
-        compute = macs / rate + operations / rates["elements_per_ns"]
-        memory = (read + write) / rates["bytes_per_ns"]
-        duration = max(compute, memory) + (rates["launch_ns"] if unit == HOST else 0)
-        done = event("compute", unit, duration, deps, op=i, compute_ns=compute, memory_ns=memory,
-                     sites=row["sites"] if row else [], **work)
+            loaded = sum(_bytes(v) for v in read if isinstance(v.type, TensorType))
+            deps = event("launch", HOST, rates["launch_ns"], [*deps, *last_launch.get(unit, ())], unit=unit)
+            deps = event("input", channel, link["latency_ns"] + loaded / link["bytes_per_ns"], deps, bytes=loaded)
+        done = deps
+        for node in step:
+            i, row, *_ = node
+            compute, memory = _work(ops, node, rates)
+            duration = max(compute, memory) + (rates["launch_ns"] if unit == HOST else 0)
+            done = event("compute", unit, duration, done, op=i, compute_ns=compute, memory_ns=memory,
+                         sites=row["sites"] if row else [], **(row.get("work", {}) if row else {}))
         if unit != HOST:
-            done = event("output", channel, link["latency_ns"] + write / link["bytes_per_ns"], done, bytes=write)
-        for value in outputs:
-            ready[value] = done
+            stored = sum(_bytes(v) for v in made if readers.get(v) != {n})
+            done = event("output", channel, link["latency_ns"] + stored / link["bytes_per_ns"], done, bytes=stored)
+            if launches is not None:
+                last_launch[unit] = done
+        ready.update(dict.fromkeys(made, done))
     return _schedule(events)
+
+
+def price(ops, selected, platform, launches):
+    """Estimate one placement that is already chosen, without looking for another."""
+    report = dict(schema="merlin.placement_timeline.v1", parallel=platform["parallel"], unpriced={})
+    try:
+        report["selected"] = estimate(ops, selected, platform, launches)
+    except Unpriced as exc:
+        report["unpriced"][str(exc)] = 1
+    return report
 
 
 def propose(ops, by_id, components, platform):
