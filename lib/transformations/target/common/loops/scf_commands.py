@@ -962,9 +962,11 @@ def verify_scf_completion(module, machine, *, max_operations=65536, allow_persis
 
 
 def _completion_binding(entry, machine, *, max_operations, allow_persistent_state=False):
-    """Prove launch/wait pairs after checking the SCF structure and command lifetimes."""
+    """Prove launch/wait pairs and channel rings after checking the SCF structure and command lifetimes."""
+    from merlin.compiler.schedule.commands.verify import _check_ring
+
     syncs = {sync.instr: sync for sync in machine.syncs}
-    launches, sources, waits = {}, {}, []
+    commands, launches, sources, waits = {}, {}, {}, []
     for op in entry.walk():
         if type(op) is scf.ForOp:
             if not op.iter_args:
@@ -986,10 +988,20 @@ def _completion_binding(entry, machine, *, max_operations, allow_persistent_stat
                 for name, tensor, values in operands
                 if tensor is None and type(values[0].owner) is arith.ConstantOp
             }
+            commands[op] = command
             if call.produces:
                 launches[op.results[0]] = command
             if events:
                 waits.append((command, events))
+
+    def body(block):
+        for op in block.ops:
+            if type(op) is scf.ForOp:
+                low, high, step = _bounds(op)
+                yield Loop("i", len(range(low, high, step)), tuple(body(op.body.block)))
+            elif type(op) is func.CallOp:
+                instruction, fields = commands[op]
+                yield Call(instruction, tuple((name, Const(value)) for name, value in fields.items()))
 
     checked, work = [], 0
     for (instruction, fields), events in waits:
@@ -1015,6 +1027,9 @@ def _completion_binding(entry, machine, *, max_operations, allow_persistent_stat
                 "producer": producer, "wait": instruction,
                 "scope": scope, "scope_value": fields.get(scope),
             })
+    for wait in machine.syncs:
+        if wait.ring_slots is not None:
+            _check_ring(tuple(body(entry.body.block)), wait)
     return {
         "machine_sha256": machine.digest(),
         "checked_launch_wait_pairs": checked,

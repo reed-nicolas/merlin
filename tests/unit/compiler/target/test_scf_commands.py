@@ -381,6 +381,40 @@ def test_qualified_completion_checks_the_seed_and_carried_launch():
             check(invalid, matching_wait)
 
 
+def test_completion_checks_the_transfer_ring_across_loops():
+    from merlin.compiler.schedule.commands.ir import call
+    from merlin.compiler.schedule.machine import Machine, Sync
+    from merlin.compiler.target.common.loops.scf_commands import verify_scf_completion
+
+    machine = Machine("device", "explicit", syncs=(
+        Sync("wait", "completion", scope="tag", producers=("copy",), ring_slots=8),
+    ))
+
+    def copy(tag, event):
+        return call("copy", tag=tag, produces=event)
+
+    def wait(tag, event):
+        return call("wait", tag=tag, awaits=event)
+
+    def check(*statements):
+        return verify_scf_completion(materialize_scf_commands(CommandSchedule("transfer", (), statements)), machine)
+
+    def held(count):
+        loop = Loop("i", count, (copy(1, "next"), wait(1, "next")), (("carried", "held"),), ("carried",), ("final",))
+        return copy(0, "held"), loop, wait(0, "final")
+
+    def together(count):
+        return (*(copy(i, f"e{i}") for i in range(count)), *(wait(i, f"e{i}") for i in range(count)))
+
+    check(*held(7))
+    check(*together(8))
+    for statements in (held(8), together(9)):
+        with raises(ValueError, contains="ring slot 0 still awaits wait"):
+            check(*statements)
+    with raises(ValueError, contains="channel 1 still awaits wait"):
+        check(copy(1, "first"), copy(1, "second"), wait(1, "first"), wait(1, "second"))
+
+
 def test_event_callbacks_cannot_be_omitted_or_return_no_handle():
     module = materialize_scf_commands(async_kernel())
     calls = []

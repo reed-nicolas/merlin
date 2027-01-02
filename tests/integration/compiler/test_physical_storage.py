@@ -116,5 +116,5 @@ def test_atlas_one_channel_cannot_hold_two_distinct_producers(atlas):
                                   host_address_register=0x90004400),
                      stages=(Stage("vmem", 128, 32, writes=True),))
     other_wait = replace(wait, awaits=("second",))
-    with pytest.raises(ValueError, match="channel 1 is reused"):
+    with pytest.raises(ValueError, match="channel 1 still awaits DMA_WAIT_ANY"):
         verify_scf_command_storage(_module((launch, second, wait, other_wait, vector)), *atlas)
